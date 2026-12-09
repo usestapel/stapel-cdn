@@ -118,6 +118,24 @@ def signed_url(rel_path: str) -> str:
         return ""
 
 
+def served_content_type(path: str) -> str:
+    """The Content-Type a protected or private file is served with.
+
+    Decided from the CDN's own layout, never from the uploader's
+    Content-Type: the private ``audio/`` tree holds recordings only
+    (``models.audio_upload_path``), so a ``.webm`` there is ``audio/webm``
+    where the extension alone says ``video/webm``.
+    """
+    from .metadata import audio_mime, guess_mime
+
+    root = os.path.realpath(settings.MEDIA_ROOT)
+    rel = os.path.relpath(os.path.realpath(path), root).replace(os.sep, "/")
+    prefix = private_prefix()
+    if prefix and rel.startswith(f"{prefix}audio/"):
+        return audio_mime(path)
+    return guess_mime(path)
+
+
 def resolve_token(token: str) -> str | None:
     """Absolute path a valid, unexpired token names, or ``None``.
 

@@ -226,6 +226,41 @@ def guess_mime(filename_or_ext: str, fallback: str = "application/octet-stream")
     return mime or fallback
 
 
+#: The type an audio container is described and served as. ``mimetypes``
+#: answers by extension alone: a ``.webm`` voice note is ``video/webm`` there
+#: and an ``.m4a`` one ``audio/mp4a-latm`` (an RTP payload name, not a file
+#: type). Covers every default ``ALLOWED_AUDIO_EXTENSIONS`` entry.
+AUDIO_MIME_TYPES = {
+    ".webm": "audio/webm",
+    ".weba": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".aac": "audio/aac",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
+
+
+def audio_mime(filename_or_ext: str, fallback: str = "application/octet-stream") -> str:
+    """:func:`guess_mime` for a file known to be a recording.
+
+    An extension outside :data:`AUDIO_MIME_TYPES` that ``mimetypes`` calls
+    ``video/<x>`` (a container that also carries video) is ``audio/<x>``.
+    """
+    name = filename_or_ext or ""
+    ext = os.path.splitext(name if not name.startswith(".") else f"file{name}")[1].lower()
+    if ext in AUDIO_MIME_TYPES:
+        return AUDIO_MIME_TYPES[ext]
+    mime = guess_mime(name, fallback)
+    if mime.startswith("video/"):
+        return "audio/" + mime[len("video/"):]
+    return mime
+
+
 def _normalized_ext(obj) -> str:
     ext = (obj.file_extension or "").lower()
     if not ext:
@@ -432,7 +467,7 @@ def _audio_snapshot(audio) -> dict:
         audio,
         kind=classify_object(audio),
         mime=audio.mime_type
-        or guess_mime(audio.file_extension or audio.original_filename),
+        or audio_mime(audio.file_extension or audio.original_filename),
         duration_ms=int(audio.duration * 1000) if audio.duration else None,
         variants=variants,
     )

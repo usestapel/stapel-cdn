@@ -1588,13 +1588,13 @@ not expire; a URL to a private object is signed and does.
 
 def _protected_file_response(path: str):
     """Stream a protected file; never cacheable by a shared cache."""
-    import mimetypes
-
     from django.http import FileResponse
+
+    from .protected import served_content_type
 
     response = FileResponse(
         open(path, "rb"),  # noqa: SIM115 - FileResponse closes it
-        content_type=mimetypes.guess_type(path)[0] or "application/octet-stream",
+        content_type=served_content_type(path),
     )
     response["Cache-Control"] = "private, no-store"
     response["X-Robots-Tag"] = "noindex"

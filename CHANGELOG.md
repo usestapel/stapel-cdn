@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.31.4] — 2026-12-09
+
+Patch. No migration, no new setting, no contract change.
+
+### Fixed — a voice note is served as audio
+
+- `SignedMediaView` (`media/signed/<token>/`) took its Content-Type from the
+  file extension alone, so a `.webm` voice note (the MediaRecorder default)
+  was served as `video/webm` while its describe snapshot said `audio/webm`,
+  and an `.m4a` one as `audio/mp4a-latm`, an RTP payload name rather than a
+  file type.
+- `protected.served_content_type()` decides it now: in the private `audio/`
+  tree, which holds recordings only, `metadata.AUDIO_MIME_TYPES` answers
+  (every default `ALLOWED_AUDIO_EXTENSIONS` entry maps to an `audio/*` type);
+  elsewhere the extension's type, as before. The uploader's Content-Type
+  header is not consulted: nothing at intake checks it.
+- A describe snapshot of a recording stored without a Content-Type uses the
+  same table (`metadata.audio_mime`) instead of `video/webm`.
+- A deployment that serves the private tree from its own web server
+  (`PRIVATE_MEDIA_URLS = "public"`) gets that server's types; map `.webm`
+  under the audio prefix there.
+
 ## [0.31.3] — 2026-11-20
 
 Patch. No migration. Contract only; the wire is unchanged.

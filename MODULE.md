@@ -550,7 +550,11 @@ in either tree. `storage.OverwriteStorage.url()` asks
 `cdn.describe` / `POST /describe/` snapshots, admin — is a signed link
 (`<cdn urls>/v1/media/signed/<token>/`, valid `SIGNED_MEDIA_TTL_SECONDS`,
 served by `SignedMediaView` with `Cache-Control: private, no-store`). The token
-names one path and resolves only inside the two trees. Protected names are
+names one path and resolves only inside the two trees. The Content-Type is
+`protected.served_content_type()`: the extension's type, except in the private
+`audio/` tree, where `metadata.AUDIO_MIME_TYPES` answers (`.webm` is
+`audio/webm`, not `video/webm`; `.m4a` is `audio/mp4`). The uploader's
+Content-Type header is never what is served. Protected names are
 always signed; private names unless `PRIVATE_MEDIA_URLS = "public"`
 (`checks.W016` warns, and also warns when `PRIVATE_MEDIA_PREFIX` is empty).
 
