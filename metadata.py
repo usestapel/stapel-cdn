@@ -457,6 +457,16 @@ def _video_snapshot(video) -> dict:
     )
 
 
+def _audio_snapshot_mime(audio) -> str:
+    """The uploader's Content-Type when it names an audio type, otherwise
+    :func:`audio_mime`. Nothing at intake checks that header, so ``text/html``
+    on a ``.webm`` must not reach the snapshot."""
+    stored = (audio.mime_type or "").strip()
+    if stored.lower().startswith("audio/"):
+        return stored
+    return audio_mime(audio.file_extension or audio.original_filename)
+
+
 def _audio_snapshot(audio) -> dict:
     variants = [
         entry
@@ -466,8 +476,7 @@ def _audio_snapshot(audio) -> dict:
     return _snapshot(
         audio,
         kind=classify_object(audio),
-        mime=audio.mime_type
-        or audio_mime(audio.file_extension or audio.original_filename),
+        mime=_audio_snapshot_mime(audio),
         duration_ms=int(audio.duration * 1000) if audio.duration else None,
         variants=variants,
     )

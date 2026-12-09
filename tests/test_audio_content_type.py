@@ -101,3 +101,21 @@ def test_every_default_audio_extension_maps_to_audio():
         assert audio_mime(ext).startswith("audio/"), ext
         assert ext in AUDIO_MIME_TYPES, ext
     assert audio_mime(".3gp") == "audio/3gpp"
+
+
+@pytest.mark.parametrize(
+    ("sent_as", "described_as"),
+    [
+        ("text/html", "audio/webm"),
+        ("video/webm", "audio/webm"),
+        ("application/octet-stream", "audio/webm"),
+        # An audio type the uploader named is kept, even where the
+        # extension would say otherwise.
+        ("audio/ogg", "audio/ogg"),
+    ],
+)
+def test_the_snapshot_takes_the_uploaders_type_only_when_it_is_audio(
+    media_root, uploader, sent_as, described_as
+):
+    row = _upload(uploader, "voice.webm", WEBM, sent_as)
+    assert build_render_metadata(row)["mime"] == described_as

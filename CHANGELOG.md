@@ -2,7 +2,10 @@
 
 ## [0.31.4] — 2026-12-09
 
-Patch. No migration, no new setting, no contract change.
+Patch. No migration, no new setting, no new operation. The contract files
+were regenerated against stapel-core 0.103.0: `docs/errors.json` and
+`docs/llms.txt` gained core's `error.403.delegation_scope` (57 → 58 error
+codes); nothing in this module raises it.
 
 ### Fixed — a voice note is served as audio
 
@@ -16,8 +19,11 @@ Patch. No migration, no new setting, no contract change.
   (every default `ALLOWED_AUDIO_EXTENSIONS` entry maps to an `audio/*` type);
   elsewhere the extension's type, as before. The uploader's Content-Type
   header is not consulted: nothing at intake checks it.
-- A describe snapshot of a recording stored without a Content-Type uses the
-  same table (`metadata.audio_mime`) instead of `video/webm`.
+- A describe snapshot's `mime` for a recording keeps the uploader's
+  Content-Type only when it is an `audio/*` type; anything else — none,
+  `video/webm`, `text/html` — is replaced by the same table
+  (`metadata.audio_mime`). The header is the caller's word and was copied
+  into every snapshot unchecked.
 - A deployment that serves the private tree from its own web server
   (`PRIVATE_MEDIA_URLS = "public"`) gets that server's types; map `.webm`
   under the audio prefix there.
