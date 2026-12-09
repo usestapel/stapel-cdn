@@ -47,7 +47,7 @@ as passthrough file storage drops `images` from the tuple and is not asked to in
 | PREVIEW_SIZES | settings | preview tiers (w/h branches each). | no | `(160, 240, 480, 560, 720, 1080)` |
 | MAX_IMAGE_SIZE | env | upload size cap for images, bytes. | no | `20 * 1024 * 1024` |
 | ALLOWED_IMAGE_EXTENSIONS | settings | accepted image file extensions. Must be decodable by the deployment's libvips — `checks.E004` fails the boot when this advertises a format that build cannot read, rather than letting an uploader be told their file is invalid. The default is what a stock `stapel-cdn[images]` install decodes, so it passes E004 with nothing configured; widen it only alongside a libvips build that reads the added format (`.bmp` needs the ImageMagick module — libvips has no native BMP reader). | no | `.jpg .jpeg .png .gif .webp .avif .heic .heif` |
-| ALLOWED_VIDEO_EXTENSIONS | settings | accepted video file extensions. | no | `.mp4 .webm .mov .avi .mkv` |
+| ALLOWED_VIDEO_EXTENSIONS | settings | accepted video file extensions. `.3gp` and `.m4v` are what phone cameras write. | no | `.mp4 .webm .mov .avi .mkv .3gp .m4v` |
 | MAX_VIDEO_SIZE | env | upload size cap for videos, bytes — enforced before the body is hashed. | no | `100 * 1024 * 1024` |
 | ALLOWED_AUDIO_EXTENSIONS | settings | accepted audio file extensions (`AudioUploadView`; passthrough storage always accepts these). `.webm` is what a browser's MediaRecorder produces. | no | `.webm .ogg .opus .m4a .mp3 .wav .flac .aac` |
 | MAX_IMAGE_PIXELS | env | decompression-bomb cap — an upload wider*taller than this is refused. Exact since 0.10 (Pillow used to only raise above *2x* the configured number). | no | `50_000_000` |

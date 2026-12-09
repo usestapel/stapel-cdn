@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.32.0] — 2026-12-10
+
+Minor (pre-1.0: a visible behaviour change). No migration, no new setting.
+A document opened through its signed link now downloads instead of
+rendering in the tab; a page that embedded a private PDF by that URL (an
+`<iframe>`) gets a download instead.
+
+### Changed — a document downloads under its own name
+
+- `SignedMediaView` (`media/signed/<token>/`) served every file with
+  Django's default `Content-Disposition: inline; filename="<stored name>"`.
+  For a document that meant a PDF opened in the tab, and a save took the
+  stored name, which the storage had sanitized (spaces become
+  underscores). A browser ignores `<a download>` on a cross-origin URL —
+  which is what a chat attachment link redirecting here is — so the page
+  linking to the file could not fix it.
+- A file in the private `file/` tree (`File`: documents, archives) is now
+  served `attachment` with the uploader's `File.original_filename`
+  (`protected.download_name`), quoted for an ASCII name and as RFC 5987
+  `filename*=utf-8''<percent-encoded>` otherwise. Control characters are
+  removed from the name; a path no `File` row names falls back to the stored
+  basename.
+- Images (protected originals and clean copies), video and voice notes keep
+  `inline` and render in place, as before.
+- `PRIVATE_MEDIA_URLS = "public"`: the deployment's web server serves the
+  file and must set the header itself (MODULE.md has the nginx line).
+  Remote storage is not wired, so there is no presigned-URL form to cover.
+
+### Added — phone video formats
+
+- `ALLOWED_VIDEO_EXTENSIONS` default gains `.3gp` and `.m4v`, which phone
+  cameras and phone galleries write. A deployment that set the key keeps
+  its own list.
+- `metadata.VIDEO_MIME_TYPES` / `metadata.video_mime()` name the type of
+  every default video extension; a describe snapshot's `mime` for a video
+  comes from there (`.3gp` `video/3gpp`, `.m4v` `video/mp4`, `.mkv`
+  `video/x-matroska`). Before, it came from `mimetypes`, whose answer
+  depends on the host's `mime.types`: without it `.3gp` was `audio/3gpp`
+  and `.m4v` / `.mkv` were `application/octet-stream`.
+- Not changed: videos are still stored and served as uploaded. There is no
+  transcode, so an HEVC `.mov` plays only where the browser decodes HEVC,
+  and posters and duration still need the `video` submodule.
+
 ## [0.31.4] — 2026-12-09
 
 Patch. No migration, no new setting, no new operation. The contract files

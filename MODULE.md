@@ -277,7 +277,7 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `SWEEP_UNCLAIMED_SCHEDULE` | `{"minute": "0"}` | Crontab kwargs for the unclaimed-media sweep, consumed by `tasks.get_cdn_beat_schedule()`. See *Background work* below. |
 | `MAX_IMAGE_SIZE` | `20 * 1024 * 1024` (20 MiB) | Upload size cap, checked before hashing. |
 | `ALLOWED_IMAGE_EXTENSIONS` | `.jpg .jpeg .png .gif .webp .avif .heic .heif` | Image extension allowlist in views, serializers and `validate_image_file`. The default is exactly what a stock `pip install stapel-cdn[images]` decodes (the pyvips[binary] wheel carries jpeg/png/gif/webp/libheif), so it never trips `E004` out of the box — `.bmp` was in it until 0.17.1 and libvips has no native BMP reader at all. Widening it (`.bmp` via ImageMagick, `.tif`, `.svg`, `.jxl`, `.jp2`) is exactly what `E004` probes. |
-| `ALLOWED_VIDEO_EXTENSIONS` | `.mp4 .webm .mov .avi .mkv` | Video extension allowlist (`FileUploadSerializer`, `VideoUploadView`). |
+| `ALLOWED_VIDEO_EXTENSIONS` | `.mp4 .webm .mov .avi .mkv .3gp .m4v` | Video extension allowlist (`FileUploadSerializer`, `VideoUploadView`). A describe snapshot's `mime` comes from `metadata.VIDEO_MIME_TYPES` (`.3gp` `video/3gpp`, `.m4v` `video/mp4`), not from the host's `mime.types`; an extension added here outside that table falls back to `mimetypes`. |
 | `ALLOWED_AUDIO_EXTENSIONS` | `.webm .ogg .opus .m4a .mp3 .wav .flac .aac` | Audio extension allowlist (`AudioUploadView`; passthrough storage always accepts these regardless of `ENABLED_SUBMODULES`). `.webm` leads because that is what a browser's `MediaRecorder` produces, and it is deliberately shared with `ALLOWED_VIDEO_EXTENSIONS` — the container is the same, the endpoint the caller chose decides which model the bytes become. Active since 0.21.0; reserved (and CFG006-silenced) before that, when the model had no intake. |
 | `MAX_IMAGE_PIXELS` | `50_000_000` | Decompression-bomb cap: an upload above this many pixels is refused. Exact since 0.10 — Pillow used to only raise above *2x* the configured number. |
 | `MAX_AUDIO_SIZE` | `50 * 1024 * 1024` (50 MiB) | Upload size cap for audio recordings, checked before the body is hashed (`AudioUploadView`). Over it: 413. |
@@ -554,7 +554,19 @@ names one path and resolves only inside the two trees. The Content-Type is
 `protected.served_content_type()`: the extension's type, except in the private
 `audio/` tree, where `metadata.AUDIO_MIME_TYPES` answers (`.webm` is
 `audio/webm`, not `video/webm`; `.m4a` is `audio/mp4`). The uploader's
-Content-Type header is never what is served. Protected names are
+Content-Type header is never what is served. A generic file (the private
+`file/` tree) is served with `Content-Disposition: attachment` and the
+uploader's `File.original_filename` (`protected.download_name`; RFC 6266, a
+non-ASCII name as `filename*=utf-8''<percent-encoded>`), so a link to it
+saves under its name even across origins, where a browser ignores
+`<a download>`. Images, video and voice notes are served `inline` with the
+stored name, so they keep rendering in place. With
+`PRIVATE_MEDIA_URLS = "public"` the deployment's web server serves the file
+and sets the header itself (nginx: `add_header Content-Disposition
+"attachment";` on the private `file/` location; the browser then takes the
+stored name from the URL). Remote storage is not wired (`s3` extra unused),
+so there is no presigned-URL form to cover; one would pass the same value as
+`ResponseContentDisposition`. Protected names are
 always signed; private names unless `PRIVATE_MEDIA_URLS = "public"`
 (`checks.W016` warns, and also warns when `PRIVATE_MEDIA_PREFIX` is empty).
 

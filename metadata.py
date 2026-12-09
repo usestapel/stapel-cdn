@@ -245,6 +245,32 @@ AUDIO_MIME_TYPES = {
 }
 
 
+#: The type a video container is described as. ``mimetypes`` reads the host's
+#: ``mime.types`` on top of a small builtin table, so the answer differs by
+#: machine: without that file ``.3gp`` is ``audio/3gpp`` and ``.m4v`` and
+#: ``.mkv`` are unknown. Covers every default ``ALLOWED_VIDEO_EXTENSIONS``
+#: entry. ``.m4v`` is an MP4 container and is described as ``video/mp4``,
+#: the type a ``<video>`` element is asked to play.
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".3gp": "video/3gpp",
+    ".avi": "video/x-msvideo",
+    ".mkv": "video/x-matroska",
+}
+
+
+def video_mime(filename_or_ext: str, fallback: str = "application/octet-stream") -> str:
+    """:func:`guess_mime` for a file known to be a video."""
+    name = filename_or_ext or ""
+    ext = os.path.splitext(name if not name.startswith(".") else f"file{name}")[1].lower()
+    if ext in VIDEO_MIME_TYPES:
+        return VIDEO_MIME_TYPES[ext]
+    return guess_mime(name, fallback)
+
+
 def audio_mime(filename_or_ext: str, fallback: str = "application/octet-stream") -> str:
     """:func:`guess_mime` for a file known to be a recording.
 
@@ -448,7 +474,7 @@ def _video_snapshot(video) -> dict:
     return _snapshot(
         video,
         kind=classify_object(video),
-        mime=guess_mime(video.file_extension or video.original_filename),
+        mime=video_mime(video.file_extension or video.original_filename),
         width=width,
         height=height,
         duration_ms=int(video.duration * 1000) if video.duration else None,

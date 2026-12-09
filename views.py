@@ -445,7 +445,7 @@ Enforced before the body is hashed; over it the answer is 413.
                     "file": {
                         "type": "string",
                         "format": "binary",
-                        "description": "Video file to upload (mp4, webm, mov, avi, mkv)",
+                        "description": "Video file to upload (mp4, webm, mov, avi, mkv, 3gp, m4v)",
                     }
                 },
                 "required": ["file"],
@@ -1586,15 +1586,26 @@ not expire; a URL to a private object is signed and does.
         )
 
 
-def _protected_file_response(path: str):
-    """Stream a protected file; never cacheable by a shared cache."""
+def _protected_file_response(path: str, *, download: bool = False):
+    """Stream a protected file; never cacheable by a shared cache.
+
+    With ``download``, a generic file (``protected.download_name``) carries
+    ``Content-Disposition: attachment`` with its original name, encoded per
+    RFC 6266 / 5987 (``filename*=utf-8''…`` for a non-ASCII name). A browser
+    ignores ``<a download>`` on a cross-origin URL, so the header is the only
+    way a link to the CDN saves the file under its name. Every other file is
+    served without the header, as before, and renders in place.
+    """
     from django.http import FileResponse
 
-    from .protected import served_content_type
+    from .protected import download_name, served_content_type
 
+    name = download_name(path) if download else None
     response = FileResponse(
         open(path, "rb"),  # noqa: SIM115 - FileResponse closes it
         content_type=served_content_type(path),
+        as_attachment=name is not None,
+        filename=name or "",
     )
     response["Cache-Control"] = "private, no-store"
     response["X-Robots-Tag"] = "noindex"
@@ -1611,6 +1622,10 @@ class SignedMediaView(APIView):
     it may fetch until it expires (``SIGNED_MEDIA_TTL_SECONDS``): that is what
     lets a vision provider fetch the clean copy by URL. Expired, forged and
     unknown tokens all answer the same 404.
+
+    A generic file (a document, an archive) is served with
+    ``Content-Disposition: attachment`` and its original name; images, video
+    and voice notes are served ``inline``.
     """
 
     stapel_anonymous_access = ANONYMOUS_ALLOWED
@@ -1628,7 +1643,7 @@ class SignedMediaView(APIView):
         path = resolve_token(token)
         if path is None:
             return StapelErrorResponse(404, ERR_404_MEDIA_NOT_FOUND)
-        return _protected_file_response(path)
+        return _protected_file_response(path, download=True)
 
 
 @extend_schema(tags=["Images"])

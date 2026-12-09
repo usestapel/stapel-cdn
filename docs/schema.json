@@ -778,7 +778,7 @@
     "/cdn/api/v1/media/signed/{token}/": {
       "get": {
         "operationId": "cdn_signed_media",
-        "description": "Serve one protected file behind a short-lived signed token.\n\nThe token (``stapel_cdn.protected.signed_url``) is minted only for\ninternal readers — ``cdn.describe`` with ``{\"clean\": true}`` is a comm\nFunction — and names one path inside the protected tree. Anyone holding\nit may fetch until it expires (``SIGNED_MEDIA_TTL_SECONDS``): that is what\nlets a vision provider fetch the clean copy by URL. Expired, forged and\nunknown tokens all answer the same 404.",
+        "description": "Serve one protected file behind a short-lived signed token.\n\nThe token (``stapel_cdn.protected.signed_url``) is minted only for\ninternal readers — ``cdn.describe`` with ``{\"clean\": true}`` is a comm\nFunction — and names one path inside the protected tree. Anyone holding\nit may fetch until it expires (``SIGNED_MEDIA_TTL_SECONDS``): that is what\nlets a vision provider fetch the clean copy by URL. Expired, forged and\nunknown tokens all answer the same 404.\n\nA generic file (a document, an archive) is served with\n``Content-Disposition: attachment`` and its original name; images, video\nand voice notes are served ``inline``.",
         "summary": "Fetch a protected file by signed token",
         "parameters": [
           {
@@ -1631,7 +1631,7 @@
                   "file": {
                     "type": "string",
                     "format": "binary",
-                    "description": "Video file to upload (mp4, webm, mov, avi, mkv)"
+                    "description": "Video file to upload (mp4, webm, mov, avi, mkv, 3gp, m4v)"
                   }
                 },
                 "required": [
@@ -2765,7 +2765,7 @@
           "file": {
             "type": "string",
             "format": "binary",
-            "description": "The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif. Videos: mp4, webm, mov, avi, mkv."
+            "description": "The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif. Videos: mp4, webm, mov, avi, mkv, 3gp, m4v."
           },
           "type": {
             "type": "string",

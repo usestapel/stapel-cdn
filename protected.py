@@ -128,12 +128,40 @@ def served_content_type(path: str) -> str:
     """
     from .metadata import audio_mime, guess_mime
 
-    root = os.path.realpath(settings.MEDIA_ROOT)
-    rel = os.path.relpath(os.path.realpath(path), root).replace(os.sep, "/")
+    rel = _rel_to_media_root(path)
     prefix = private_prefix()
     if prefix and rel.startswith(f"{prefix}audio/"):
         return audio_mime(path)
     return guess_mime(path)
+
+
+def _rel_to_media_root(path: str) -> str:
+    root = os.path.realpath(settings.MEDIA_ROOT)
+    return os.path.relpath(os.path.realpath(path), root).replace(os.sep, "/")
+
+
+def download_name(path: str) -> str | None:
+    """The name a generic file downloads as, or ``None`` to serve inline.
+
+    Only the private ``file/`` tree (documents, archives) is a download:
+    images, video and voice notes keep rendering in place. The name is the
+    uploader's ``File.original_filename``, which may be non-ASCII; the stored
+    basename is the fallback when no row names this path.
+    """
+    prefix = private_prefix()
+    rel = _rel_to_media_root(path)
+    if not prefix or not rel.startswith(f"{prefix}file/"):
+        return None
+    from .models import File
+
+    name = (
+        File.objects.filter(original=rel)
+        .values_list("original_filename", flat=True)
+        .first()
+    )
+    name = os.path.basename(str(name or "").replace("\\", "/")) or os.path.basename(rel)
+    # Control characters cannot travel in a header value.
+    return "".join(ch for ch in name if ch.isprintable()) or "download"
 
 
 def resolve_token(token: str) -> str | None:

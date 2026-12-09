@@ -174,8 +174,10 @@ DEFAULTS = {
     "ALLOWED_IMAGE_EXTENSIONS": (
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".heif",
     ),
+    # `.3gp` and `.m4v` are what phone cameras and older phone galleries
+    # write; `metadata.VIDEO_MIME_TYPES` names the type of every entry here.
     "ALLOWED_VIDEO_EXTENSIONS": (
-        ".mp4", ".webm", ".mov", ".avi", ".mkv",
+        ".mp4", ".webm", ".mov", ".avi", ".mkv", ".3gp", ".m4v",
     ),
     # Upload size cap for videos (bytes) — 100 MB. The number is not new: the
     # endpoint's own OpenAPI description has always told callers "Maximum file
