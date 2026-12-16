@@ -128,6 +128,21 @@ class ImageProcessingService:
         scale = target / native
         return img.resize(scale)
 
+    @classmethod
+    def _save_bare(cls, img: pyvips.Image, path: str | None = None, webpsave_buffer: bool = False):
+        """Encode one variant as WebP carrying nothing but its ICC profile.
+
+        Every variant goes through here, so no rendition can carry the
+        original's EXIF/XMP/IPTC (GPS included). Rotation is baked into the
+        pixels first: the Orientation tag is metadata and does not survive, and
+        a variant must display the way the original does.
+        """
+        img = img.autorot()
+        keep = pyvips.enums.ForeignKeep.ICC
+        if webpsave_buffer:
+            return img.webpsave_buffer(Q=cls.WEBP_QUALITY, keep=keep)
+        return img.webpsave(path, Q=cls.WEBP_QUALITY, keep=keep)
+
     @staticmethod
     def _merge_variants_meta(
         image_model,
@@ -238,7 +253,7 @@ class ImageProcessingService:
             log_lines.append(
                 f"  Embedded thumbnail: {thumb.width}x{thumb.height} ({embed_time}ms)"
             )
-            current = cls._resize(thumb, max_size, axis="min").copy_memory()
+            current = cls._resize(thumb.autorot(), max_size, axis="min").copy_memory()
         else:
             log_lines.append("  No embedded thumbnail, using shrink-on-load")
             start = time.perf_counter()
@@ -255,7 +270,7 @@ class ImageProcessingService:
                     file_path, target_width, height=10_000_000, size="down"
                 )
             else:
-                current = pyvips.Image.new_from_file(file_path)
+                current = pyvips.Image.new_from_file(file_path).autorot()
             current = current.copy_memory()
             log_lines.append(
                 f"  Load min-side {max_size}px: {int((time.perf_counter() - start) * 1000)}ms"
@@ -274,7 +289,7 @@ class ImageProcessingService:
             # blur-up placeholder costs no second decode and no re-read of
             # the file just written (SERVICE-BACKLOG §35 item 9а: the
             # micro-preview is generated in the SAME libvips pass).
-            buffer = current.webpsave_buffer(Q=cls.WEBP_QUALITY)
+            buffer = cls._save_bare(current, webpsave_buffer=True)
             with open(
                 os.path.join(output_dir, renditions.thumbnail_name(name)), "wb"
             ) as handle:
@@ -377,7 +392,7 @@ class ImageProcessingService:
                     f"({int((time.perf_counter() - start) * 1000)}ms)"
                 )
             else:
-                current = pyvips.Image.new_from_file(file_path)
+                current = pyvips.Image.new_from_file(file_path).autorot()
                 log_lines.append(
                     f"  [{axis}] loaded as-is: {current.width}x{current.height} "
                     f"({int((time.perf_counter() - start) * 1000)}ms)"
@@ -397,14 +412,12 @@ class ImageProcessingService:
                     else current
                 )
                 rendition = renditions.preview_name(name, axis)
-                output.webpsave(
-                    os.path.join(output_dir, rendition), Q=cls.WEBP_QUALITY
-                )
+                cls._save_bare(output, os.path.join(output_dir, rendition))
                 watermarked = output is not current
                 clean_path = renditions.absolute(clean_rel_path(image_model, rendition))
                 if watermarked and cdn_settings.WATERMARK_KEEP_CLEAN:
                     os.makedirs(os.path.dirname(clean_path), exist_ok=True)
-                    current.webpsave(clean_path, Q=cls.WEBP_QUALITY)
+                    cls._save_bare(current, clean_path)
                 elif os.path.exists(clean_path):
                     os.unlink(clean_path)
 

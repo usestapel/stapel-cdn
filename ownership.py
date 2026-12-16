@@ -148,11 +148,21 @@ def create_media(model, **fields):
     whether to unlink the shared blob either finishes first (the upload then
     rewrites the bytes) or sees the new row and keeps the file.
     """
-    from django.db import transaction
+    from django.db import IntegrityError, transaction
 
-    with transaction.atomic():
-        lock_sibling_group(model, fields["file_hash"], fields.get("type"))
-        return model.objects.create(**fields)
+    try:
+        with transaction.atomic():
+            lock_sibling_group(model, fields["file_hash"], fields.get("type"))
+            return model.objects.create(**fields)
+    except IntegrityError:
+        # Two identical uploads at the same moment: the other one won the
+        # unique (hash, type, owner) constraint. Same answer as the dedup
+        # path -- hand back the row that exists.
+        lookup = {k: fields[k] for k in ("file_hash", "type", "uploaded_by") if k in fields}
+        existing = model.objects.filter(**lookup).first()
+        if existing is None:
+            raise
+        return existing
 
 
 def owner_usage(principal) -> tuple[int, int]:

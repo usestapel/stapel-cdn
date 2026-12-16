@@ -1,5 +1,94 @@
 # Changelog
 
+## [0.34.0] — 2026-12-16
+
+Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`), a
+new command `cdn_strip_location_metadata`, a new error key
+`error.400.image_not_sanitizable` (`docs/errors.json`, `docs/schema.v2.json`);
+`docs/schema.json` byte-identical. Pre-1.0 minor: behaviour change, see
+*Changed*.
+
+### Added — no geolocation in any downloadable image
+
+- **Originals are re-encoded before they are written.** `Image.save()` replaces
+  the pending upload with `geostrip.sanitize_image(bytes)`: libvips decodes
+  the image and writes a fresh file carrying pixels and the ICC profile only
+  (`keep=icc`), with the EXIF orientation baked into the pixels. No input
+  metadata byte is copied, so EXIF/GPS, XMP (any vocabulary), IPTC, Photoshop
+  resources, MPF/secondary images, embedded thumbnails and trailers cannot
+  survive by construction; the output is read back and refused if any metadata
+  field or marker is present. Every upload route goes through `Image.save()`
+  (upload endpoints, `cdn.import_from_url`, the admin).
+  Output format: JPEG -> JPEG q95, PNG -> PNG (lossless), WebP -> WebP
+  (lossless when the source is, else q95), GIF -> GIF with all frames when
+  this libvips can write GIF (else a PNG of the first frame),
+  HEIC/HEIF/AVIF -> JPEG q95 (alpha flattened on white). The stored
+  `file_extension`, `original_size`, `original_width/height` describe the
+  stored file; `file_hash` still names the bytes the client sent, so
+  `file/exists/` and dedup behave as before.
+- **Fail closed.** An image that cannot be decoded or re-encoded, exceeds
+  `MAX_IMAGE_PIXELS`, or exceeds the 30 s budget is refused with
+  `400 error.400.image_not_sanitizable` (import-from-URL: `ImageImportError`
+  code `image_not_sanitizable`); nothing is stored. With the setting on and
+  libvips missing every image is refused: set the setting to `False` on a
+  passthrough deployment.
+- **Decoding runs in a child process** (`_sanitize_worker.py`, wall-clock
+  timeout, pixel cap). Fuzzing found libvips aborting the interpreter on
+  damaged input (glib "VIPS-WARNING (recursed)"); a crash, hang or memory blow
+  now costs one disposable process and refuses the upload. Cost: roughly one
+  interpreter start (~0.1 s) per image upload.
+- `manage.py cdn_strip_location_metadata [--dry-run]` cleans what was stored
+  before 0.34. Per `(type, file_hash)` group, under
+  `ownership.lock_sibling_group`: inspect the original and every variant with
+  libvips; if any carries metadata, re-render the variants first, then
+  atomically replace the original (a HEIC/AVIF original becomes a JPEG, its
+  name and `file_extension` updated on every row of the group), then read
+  everything back. "Done" means original AND all variants are clean, so a
+  crash midway is picked up by the next run. Each group is guarded
+  (failures are reported and the sweep continues); `--dry-run` only inspects.
+  Idempotent. Prints counts (stripped / already clean / missing / failed /
+  rows updated).
+
+- **Bounds and plumbing.** `SANITIZE_TIMEOUT_S` (default 20 s),
+  `SANITIZE_MAX_CONCURRENCY` (default 2 per process; exhausted -> retryable
+  `503 error.503.image_sanitizer_busy`), `SANITIZE_PYTHON` (set under
+  uWSGI/mod_wsgi). The re-encoded output is held to `MAX_IMAGE_SIZE` too
+  (`413`). The routes sanitise before the quota check and before the
+  sibling-group lock, so a slow decode never holds the lock and quota counts
+  the stored size. The child gets a minimal environment, no secrets.
+  `checks.W018` warns when HEIC is allowed but this libvips cannot decode
+  HEVC. The upload validator still reads headers in the web process (header
+  only, as before).
+- An upload waits up to `SANITIZE_QUEUE_WAIT_S` (10 s) for a decoder slot before the 503, which carries `Retry-After`. `checks.W019` runs the sanitiser once at boot and warns when the child cannot run. Two identical uploads at once no longer 500 on the unique constraint: the loser gets the existing row. `original_filename` stays the client's name.
+- The command rewrites every distinct stored file of a group (siblings under
+  another filename too), deletes old files only after commit and only when no
+  row references them, and removes the files it wrote if the attempt rolls back.
+
+### Changed — variants carry nothing but ICC
+
+- Every rendition (thumbnails, previews, the `clean/` copies, the inline
+  preview) is encoded through `ImageProcessingService._save_bare`: ICC only,
+  rotation baked in (`autorot`). Before, libvips carried the original's
+  EXIF/XMP (GPS included) into the WebP files. Thumbnails and previews loaded
+  without libvips' auto-rotation are now rotated too, so `variants_meta`
+  width/height match the displayed image.
+
+### Trade-offs
+
+- **Every JPEG/WebP upload is re-encoded** (q95, one generation of loss), and
+  `cdn_strip_location_metadata` re-encodes legacy camera JPEGs the same way.
+  A HEIC grows roughly 2x as a JPEG. Each upload pays ~70 ms of child-process
+  start-up. The command takes on the order of 3 h per 10k groups.
+
+- JPEG and lossy WebP originals are re-encoded once (q95): a slight
+  generation loss and a different byte size. PNG is lossless. HEIC/AVIF are
+  stored as JPEG. EXIF that is not location (camera model, exposure) is gone
+  too: "strip everything but ICC" is the only rule that is safe by
+  construction.
+- An animated WebP/GIF keeps its frames; if this libvips cannot write GIF a
+  GIF becomes a still PNG.
+- Run `cdn_strip_location_metadata` once after upgrading.
+
 ## [0.33.1] — 2026-12-16
 
 Patch. No migration, no new setting, `docs/schema.json` byte-identical.

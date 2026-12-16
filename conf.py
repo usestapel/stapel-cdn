@@ -360,6 +360,26 @@ DEFAULTS = {
     # cron). checks.W013 warns when this process runs beat for other work
     # and the sweep entry is absent. Hourly is plenty against a 48 h TTL.
     "SWEEP_UNCLAIMED_SCHEDULE": {"minute": "0"},
+    # --- location privacy ------------------------------------------------
+    # Remove geographic / shooting-place metadata (EXIF GPS IFD, XMP and
+    # IPTC location fields) from every image original BEFORE it is written,
+    # losslessly (`geostrip.strip_location`, no re-encode), and encode every
+    # variant without metadata. Orientation is preserved. `file_hash` stays
+    # the hash of the bytes the client sent (the `file/exists/` lookup key).
+    # Existing originals: `manage.py cdn_strip_location_metadata`.
+    "STRIP_LOCATION_METADATA": True,
+    # The decode runs in a child interpreter. `SANITIZE_PYTHON` names it
+    # (default: sys.executable when that is a python, else sys.prefix/bin/python;
+    # under uWSGI / mod_wsgi sys.executable is the server, so set it there).
+    # `SANITIZE_TIMEOUT_S` kills a decode that runs longer (keep it under the
+    # web server's request timeout, gunicorn's default is 30 s).
+    # `SANITIZE_MAX_CONCURRENCY` bounds simultaneous child decoders per process;
+    # when all slots are busy the upload is refused with a retryable 503.
+    "SANITIZE_PYTHON": None,
+    "SANITIZE_TIMEOUT_S": 20,
+    "SANITIZE_MAX_CONCURRENCY": 2,
+    # Seconds an upload waits for a free decoder slot before the retryable 503.
+    "SANITIZE_QUEUE_WAIT_S": 10,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,

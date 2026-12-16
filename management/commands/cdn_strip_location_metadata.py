@@ -1,0 +1,197 @@
+"""Remove location metadata from the images already in storage.
+
+    python manage.py cdn_strip_location_metadata [--dry-run]
+
+Since 0.34.0 every new original is re-encoded without metadata before it is
+written (``STAPEL_CDN["STRIP_LOCATION_METADATA"]``); this is the sweep for what
+was stored before. Per ``(type, file_hash)`` group -- the unit that shares one
+blob on disk -- under the sibling-group lock:
+
+1. inspect the stored original and every variant with libvips (EXIF, XMP,
+   IPTC and friends; a group is "done" only when ALL of them are clean);
+2. re-render the variants from the original (they are written without
+   metadata), THEN
+3. atomically replace each distinct stored original of the group with its
+   metadata-free re-encode
+   (``geostrip.sanitize_image``: JPEG q95, PNG lossless, HEIC/AVIF become
+   JPEG with the stored name and ``file_extension`` updated on every row);
+4. read everything back; a group that still carries metadata is reported as
+   failed.
+
+A crash anywhere leaves the group not-done, so the next run picks it up.
+``file_hash`` is not recomputed. Any exception is caught per group (reported
+as failed, the sweep continues). ``--dry-run`` only inspects: nothing is
+re-encoded or written. Idempotent -- a clean group is skipped untouched.
+"""
+import os
+
+from django.core.management.base import BaseCommand
+from django.db import transaction
+
+
+class Command(BaseCommand):
+    help = (
+        "Strip EXIF/XMP/IPTC metadata (incl. GPS) from stored image originals "
+        "and variants. Idempotent."
+    )
+
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Count the groups that carry metadata; re-encode and write nothing.",
+        )
+
+    def handle(self, *args, **options):
+        from stapel_cdn.models import Image
+
+        dry = options["dry_run"]
+        report = {"groups": 0, "stripped": 0, "clean": 0, "missing": 0, "failed": 0, "rows_updated": 0}
+        groups = Image.objects.order_by().values_list("type", "file_hash").distinct()
+        for image_type, file_hash in list(groups):
+            report["groups"] += 1
+            label = f"{image_type}/{file_hash[:12]}"
+            try:
+                outcome = self._group(Image, image_type, file_hash, dry, report)
+            except Exception as exc:  # one bad group must not stop the sweep
+                report["failed"] += 1
+                self.stderr.write(f"  FAILED {label}: {type(exc).__name__}: {exc}")
+                continue
+            if outcome == "stripped":
+                self.stdout.write(f"  {'would strip' if dry else 'stripped'} {label}")
+
+        verb = "would strip" if dry else "stripped"
+        self.stdout.write(
+            f"cdn_strip_location_metadata: {verb} {report['stripped']} group(s) "
+            f"of {report['groups']}; {report['clean']} already clean, "
+            f"{report['missing']} missing, {report['failed']} failed, "
+            f"{report['rows_updated']} row(s) updated"
+        )
+
+    # -- one group ---------------------------------------------------------
+
+    def _group(self, Image, image_type, file_hash, dry, report):
+        from stapel_cdn.geostrip import metadata_fields, sanitize_image
+        from stapel_cdn.ownership import lock_sibling_group
+        from stapel_cdn.services import ImageProcessingService
+
+        label = f"{image_type}/{file_hash[:12]}"
+        with transaction.atomic():
+            rows = lock_sibling_group(Image, file_hash, image_type)
+            if not rows:
+                return "empty"
+            lead = rows[0]
+            storage = lead.original.storage
+            # Rows of one group may sit on different stored names (another
+            # uploader, another filename); every distinct file is judged and
+            # rewritten on its own.
+            names = sorted({r.original.name for r in rows if r.original.name})
+            present = [n for n in names if storage.exists(n)]
+            if not present:
+                report["missing"] += 1
+                self.stderr.write(f"  missing {label}: no stored original")
+                return "missing"
+
+            raws = {}
+            for name in present:
+                with storage.open(name, "rb") as handle:
+                    raws[name] = handle.read()
+            dirty_names = [n for n in present if metadata_fields(raws[n])]
+            variants = self._variant_paths(lead)
+            variants_dirty = any(metadata_fields(self._read(p)) for p in variants)
+            if not dirty_names and not variants_dirty:
+                report["clean"] += 1
+                return "clean"
+            report["stripped"] += 1
+            if dry:
+                return "stripped"
+
+            written = []
+            retired = []
+            try:
+                # Variants first: they never depend on what the original carries.
+                self._rerender(lead, ImageProcessingService)
+                for name in dirty_names:
+                    clean = sanitize_image(raws[name])
+                    new_name = os.path.splitext(name)[0] + clean.extension
+                    existed = storage.exists(new_name)
+                    self._write(storage, new_name, clean.data)
+                    if new_name != name:
+                        if not existed:
+                            written.append(new_name)  # only files THIS attempt created
+                        retired.append(name)
+                    report["rows_updated"] += Image.objects.filter(
+                        pk__in=[r.pk for r in rows if r.original.name == name]
+                    ).update(
+                        original=new_name,
+                        file_extension=clean.extension,
+                        original_size=len(clean.data),
+                        original_width=clean.width,
+                        original_height=clean.height,
+                    )
+                # Judge by reading back every row's file and every variant.
+                leftovers = []
+                for row in Image.objects.filter(pk__in=[r.pk for r in rows]):
+                    leftovers += metadata_fields(self._read(storage.path(row.original.name)))
+                for path in self._variant_paths(lead):
+                    leftovers += metadata_fields(self._read(path))
+                if leftovers:
+                    raise RuntimeError(f"metadata still present after the rewrite: {leftovers}")
+            except Exception:
+                # The DB rolls back to the old names: keep their files, drop
+                # the new ones this attempt created.
+                for new_name in written:
+                    storage.delete(new_name)
+                raise
+
+            # Old files go only once the new state is committed, and only
+            # when no row still points at them.
+            def retire(names=tuple(retired)):
+                for name in names:
+                    if not Image.objects.filter(original=name).exists() and storage.exists(name):
+                        storage.delete(name)
+
+            transaction.on_commit(retire)
+            return "stripped"
+
+    @staticmethod
+    def _write(storage, name, data):
+        path = storage.path(name)
+        tmp = path + ".geostrip"
+        with open(tmp, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)  # atomic: readers see the old or the new file
+
+    @staticmethod
+    def _read(path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    @staticmethod
+    def _variant_paths(image):
+        from django.conf import settings
+
+        from stapel_cdn.management.commands.regenerate_media import _VARIANT_FILE_RE
+        from stapel_cdn.protected import CLEAN_DIR, protected_rel_dir
+        from stapel_cdn.renditions import image_public_dir
+
+        paths = []
+        for rel in (image_public_dir(image), os.path.join(protected_rel_dir(image), CLEAN_DIR)):
+            directory = os.path.join(settings.MEDIA_ROOT, rel)
+            if os.path.isdir(directory):
+                paths += [
+                    os.path.join(directory, n)
+                    for n in sorted(os.listdir(directory))
+                    if _VARIANT_FILE_RE.match(n)
+                ]
+        return paths
+
+    @staticmethod
+    def _rerender(image, service):
+        from stapel_cdn.management.commands.regenerate_media import Command as Regen
+
+        Regen()._remove_variant_files(image)
+        image.variants_meta = []
+        image.is_processed = False
+        image.save(update_fields=["variants_meta", "is_processed"])
+        service.process_image(image)

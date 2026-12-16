@@ -172,7 +172,14 @@ def pytest_configure(config):
             # "product" throughout as a second, generic image type — kept
             # here so the *test environment* still exercises a
             # multi-type deployment without rewriting every fixture.
-            STAPEL_CDN={"ASSET_TYPES": ("avatar", "product")},
+            # The shipped default re-encodes every upload and refuses what it
+            # cannot decode; the older tests store placeholder bytes, so the
+            # suite runs with it off and tests/test_strip_location.py turns
+            # it on (and asserts the shipped default is True).
+            STAPEL_CDN={
+                "ASSET_TYPES": ("avatar", "product"),
+                "STRIP_LOCATION_METADATA": False,
+            },
         )
         import django
         django.setup()

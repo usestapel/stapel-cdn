@@ -777,6 +777,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.invalid_format",
               "error.400.invalid_image_type"
             ]
@@ -840,7 +841,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }
@@ -1352,6 +1354,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.invalid_format"
             ]
           },
@@ -1414,7 +1417,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }
@@ -1767,6 +1771,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.image_type_required",
               "error.400.invalid_format",
               "error.400.invalid_image_type"
@@ -1831,7 +1836,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }

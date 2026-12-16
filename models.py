@@ -406,6 +406,8 @@ class Image(models.Model):
             if not self.original_size:
                 self.original_size = self.original.size
 
+            self._sanitize_original()
+
             # Get image dimensions using pyvips (supports HEIC/HEIF).
             #
             # cdn-modularity.md §0.3: this used to be a single broad
@@ -467,6 +469,33 @@ class Image(models.Model):
                     self.original_height = self.original_height or 1
 
         super().save(*args, **kwargs)
+
+    def _sanitize_original(self):
+        """Replace the pending upload with its metadata-free re-encode.
+
+        Runs before the FileField writes the bytes, so an upload carrying
+        geolocation never reaches storage; a file that cannot be re-encoded
+        raises ``LocationStripRefused`` (a ``ValidationError``) and nothing is
+        stored. ``file_hash`` keeps naming the bytes the client sent (the
+        ``file/exists/`` lookup key); extension, size and dimensions describe
+        the stored file (HEIC/AVIF become JPEG).
+        """
+        if not cdn_settings.STRIP_LOCATION_METADATA:
+            return
+        if getattr(self.original, "_committed", True):
+            return  # already in storage (a path, not a pending upload)
+        from .geostrip import sanitize_upload
+
+        pending = getattr(self.original, "file", None)
+        if getattr(pending, "_stapel_sanitized", False):
+            clean = pending.sanitized  # the route sanitised it before locking
+        else:
+            pending = sanitize_upload(self.original.file)
+            self.original = pending
+            clean = pending.sanitized
+        self.file_extension = clean.extension
+        self.original_size = len(clean.data)
+        self.original_width, self.original_height = clean.width, clean.height
 
 
 def _variant_url_property(size):

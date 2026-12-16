@@ -129,6 +129,8 @@ ignore = ["E501"]
 
 [tool.coverage.run]
 omit = ["*/tests/*", "*/conftest.py", "*/migrations/*"]
+# `_sanitize_worker.py` runs in a child interpreter (`python -I`); measure it too.
+patch = ["subprocess"]
 
 [tool.pytest.ini_options]
 django_find_project = false

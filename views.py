@@ -80,7 +80,9 @@ from stapel_cdn.errors import (
     ERR_404_MEDIA_NOT_FOUND,
     ERR_404_NO_IMAGES,
     ERR_413_FILE_TOO_LARGE,
+    ERR_400_IMAGE_NOT_SANITIZABLE,
     ERR_503_IMAGE_DECODER_UNAVAILABLE,
+    ERR_503_IMAGE_SANITIZER_BUSY,
 )
 from stapel_cdn.ownership import dedup_scope_q, quota_exceeded
 from stapel_cdn.validators import sniff_is_active_content, validate_image_file
@@ -99,6 +101,12 @@ from .dto import (
     FileUploadResponse as FileUploadResponseDTO,
 )
 from .metadata import DESCRIBE_MANY_LIMIT
+from .geostrip import (
+    LocationStripBusy,
+    LocationStripRefused,
+    LocationStripTooLarge,
+    sanitize_upload,
+)
 from .ownership import create_media
 from .models import (
     Audio,
@@ -191,6 +199,18 @@ def _validate_image_upload(uploaded_file):
     except ValidationError:
         return StapelErrorResponse(400, ERR_400_INVALID_FORMAT)
     return None
+
+
+def _sanitize_refusal(exc):
+    """The HTTP answer for an image the location-privacy pass refused."""
+    logger.warning("image upload refused: %s", exc.reason)
+    if isinstance(exc, LocationStripBusy):
+        response = StapelErrorResponse(503, ERR_503_IMAGE_SANITIZER_BUSY)
+        response["Retry-After"] = "5"
+        return response
+    if isinstance(exc, LocationStripTooLarge):
+        return StapelErrorResponse(413, ERR_413_FILE_TOO_LARGE)
+    return StapelErrorResponse(400, ERR_400_IMAGE_NOT_SANITIZABLE)
 
 
 def _validate_video_upload(uploaded_file):
@@ -373,6 +393,11 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
                 status=status.HTTP_200_OK,
             )
 
+        try:
+            uploaded_file = sanitize_upload(uploaded_file)
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
+
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
@@ -387,7 +412,9 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type=upload_type,
@@ -396,6 +423,8 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
         except Exception:
             return error_500_internal()
 
@@ -926,6 +955,11 @@ Enforced before the body is hashed; over it the answer is 413.
                 status=status.HTTP_200_OK,
             )
 
+        try:
+            uploaded_file = sanitize_upload(uploaded_file)
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
+
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
@@ -937,7 +971,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type="avatar",
@@ -946,6 +982,8 @@ Enforced before the body is hashed; over it the answer is 413.
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
         except Exception:
             return error_500_internal()
 
@@ -1041,6 +1079,11 @@ Enforced before the body is hashed; over it the answer is 413.
                 status=status.HTTP_200_OK,
             )
 
+        try:
+            uploaded_file = sanitize_upload(uploaded_file)
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
+
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
@@ -1052,7 +1095,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type=image_type,
@@ -1061,6 +1106,8 @@ Enforced before the body is hashed; over it the answer is 413.
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
         except Exception:
             return error_500_internal()
 

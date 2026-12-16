@@ -162,6 +162,14 @@
     "owner": "stapel_cdn"
   },
   {
+    "code": "error.400.image_not_sanitizable",
+    "status": 400,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "This image could not be processed safely; try re-exporting it",
+    "owner": "stapel_cdn"
+  },
+  {
     "code": "error.400.image_type_required",
     "status": 400,
     "params": [],
@@ -500,6 +508,14 @@
     ],
     "remediation": "contact_support",
     "en": "This server cannot process {extension} images right now",
+    "owner": "stapel_cdn"
+  },
+  {
+    "code": "error.503.image_sanitizer_busy",
+    "status": 503,
+    "params": [],
+    "remediation": "retry",
+    "en": "Image processing is busy, please retry shortly",
     "owner": "stapel_cdn"
   },
   {
