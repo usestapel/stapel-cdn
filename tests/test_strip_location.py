@@ -89,6 +89,15 @@ def webp_with_gps() -> bytes:
     return buf.getvalue()
 
 
+def heic_decodes(data) -> bool:
+    """Real decode, not loader presence: CI builds have heifload but no HEVC plugin."""
+    try:
+        pyvips.Image.new_from_buffer(data, "").write_to_buffer(".png")
+    except Exception:
+        return False
+    return True
+
+
 def can_encode_heic() -> bool:
     try:
         pyvips.Image.black(8, 8).heifsave_buffer()
@@ -274,10 +283,8 @@ class TestSanitizeImage:
             assert PILImage.open(io.BytesIO(out.data)).n_frames == 3
 
     def test_heic_fixture_becomes_jpeg(self, tiny_heic_bytes):
-        from conftest import heic_decodable
-
-        if not heic_decodable():
-            pytest.skip("no heifload in this libvips build")
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC (heifload without a decoder plugin)")
         out = sanitize_image(tiny_heic_bytes)
         assert out.extension == ".jpg"
         assert out.data[:2] == b"\xff\xd8"
@@ -344,10 +351,8 @@ class TestUploadedOriginalAndVariants:
             assert h > w, f"{path} lost its rotation"
 
     def test_heic_upload_is_stored_as_jpeg(self, tiny_heic_bytes, _media):
-        from conftest import heic_decodable
-
-        if not heic_decodable():
-            pytest.skip("no heifload in this libvips build")
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC (heifload without a decoder plugin)")
         image = _make(tiny_heic_bytes, "p.heic")
         assert image.file_extension == ".jpg" and image.original.name.endswith(".jpg")
         assert open(image.original.path, "rb").read()[:2] == b"\xff\xd8"
@@ -442,10 +447,8 @@ class TestCommand:
         assert open(path, "rb").read() == clean
 
     def test_legacy_heic_original_is_replaced_by_a_jpeg(self, tiny_heic_bytes, _media):
-        from conftest import heic_decodable
-
-        if not heic_decodable():
-            pytest.skip("no heifload in this libvips build")
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC (heifload without a decoder plugin)")
         image = _legacy(tiny_heic_bytes, "p.heic")
         old_path = image.original.path
         assert "stripped 1 group(s)" in self._run()
