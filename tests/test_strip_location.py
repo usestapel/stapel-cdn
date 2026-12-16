@@ -87,6 +87,17 @@ def webp_with_gps() -> bytes:
     return buf.getvalue()
 
 
+def can_encode_heic() -> bool:
+    try:
+        pyvips.Image.black(8, 8).heifsave_buffer()
+    except Exception:
+        return False
+    return True
+
+
+needs_heic = pytest.mark.skipif(not can_encode_heic(), reason="this libvips build cannot encode HEIC")
+
+
 def heic_with_gps() -> bytes:
     image = (pyvips.Image.black(640, 480, bands=3) + 128).copy()
     image.set_type(pyvips.GValue.blob_type, "exif-data", _exif(orientation=1))
@@ -146,7 +157,10 @@ def _make(data, name, **kw):
 class TestFixturesCarryLocation:
     """The fixtures are not vacuous: each does hold a GPS IFD."""
 
-    @pytest.mark.parametrize("make", [jpeg_with_gps, png_with_gps, webp_with_gps, heic_with_gps])
+    @pytest.mark.parametrize(
+        "make",
+        [jpeg_with_gps, png_with_gps, webp_with_gps, pytest.param(heic_with_gps, marks=needs_heic)],
+    )
     def test_fixture_has_gps(self, make):
         data = make()
         assert vips_location_fields(data)
@@ -174,6 +188,7 @@ class TestStripLocation:
         assert clean[clean.index(b"\xff\xda") :] == data[sos:]
         assert b"keep me" in clean and b"Title kept" in clean
 
+    @needs_heic
     def test_heic_strip_is_size_preserving(self):
         data = heic_with_gps()
         clean = geostrip.strip_location(data)
@@ -187,6 +202,9 @@ class TestStripLocation:
         _pixels().save(plain, "JPEG")
         raw = plain.getvalue()
         assert geostrip.strip_location(raw) is raw
+
+    def test_real_heic_without_gps_is_untouched(self, tiny_heic_bytes):
+        assert geostrip.strip_location(tiny_heic_bytes) is tiny_heic_bytes
 
     def test_non_image_and_gif_pass_through(self):
         assert geostrip.strip_location(b"hello") == b"hello"
@@ -268,6 +286,7 @@ class TestUploadedOriginalAndVariants:
 
 
 class TestHeic:
+    @needs_heic
     def test_heic_original_is_clean(self, _media):
         from conftest import heic_decodable
 
