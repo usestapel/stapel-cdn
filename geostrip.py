@@ -18,8 +18,9 @@ Output format per input format (decided from the bytes, never the filename):
   libvips can write HEIF, and a JPEG is what every browser shows
 
 Larger than ``MAX_STORED_PIXELS`` -> downscaled first (orientation applied);
-over the stored-size budget -> the quality ladder, then bounded downscales
-(``_sanitize_worker``). The same child reads the source metadata it is about
+over the stored-size budget -> the quality ladder (lossy) or the maximum
+compression (lossless), then bounded downscales (``_sanitize_worker``;
+:func:`sanitize_image` says exactly what can still be refused). The same child reads the source metadata it is about
 to drop (``stapel_cdn.source_metadata``), so EXIF is never parsed here.
 
 The result is read back and refused when any metadata field or marker is
@@ -151,11 +152,13 @@ def _acquire_slot(queue_wait: float | None = None) -> threading.BoundedSemaphore
     return slots
 
 
-def _run_worker(mode_args: list[str], data: bytes, queue_wait: float | None = None) -> bytes:
+def _run_worker(
+    mode_args: list[str], data: bytes, queue_wait: float | None = None, timeout: float | None = None
+) -> bytes:
     """Run the child decoder; return its stdout or raise a refusal."""
     import subprocess
 
-    timeout = float(cdn_settings.SANITIZE_TIMEOUT_S)
+    timeout = float(cdn_settings.SANITIZE_TIMEOUT_S if timeout is None else timeout)
     slots = _acquire_slot(queue_wait)
     try:
         try:
@@ -232,43 +235,86 @@ def preserve_source_metadata() -> bool:
     return bool(cdn_settings.PRESERVE_SOURCE_METADATA)
 
 
-def sanitize_image(data: bytes, *, queue_wait: float | None = None) -> Sanitized:
+#: What the child may answer as the stored extension.
+_STORED_EXTENSIONS = frozenset({".jpg", ".png", ".webp", ".gif"})
+#: No byte budget (the stored-size policy off): larger than any file.
+_NO_BUDGET = 2 ** 62
+
+
+def sanitize_image(
+    data: bytes,
+    *,
+    queue_wait: float | None = None,
+    stored_size_policy: bool = True,
+    timeout: float | None = None,
+    want_metadata: bool | None = None,
+) -> Sanitized:
     """A metadata-free re-encode of ``data``; raises :class:`LocationStripRefused`.
 
-    Larger than ``MAX_STORED_PIXELS`` -> downscaled (orientation applied
-    first). Over the stored-size budget -> JPEG/WebP quality steps down
-    through ``_sanitize_worker.QUALITY_LADDER``, then the image is downscaled
-    in bounded steps. Only when all of that still does not fit (in practice:
-    lossless or animated formats) is it refused, logged with the attempts.
-    The source metadata is extracted by the same child when
-    ``PRESERVE_SOURCE_METADATA`` is on.
+    With ``stored_size_policy`` (the default; upload routes and imports):
+
+    * larger than ``MAX_STORED_PIXELS`` -> downscaled (orientation first);
+    * over the stored-size budget (``MAX_STORED_IMAGE_SIZE``) -> lossy stills
+      (JPEG, HEIC/AVIF -> JPEG, lossy WebP) step through
+      ``_sanitize_worker.QUALITY_LADDER``; lossless stills (PNG, lossless
+      WebP) are re-encoded at maximum compression; then a still is downscaled
+      in at most ``MAX_DOWNSCALE_STEPS`` steps;
+    * animated images are never resized: an animated lossy WebP steps through
+      the quality ladder, an animated lossless WebP the default and the
+      maximum-compression encode, an animated GIF one encode;
+    * the loop stops at 60 % of the time budget.
+
+    Whatever is still over the budget after that is refused
+    (:class:`LocationStripTooLarge`) and logged with every attempt: in
+    practice an animated image too large for the budget, or a still the
+    deadline cut short. ``stored_size_policy=False`` (the strip command's
+    default for old originals) keeps the resolution and has no byte budget:
+    one encode at quality 95 / lossless.
+
+    ``timeout`` overrides ``SANITIZE_TIMEOUT_S`` (an import's remaining
+    deadline); ``want_metadata`` overrides ``PRESERVE_SOURCE_METADATA``.
     """
     from .source_metadata import validate_report, validate_source_metadata
 
     kind = _kind(data)
-    budget = stored_size_budget()
-    timeout = float(cdn_settings.SANITIZE_TIMEOUT_S)
-    want_meta = preserve_source_metadata()
+    budget = stored_size_budget() if stored_size_policy else _NO_BUDGET
+    pixels = (max_stored_pixels() or 0) if stored_size_policy else 0
+    timeout = float(cdn_settings.SANITIZE_TIMEOUT_S if timeout is None else timeout)
+    want_meta = preserve_source_metadata() if want_metadata is None else bool(want_metadata)
     out = _run_worker(
         [
             "sanitize", kind, str(int(cdn_settings.MAX_IMAGE_PIXELS)),
-            str(max_stored_pixels() or 0), str(budget),
+            str(pixels), str(budget),
             str(max(0.5, timeout * 0.6)), "1" if want_meta else "0",
         ],
         data,
         queue_wait,
+        timeout,
     )
     header, _, rest = out.partition(b"\n")
     try:
         meta = json.loads(header)
+        if not isinstance(meta, dict):
+            raise TypeError("header is not an object")
         meta_bytes = int(meta.get("meta_bytes", 0))
         if meta_bytes < 0:
             raise ValueError("negative meta_bytes")
-    except (ValueError, TypeError, AttributeError) as exc:
+        extension = meta["ext"]
+        if extension not in _STORED_EXTENSIONS:
+            raise ValueError(f"unexpected extension {extension!r}")
+        width, height = int(meta["w"]), int(meta["h"])
+        if width <= 0 or height <= 0:
+            raise ValueError("non-positive dimensions")
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise LocationStripRefused("image decoder returned garbage") from exc
     raw_meta, body = rest[:meta_bytes], rest[meta_bytes:]
     if not body:
         raise LocationStripRefused("image decoder returned no image")
+    if want_meta and meta.get("meta_error"):
+        logger.warning(
+            "source metadata not captured: the extraction failed (%s); the image is stored",
+            str(meta["meta_error"])[:64],
+        )
     report = meta.get("report")
     if len(body) > budget:
         attempts = (report or {}).get("attempts") if isinstance(report, dict) else None
@@ -280,13 +326,19 @@ def sanitize_image(data: bytes, *, queue_wait: float | None = None) -> Sanitized
         )
         raise LocationStripTooLarge(f"re-encoded image is {len(body)} bytes, over the {budget} cap")
     return Sanitized(
-        body, meta["ext"], int(meta["w"]), int(meta["h"]),
+        body, extension, width, height,
         source_metadata=validate_source_metadata(raw_meta) if want_meta else None,
         report=validate_report(report) if report is not None else None,
     )
 
 
-def sanitize_upload(uploaded, *, provenance: dict | None = None, queue_wait: float | None = None):
+def sanitize_upload(
+    uploaded,
+    *,
+    provenance: dict | None = None,
+    queue_wait: float | None = None,
+    timeout: float | None = None,
+):
     """``uploaded`` replaced by its sanitised twin (a ``ContentFile``), or itself.
 
     Called by the upload routes BEFORE the quota check and before the sibling
@@ -295,8 +347,12 @@ def sanitize_upload(uploaded, *, provenance: dict | None = None, queue_wait: flo
     ``Image.save`` does not do the work twice; it also carries ``name`` with
     the stored extension (HEIC/AVIF -> ``.jpg``).
 
-    ``provenance`` (server-side imports) is recorded in the source metadata
-    under ``import``; ``queue_wait`` overrides ``SANITIZE_QUEUE_WAIT_S``.
+    ``provenance`` marks a server-side import (``cdn.import_from_url``): its
+    row has no owner, so the file's own metadata is not read at all and the
+    source metadata is the ``import`` block only
+    (:func:`stapel_cdn.source_metadata.import_provenance_only`).
+    ``queue_wait`` overrides ``SANITIZE_QUEUE_WAIT_S``; ``timeout`` overrides
+    ``SANITIZE_TIMEOUT_S``.
     """
     if not cdn_settings.STRIP_LOCATION_METADATA or getattr(uploaded, "_stapel_sanitized", False):
         return uploaded
@@ -305,13 +361,16 @@ def sanitize_upload(uploaded, *, provenance: dict | None = None, queue_wait: flo
     uploaded.seek(0)
     raw = uploaded.read()
     uploaded.seek(0)
-    clean = sanitize_image(raw, queue_wait=queue_wait)
-    if provenance is not None and preserve_source_metadata():
+    if provenance is None:
+        clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout)
+    else:
         from dataclasses import replace
 
-        from .source_metadata import with_import_provenance
+        from .source_metadata import import_provenance_only
 
-        clean = replace(clean, source_metadata=with_import_provenance(clean.source_metadata, provenance))
+        clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout, want_metadata=False)
+        if preserve_source_metadata():
+            clean = replace(clean, source_metadata=import_provenance_only(provenance))
     stem = os.path.splitext(os.path.basename(uploaded.name))[0]
     out = ContentFile(clean.data, name=stem + clean.extension)
     out._stapel_sanitized = True

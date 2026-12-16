@@ -56,11 +56,17 @@ logger = logging.getLogger(__name__)
 META_CAP = 64 * 1024
 #: The worker's JSON is refused above this before it is even parsed.
 RAW_CAP = 2 * META_CAP
-_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+#: C0 controls (but tab/LF/CR), DEL, and the bidi overrides/isolates and
+#: line/paragraph separators that make text render other than it reads
+#: (the same set the worker strips).
+_CONTROL = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
 
 
 def clean_text(value: str) -> str:
-    """Text PostgreSQL JSONB stores: no NUL/controls, no lone surrogates."""
+    """Text PostgreSQL JSONB stores and an admin page renders as it reads:
+    no NUL/controls, no bidi overrides or line separators, no lone surrogates."""
     value = value.encode("utf-8", "replace").decode("utf-8")
     return _CONTROL.sub("", value)
 
@@ -167,11 +173,81 @@ def validate_source_metadata(raw) -> dict | None:
     return out
 
 
-def with_import_provenance(meta: dict | None, provenance: dict) -> dict | None:
-    """``meta`` plus the ``import`` section (validated), or ``None`` on failure."""
-    merged = dict(meta or {"v": 1})
-    merged["import"] = provenance
-    return validate_source_metadata(merged)
+def import_provenance_only(provenance: dict) -> dict | None:
+    """``{"v": 1, "import": {...}}`` (validated), or ``None`` on failure.
+
+    What a server-side import (``cdn.import_from_url``) keeps: where it came
+    from, never what the file carried. Such a row has no owner
+    (``uploaded_by`` is NULL, a service-pool object deduplicated across
+    callers), so no account erasure could ever reach camera metadata stored
+    on it; it is therefore never read.
+    """
+    return validate_source_metadata({"v": 1, "import": provenance})
+
+
+def for_row(meta: dict | None, *, owned: bool) -> dict | None:
+    """What of ``meta`` a row may keep.
+
+    Owned rows keep everything (cleared by the owner's erasure, exported to
+    the owner). A row without an owner keeps at most the ``import``
+    provenance block: nothing about a person may sit where no erasure can
+    find it.
+    """
+    if meta is None or owned:
+        return meta
+    provenance = meta.get("import") if isinstance(meta, dict) else None
+    return {"v": 1, "import": provenance} if provenance else None
+
+
+# ---------------------------------------------------------------- retention
+
+
+def retention_days() -> int | None:
+    """``SOURCE_METADATA_RETENTION_DAYS`` as a positive int, ``None`` = keep."""
+    from .conf import cdn_settings
+
+    value = cdn_settings.SOURCE_METADATA_RETENTION_DAYS
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("", "none", "off", "0"):
+            return None
+    days = int(value)
+    return days if days > 0 else None
+
+
+def retention_cutoff():
+    """Rows created before this instant are past retention; ``None`` = never."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    days = retention_days()
+    return None if days is None else timezone.now() - timedelta(days=days)
+
+
+def purge_expired_source_metadata(*, dry_run: bool = False) -> int:
+    """Clear ``source_metadata`` on images older than the retention window.
+
+    Returns the number of rows cleared (or that would be). A no-op returning
+    0 while ``SOURCE_METADATA_RETENTION_DAYS`` is unset. The image, its file
+    and its ``reencode_report`` stay; only what the upload carried goes.
+    Idempotent; run by ``tasks.purge_source_metadata`` (beat, see
+    ``get_cdn_beat_schedule``) or ``manage.py cdn_purge_source_metadata``.
+    """
+    from .models import Image
+
+    cutoff = retention_cutoff()
+    if cutoff is None:
+        return 0
+    expired = Image.objects.filter(created_at__lt=cutoff, source_metadata__isnull=False)
+    if dry_run:
+        return expired.count()
+    cleared = expired.update(source_metadata=None)
+    if cleared:
+        logger.info("source metadata cleared on %d image(s) past %d day(s) of retention", cleared, retention_days())
+    return cleared
 
 
 # -------------------------------------------------------- re-encode report
@@ -192,6 +268,7 @@ class _Attempt(BaseModel):
     w: Annotated[int, Field(ge=0)]
     h: Annotated[int, Field(ge=0)]
     bytes: Annotated[int, Field(ge=0)]
+    max_compression: bool | None = None
 
 
 class ReencodeReport(BaseModel):
@@ -223,14 +300,33 @@ def has_location(meta) -> bool:
 ACCESS_EVENT = "cdn.source_metadata_viewed"
 
 
+#: Audit event name for an operator filtering images by their source metadata.
+FILTER_EVENT = "cdn.source_metadata_filtered"
+
+
+def _audit(event: str, body: dict) -> None:
+    """Send ``body`` to stapel-core's access-audit seam, best-effort.
+
+    ``STAPEL_ACCESS["AUDIT_SINK"]``, stream ``AUDIT_STREAM``, then the
+    optional ``NOTIFY`` shim — the sink ``access.dac_escalation`` and
+    ``access.step_up_denied`` land on. A sink outage is logged, never raised
+    into the admin page.
+    """
+    try:
+        from stapel_core.access.conf import access_settings
+
+        access_settings.AUDIT_SINK(access_settings.AUDIT_STREAM, body, project=None, container=None)
+        notify = access_settings.NOTIFY
+        if notify is not None:
+            notify(event, body)
+    except Exception:
+        logger.exception("access audit sink failed for %s", event)
+
+
 def record_source_metadata_access(user, image) -> None:
     """Record that ``user`` viewed ``image``'s source metadata.
 
-    Goes through the access-audit seam stapel-core already has
-    (``STAPEL_ACCESS["AUDIT_SINK"]``, stream ``AUDIT_STREAM``, then the optional
-    ``NOTIFY`` shim) — the same sink ``access.dac_escalation`` and
-    ``access.step_up_denied`` land on. Best-effort like those: a sink outage
-    is logged, never raised into the admin page. An INFO log line is the
+    Goes to the access-audit seam (:func:`_audit`); an INFO log line is the
     durable record either way.
     """
     body = {
@@ -241,25 +337,37 @@ def record_source_metadata_access(user, image) -> None:
         "has_location": has_location(image.source_metadata),
     }
     logger.info("source metadata of image %s viewed by user %s", image.pk, body["user_id"])
-    try:
-        from stapel_core.access.conf import access_settings
+    _audit(ACCESS_EVENT, body)
 
-        access_settings.AUDIT_SINK(access_settings.AUDIT_STREAM, body, project=None, container=None)
-        notify = access_settings.NOTIFY
-        if notify is not None:
-            notify(ACCESS_EVENT, body)
-    except Exception:
-        logger.exception("access audit sink failed for %s", ACCESS_EVENT)
+
+def record_source_metadata_filter(user, parameter: str, value: str) -> None:
+    """Record that ``user`` filtered the image list by source metadata
+    (the admin's ``has_location`` filter): which rows carry a location is
+    itself read from the private field."""
+    body = {
+        "event": FILTER_EVENT,
+        "user_id": str(getattr(user, "pk", None)),
+        "filter": parameter,
+        "value": value,
+    }
+    logger.info("images filtered by source metadata (%s=%s) by user %s", parameter, value, body["user_id"])
+    _audit(FILTER_EVENT, body)
 
 
 __all__ = [
     "ACCESS_EVENT",
+    "FILTER_EVENT",
     "META_CAP",
     "record_source_metadata_access",
+    "record_source_metadata_filter",
     "ReencodeReport",
     "SourceMetadata",
+    "for_row",
     "has_location",
+    "import_provenance_only",
+    "purge_expired_source_metadata",
+    "retention_cutoff",
+    "retention_days",
     "validate_report",
     "validate_source_metadata",
-    "with_import_provenance",
 ]

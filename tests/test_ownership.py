@@ -184,7 +184,7 @@ class TestServicePoolIsolation:
         monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
         monkeypatch.setattr(
             fetch, "fetch_image",
-            lambda url: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
+            lambda url, **kw: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
         )
 
         result = functions.import_from_url(
@@ -207,7 +207,7 @@ class TestServicePoolIsolation:
         monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
         monkeypatch.setattr(
             fetch, "fetch_image",
-            lambda url: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
+            lambda url, **kw: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
         )
 
         payload = {"url": "https://example.invalid/y.jpg", "image_type": "avatar",

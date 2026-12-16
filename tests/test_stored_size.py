@@ -228,3 +228,108 @@ class TestHeifAliases:
 
         upload = SimpleUploadedFile("a.hif", b"x")
         assert FileUploadSerializer().validate_file(upload) is upload
+
+
+def _animated_webp(lossless=False, frames=4, size=(160, 120)):
+    w, h = size
+    pages = []
+    for i in range(frames):
+        noise = pyvips.Image.gaussnoise(w, h, sigma=40, mean=100 + i * 10).cast("uchar")
+        pages.append(noise.bandjoin([noise, noise]).copy(interpretation="srgb"))
+    strip = pyvips.Image.arrayjoin(pages, across=1).copy()
+    strip.set_type(pyvips.GValue.gint_type, "page-height", h)
+    return strip.webpsave_buffer(lossless=True) if lossless else strip.webpsave_buffer(Q=70)
+
+
+class TestAnimatedAndLossless:
+    def test_webp_lossless_is_read_from_every_frame(self):
+        from stapel_cdn._sanitize_worker import webp_lossless
+
+        still = pyvips.Image.black(16, 16, bands=3)
+        assert webp_lossless(still.webpsave_buffer(lossless=True)) is True
+        assert webp_lossless(still.webpsave_buffer(Q=50)) is False
+        assert webp_lossless(_animated_webp(lossless=True)) is True
+        assert webp_lossless(_animated_webp()) is False
+        assert webp_lossless(b"RIFF\x00\x00\x00\x00WEBP") is False  # truncated: not lossless
+
+    def test_an_animated_lossy_webp_goes_down_the_quality_ladder(self, settings):
+        data = _animated_webp()
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": 10 * MiB}
+        first = sanitize_image(data).report["attempts"][0]["bytes"]
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": first - 1}
+        out = sanitize_image(data)  # 0.35.0-rc: refused with 413 after one q95 encode
+        qualities = [a["q"] for a in out.report["attempts"]]
+        assert qualities[:2] == [95, 90] and len(out.data) < first
+        assert {(a["w"], a["h"]) for a in out.report["attempts"]} == {(160, 120)}  # frames never resized
+        assert pyvips.Image.new_from_buffer(out.data, "").get("n-pages") == 4
+
+    def test_an_animated_gif_over_the_budget_is_refused_after_one_encode(self, settings, caplog):
+        frames = [PILImage.effect_noise((120, 90), 60 + 10 * i).convert("P") for i in range(4)]
+        buf = io.BytesIO()
+        frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": 1000}
+        with caplog.at_level(logging.WARNING, logger="stapel_cdn"), pytest.raises(geostrip.LocationStripTooLarge):
+            sanitize_image(buf.getvalue())
+        (line,) = [r.getMessage() for r in caplog.records if r.name == "stapel_cdn.geostrip"]
+        assert line.count("'q': None") == 1  # one encode, no resize
+
+    def test_a_lossless_png_is_compressed_harder_before_it_is_downscaled(self, settings):
+        g = pyvips.Image.xyz(600, 400)
+        img = ((g[0] * 0.3 + g[1] * 0.2) % 256).cast("uchar")
+        png = img.bandjoin([img, (img * 0.5).cast("uchar")]).copy(interpretation="srgb").pngsave_buffer(compression=1)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": 10 * MiB}
+        default = sanitize_image(png).report["attempts"][0]["bytes"]
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": default - 1}
+        out = sanitize_image(png)
+        attempts = out.report["attempts"]
+        assert len(attempts) == 2 and attempts[1]["max_compression"] is True
+        assert (out.width, out.height) == (600, 400) and out.report["downscaled"] is False
+        assert len(out.data) < default
+        assert pyvips.Image.new_from_buffer(out.data, "").avg() == pytest.approx(
+            pyvips.Image.new_from_buffer(png, "").avg()
+        )  # lossless: same pixels
+
+
+class TestDecodeOnce:
+    def _count_copies(self, data, budget):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from stapel_cdn import _sanitize_worker as worker
+
+        calls = []
+        real = pyvips.Image.copy_memory
+
+        def counting(self):
+            calls.append(1)
+            return real(self)
+
+        out = io.BytesIO()
+        with patch.object(pyvips.Image, "copy_memory", counting), \
+                patch.object(sys, "stdout", SimpleNamespace(buffer=out)):
+            worker.sanitize(data, "jpeg", 50_000_000, 0, budget, 60.0, False)
+        return len(calls)
+
+    def test_no_copy_when_the_first_encode_fits(self):
+        buf = io.BytesIO()
+        PILImage.new("RGB", (400, 300), (10, 20, 30)).save(buf, "JPEG")
+        assert self._count_copies(buf.getvalue(), 10 * MiB) == 0
+
+    def test_one_copy_when_the_ladder_runs(self):
+        noise = pyvips.Image.gaussnoise(400, 300, sigma=60, mean=128).cast("uchar")
+        data = noise.bandjoin([noise, noise]).copy(interpretation="srgb").jpegsave_buffer(Q=90)
+        assert self._count_copies(data, 1000) >= 1
+
+
+class TestRefusalLogs:
+    def test_the_client_extension_is_logged_quoted(self, caplog):
+        from stapel_core.django.api.errors import StapelValidationError
+
+        from stapel_cdn.serializers import FileUploadSerializer
+
+        with caplog.at_level(logging.WARNING, logger="stapel_cdn"), pytest.raises(StapelValidationError):
+            FileUploadSerializer().validate_file(SimpleUploadedFile("a.ex\ne\x1b[31m", b"x"))
+        (line,) = [r.getMessage() for r in caplog.records if r.name.startswith("stapel_cdn")]
+        assert "\n" not in line and "\x1b" not in line
+        assert "'.ex\\ne\\x1b[31m'" in line

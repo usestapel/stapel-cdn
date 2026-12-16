@@ -63,17 +63,38 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
   uWSGI/mod_wsgi); the child sees a minimal environment (no application secrets).
   **Stored size** (0.35): `MAX_IMAGE_SIZE` is checked on the uploaded bytes only; the
-  child downscales anything over `MAX_STORED_PIXELS` (default 24 MP, orientation first)
-  and steps JPEG/WebP quality 95 -> 90 -> 85 -> 80, then downscales, until the result
-  fits `MAX_STORED_IMAGE_SIZE` (default `MAX_IMAGE_SIZE`); what it did is
-  `Image.reencode_report`. **Source metadata** (0.35, `stapel_cdn.source_metadata`,
-  `PRESERVE_SOURCE_METADATA`, default on): the same child reads every EXIF/GPS/XMP/IPTC
-  field libvips exposes into bounded JSON (64 KiB, blobs as `{"omitted": "<n> bytes"}`,
-  derived `gps`/`captured_at`/`camera`), validated by pydantic in the parent and stored
-  on `Image.source_metadata` — admin only, behind `cdn.view_image_source_metadata`,
-  each view sent to `STAPEL_ACCESS["AUDIT_SINK"]`; `Image.PRIVATE_FIELDS` names it and
-  `tests/test_source_metadata.py` walks every serializer, URL, comm Function, contract
-  document and stored file for it. Never add it to a serializer seam. Residual: `validate_image_file` still reads
+  child downscales anything over `MAX_STORED_PIXELS` (default 24 MP, orientation first;
+  `0` keeps full resolution) and, while over `MAX_STORED_IMAGE_SIZE` (default
+  `MAX_IMAGE_SIZE`), steps lossy quality 95 -> 90 -> 85 -> 80 or re-encodes lossless
+  PNG/WebP at maximum compression, then downscales a still (at most 3 steps); animated
+  images are never resized, so an animated image still over the budget is the 413 that
+  remains. What it did is `Image.reencode_report`. `cdn_strip_location_metadata` keeps
+  the resolution of old originals unless `--apply-stored-size-policy`.
+  **Source metadata** (0.35, `stapel_cdn.source_metadata`): the same child reads every
+  EXIF/GPS/XMP/IPTC field libvips exposes into bounded JSON (64 KiB, blobs as
+  `{"omitted": "<n> bytes"}`, derived `gps`/`captured_at`/`camera`), validated by
+  pydantic in the parent and stored on `Image.source_metadata`. `Image.PRIVATE_FIELDS`
+  names it; `tests/test_source_metadata.py` walks every serializer, URL, comm Function,
+  contract document and stored file for it, `tests/test_admin_private_fields.py` every
+  admin changelist lookup. Never add it to a serializer seam.
+
+  *Privacy posture, plainly.* With the defaults (`PRESERVE_SOURCE_METADATA` on,
+  `SOURCE_METADATA_RETENTION_DAYS` unset) this library **keeps the place and time every
+  owned photo was taken, and the camera, for as long as the image exists**, so that
+  operators can answer for content. The served file never carries it. Readers: holders
+  of `cdn.view_image_source_metadata` (superusers implicitly) on the image change page
+  and through the "location in source metadata" list filter — both audited to
+  `STAPEL_ACCESS["AUDIT_SINK"]` (`cdn.source_metadata_viewed`,
+  `cdn.source_metadata_filtered`); no other admin lookup, ordering, search or filter
+  may touch it, for anyone (`admin.PrivateFieldsAdminMixin`, 400) — and the subject's
+  own GDPR export. Only rows with an owner hold it (the owner's account erasure clears
+  it on kept rows and deletes the rest); ownerless rows — `cdn.import_from_url`
+  avatars, service uploads, rows whose owner was erased — keep at most the `import`
+  provenance (hosts, content type, redirect count), never the file's EXIF. To hold
+  less: `SOURCE_METADATA_RETENTION_DAYS=<n>` clears it on rows older than n days
+  (`tasks.purge_source_metadata` via `get_cdn_beat_schedule()`, or
+  `manage.py cdn_purge_source_metadata` from cron; `checks.W020`), and
+  `PRESERVE_SOURCE_METADATA=false` keeps none. Residual: `validate_image_file` still reads
   image headers (dimensions, pixel cap) in the web process before the child runs;
   that read is header-only and was there before 0.34. `checks.W018` warns when HEIC is
   allowed but this libvips cannot decode HEVC (iPhone uploads would be refused).

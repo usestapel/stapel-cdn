@@ -105,8 +105,77 @@ def may_view_source_metadata(request) -> bool:
     return bool(user is not None and user.is_active and user.has_perm(SOURCE_METADATA_PERMISSION))
 
 
+def private_field_names() -> frozenset:
+    """Every ``PRIVATE_FIELDS`` entry of this app's models."""
+    names = set()
+    for model in (Image, Video, File, Audio):
+        names.update(getattr(model, "PRIVATE_FIELDS", ()) or ())
+    return frozenset(names)
+
+
+def touches_private_field(path) -> bool:
+    """Whether a lookup / ordering / search path names a private field at any
+    hop (``source_metadata__exif__x``, ``-source_metadata``,
+    ``^image__source_metadata``). Conservative: a segment equal to any
+    private name is refused whichever model it resolves on."""
+    if not isinstance(path, str):
+        return False
+    private = private_field_names()
+    return any(part in private for part in path.lstrip("-^=@").split("__"))
+
+
+class PrivateFieldsAdminMixin:
+    """No admin path reads a ``PRIVATE_FIELDS`` column except the
+    permission-gated, audited change-page display.
+
+    A changelist query parameter is a lookup the admin runs for whoever may
+    open the list: ``?source_metadata__exif__ifd3-GPSLatitude__startswith=5``
+    filters rows by the hidden value, and repeating it one character at a
+    time reads the value out. So every lookup, ordering, sort column, search
+    field, list filter and ``_to_field`` that touches a private field is
+    refused here, for every user including superusers; the dedicated
+    :class:`HasLocationFilter` (its own parameter, permission-gated and
+    audited) is the only filter over it.
+    """
+
+    def lookup_allowed(self, lookup, value, request=None):
+        if touches_private_field(lookup):
+            return False
+        return super().lookup_allowed(lookup, value, request)
+
+    def to_field_allowed(self, request, to_field):
+        if touches_private_field(to_field):
+            return False
+        return super().to_field_allowed(request, to_field)
+
+    def get_search_fields(self, request):
+        return [f for f in super().get_search_fields(request) if not touches_private_field(f)]
+
+    def get_ordering(self, request):
+        return [f for f in (super().get_ordering(request) or ()) if not touches_private_field(f)]
+
+    def get_list_display(self, request):
+        return [f for f in super().get_list_display(request) if not touches_private_field(f)]
+
+    def get_sortable_by(self, request):
+        return [f for f in super().get_sortable_by(request) if not touches_private_field(f)]
+
+    def get_list_filter(self, request):
+        def private(entry):
+            field = entry[0] if isinstance(entry, (list, tuple)) else entry
+            return touches_private_field(field)
+
+        return [f for f in super().get_list_filter(request) if not private(f)]
+
+
 class HasLocationFilter(admin.SimpleListFilter):
-    """Images whose source metadata carried a GPS position."""
+    """Images whose source metadata carried a GPS position.
+
+    Offered only to holders of ``cdn.view_image_source_metadata``; without it
+    the parameter filters nothing. Every use is sent to the access-audit sink
+    as ``cdn.source_metadata_filtered`` (once per value per request; a facet
+    count runs both values and records both).
+    """
 
     title = "location in source metadata"
     parameter_name = "has_location"
@@ -117,6 +186,10 @@ class HasLocationFilter(admin.SimpleListFilter):
     def queryset(self, request, queryset):
         if not may_view_source_metadata(request):
             return queryset
+        value = self.value()
+        if value not in ("yes", "no"):
+            return queryset
+        self._audit(request, value)
         located = queryset.model.objects.filter(source_metadata__derived__has_key="gps")
         if self.value() == "yes":
             return queryset.filter(pk__in=located.values("pk"))
@@ -125,6 +198,22 @@ class HasLocationFilter(admin.SimpleListFilter):
             # on rows without the key, and NOT NULL excludes them on Postgres.
             return queryset.exclude(pk__in=located.values("pk"))
         return queryset
+
+    @staticmethod
+    def _audit(request, value):
+        from .source_metadata import record_source_metadata_filter
+
+        done = getattr(request, "_stapel_cdn_location_filter_audited", None)
+        if done is None:
+            done = set()
+            try:
+                request._stapel_cdn_location_filter_audited = done
+            except AttributeError:
+                pass
+        if value in done:
+            return
+        done.add(value)
+        record_source_metadata_filter(request.user, HasLocationFilter.parameter_name, value)
 
 
 def source_metadata_html(obj):
@@ -152,7 +241,7 @@ def source_metadata_html(obj):
 
 
 @admin.register(Image)
-class ImageAdmin(ViewerAdminMixin, admin.ModelAdmin):
+class ImageAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
     """Admin interface for Image model."""
 
     form = ImageAdminForm
@@ -461,7 +550,7 @@ class ImageAdmin(ViewerAdminMixin, admin.ModelAdmin):
 
 
 @admin.register(Video)
-class VideoAdmin(ViewerAdminMixin, admin.ModelAdmin):
+class VideoAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
     """Admin interface for Video model."""
 
     list_display = [
@@ -584,7 +673,7 @@ class VideoAdmin(ViewerAdminMixin, admin.ModelAdmin):
 
 
 @admin.register(File)
-class FileAdmin(ViewerAdminMixin, admin.ModelAdmin):
+class FileAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
     """Admin interface for File model."""
 
     list_display = [
@@ -659,7 +748,7 @@ class FileAdmin(ViewerAdminMixin, admin.ModelAdmin):
 
 
 @admin.register(Audio)
-class AudioAdmin(ViewerAdminMixin, admin.ModelAdmin):
+class AudioAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
     """Admin interface for the Audio model ("recordings" submodule).
 
     Passthrough storage, like FileAdmin — ``is_compressed`` reflects the

@@ -153,12 +153,18 @@ class TestProviderAvatarsImport:
             headers.get("Content-Type") or "(none)"
         )
 
-    def test_camera_metadata_is_kept_with_the_provenance_and_out_of_the_file(self, monkeypatch):
+    def test_an_ownerless_import_keeps_only_the_provenance(self, monkeypatch):
+        """The row belongs to no account (service pool), so no account
+        erasure reaches it: the file's GPS/EXIF is neither kept on the row
+        nor left in the file; only where it came from is recorded."""
         _serve(monkeypatch, {(PROVIDER, "/g"): _Response(200, {"Content-Type": "image/jpeg"}, jpeg_with_gps(size=(64, 48)))})
         assert _profiles_handler(f"https://{PROVIDER}/g")
         image = Image.objects.get()
-        assert image.source_metadata["derived"]["gps"]["lat"] == 52.52
-        assert image.source_metadata["import"]["host"] == PROVIDER
+        assert image.uploaded_by_id is None
+        assert image.source_metadata == {
+            "v": 1,
+            "import": {"host": PROVIDER, "final_host": PROVIDER, "content_type": "image/jpeg", "redirects": 0},
+        }
         assert_no_location(open(image.original.path, "rb").read(), "imported avatar")
 
     def test_a_big_provider_photo_goes_through_the_ladder(self, monkeypatch, settings):
@@ -222,3 +228,66 @@ class TestProviderAvatarsFailSoft:
         assert Image.objects.count() == 0
         # The slot is free again: the next sign-in imports.
         assert _profiles_handler(f"https://{PROVIDER}/x")
+
+
+class _SlowResponse(_Response):
+    """A provider that answers 200 and then drips the body."""
+
+    def __init__(self, body, delay):
+        super().__init__(200, {"Content-Type": "image/jpeg"}, body)
+        self._delay = delay
+
+    def read(self, n=-1):
+        time.sleep(self._delay)
+        return self._body.read(16)
+
+
+class TestImportDeadline:
+    def test_shipped_default(self):
+        from stapel_cdn.conf import DEFAULTS
+
+        assert DEFAULTS["IMPORT_DEADLINE_S"] == 5.0
+
+    def test_a_dripping_provider_costs_the_sign_in_the_deadline_not_the_body(self, monkeypatch, settings, caplog):
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 0.5}
+        body = _image("JPEG")
+        assert len(body) > 16 * 20  # at 0.1 s per 16 bytes the full body would take > 2 s
+        monkeypatch.setattr(fetch, "_open", lambda *a: _SlowResponse(body, 0.1))
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            assert _profiles_handler(f"https://{PROVIDER}/slow") is None
+        assert time.monotonic() - started < 1.5
+        (warning,) = _cdn_warnings(caplog)
+        assert "deadline_exceeded" in warning.getMessage()
+        assert Image.objects.count() == 0
+
+    def test_the_sanitiser_gets_what_is_left_of_the_deadline(self, monkeypatch, settings):
+        settings.STAPEL_CDN = {
+            **settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 3.0, "SANITIZE_TIMEOUT_S": 20,
+            "IMPORT_SANITIZE_QUEUE_WAIT_S": 1,
+        }
+        _serve(monkeypatch, {(PROVIDER, "/a"): _Response(200, {"Content-Type": "image/png"}, _image("PNG"))})
+        seen = {}
+        real = geostrip._run_worker
+
+        def spy(mode_args, data, queue_wait=None, timeout=None):
+            seen["timeout"], seen["queue_wait"] = timeout, queue_wait
+            return real(mode_args, data, queue_wait, timeout)
+
+        monkeypatch.setattr(geostrip, "_run_worker", spy)
+        assert _profiles_handler(f"https://{PROVIDER}/a")
+        assert 0 < seen["timeout"] <= 3.0 and seen["queue_wait"] <= 1
+
+    def test_a_sanitiser_timeout_past_the_deadline_is_named_so(self, monkeypatch, settings, caplog):
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 0.3}
+        _serve(monkeypatch, {(PROVIDER, "/a"): _Response(200, {"Content-Type": "image/png"}, _image("PNG"))})
+
+        def slow(*a, **k):
+            time.sleep(0.4)
+            raise geostrip.LocationStripRefused("time budget of 0.3s exceeded")
+
+        monkeypatch.setattr(geostrip, "_run_worker", slow)
+        with caplog.at_level(logging.WARNING):
+            assert _profiles_handler(f"https://{PROVIDER}/a") is None
+        (warning,) = _cdn_warnings(caplog)
+        assert "deadline_exceeded" in warning.getMessage()

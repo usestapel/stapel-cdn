@@ -267,14 +267,25 @@ def fetch_image_bytes(url: str) -> bytes:
     return fetch_image(url).data
 
 
-def fetch_image(url: str) -> FetchedImage:
-    """:func:`fetch_image_bytes` plus what the fetch saw (content type, hosts)."""
+def fetch_image(url: str, *, deadline: float | None = None) -> FetchedImage:
+    """:func:`fetch_image_bytes` plus what the fetch saw (content type, hosts).
+
+    ``deadline`` is a ``time.monotonic()`` instant: past it, before a hop or
+    between body reads, the fetch fails with code ``deadline_exceeded``. Each
+    network read is still bounded by ``IMPORT_FROM_URL_TIMEOUT``, so the
+    overrun is at most one read.
+    """
     current = url
     hops = 0
     cap = _max_bytes()
     first_host = urlsplit(url).hostname or ""
 
+    def check_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise ImageImportError("deadline_exceeded", "the import ran out of its time budget")
+
     while True:
+        check_deadline()
         parsed = urlsplit(current)
         if parsed.scheme != "https":
             raise ImageImportError(
@@ -321,6 +332,7 @@ def fetch_image(url: str) -> FetchedImage:
             chunks: list[bytes] = []
             total = 0
             while True:
+                check_deadline()
                 chunk = resp.read(_CHUNK)
                 if not chunk:
                     break

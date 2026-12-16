@@ -57,6 +57,7 @@ THUMBNAILS_TASK_NAME = "stapel_cdn.tasks.generate_thumbnails"
 PREVIEWS_TASK_NAME = "stapel_cdn.tasks.generate_previews"
 RETRY_TASK_NAME = "stapel_cdn.tasks.retry_unprocessed"
 SWEEP_TASK_NAME = "stapel_cdn.tasks.sweep_unclaimed"
+PURGE_SOURCE_METADATA_TASK_NAME = "stapel_cdn.tasks.purge_source_metadata"
 
 #: Setting key per variant-generation task (checks.W008 reads this map, so
 #: the check and the routing can never disagree about which keys exist).
@@ -88,7 +89,8 @@ def _send(task, setting_key: str, args=(), kwargs=None):
 
 
 def get_cdn_beat_schedule() -> dict:
-    """Beat entries for ``retry_unprocessed`` and ``sweep_unclaimed``.
+    """Beat entries for ``retry_unprocessed`` and ``sweep_unclaimed``, plus
+    ``purge_source_metadata`` while ``SOURCE_METADATA_RETENTION_DAYS`` is set.
 
     Wire it into a host's schedule::
 
@@ -107,9 +109,11 @@ def get_cdn_beat_schedule() -> dict:
 
     from .conf import cdn_settings
 
+    from .source_metadata import retention_days
+
     retry_schedule = dict(cdn_settings.RETRY_UNPROCESSED_SCHEDULE or {})
     sweep_schedule = dict(cdn_settings.SWEEP_UNCLAIMED_SCHEDULE or {})
-    return {
+    entries = {
         "cdn-retry-unprocessed-images": {
             "task": RETRY_TASK_NAME,
             "schedule": crontab(**retry_schedule),
@@ -119,6 +123,13 @@ def get_cdn_beat_schedule() -> dict:
             "schedule": crontab(**sweep_schedule),
         },
     }
+    if retention_days() is not None:
+        purge_schedule = dict(cdn_settings.SOURCE_METADATA_PURGE_SCHEDULE or {})
+        entries["cdn-purge-source-metadata"] = {
+            "task": PURGE_SOURCE_METADATA_TASK_NAME,
+            "schedule": crontab(**purge_schedule),
+        }
+    return entries
 
 
 def _append_log(image, log_text: str):
@@ -337,12 +348,28 @@ def sweep_unclaimed():
     return run_sweep()
 
 
+@background_task(name=PURGE_SOURCE_METADATA_TASK_NAME)
+def purge_source_metadata():
+    """Clear ``Image.source_metadata`` older than ``SOURCE_METADATA_RETENTION_DAYS``.
+
+    A thin wrapper over ``source_metadata.purge_expired_source_metadata``
+    (the command ``cdn_purge_source_metadata`` wraps the same function); a
+    no-op while the setting is unset. Scheduled by ``get_cdn_beat_schedule()``
+    on ``STAPEL_CDN["SOURCE_METADATA_PURGE_SCHEDULE"]`` once retention is set
+    (``checks.W020`` warns when this process runs beat without the entry).
+    """
+    from .source_metadata import purge_expired_source_metadata
+
+    return purge_expired_source_metadata()
+
+
 __all__ = [
     "InlineTask",
     "THUMBNAILS_TASK_NAME",
     "PREVIEWS_TASK_NAME",
     "RETRY_TASK_NAME",
     "SWEEP_TASK_NAME",
+    "PURGE_SOURCE_METADATA_TASK_NAME",
     "QUEUE_SETTINGS",
     "queue_options",
     "get_cdn_beat_schedule",
@@ -352,5 +379,6 @@ __all__ = [
     "process_image_async",
     "process_video_async",
     "retry_unprocessed",
+    "purge_source_metadata",
     "sweep_unclaimed",
 ]

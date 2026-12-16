@@ -17,6 +17,7 @@ idempotent). Other modules call these by name via
 """
 import hashlib
 import logging
+import time
 
 from stapel_core.comm import function
 
@@ -313,11 +314,17 @@ def import_from_url(payload: dict) -> dict:
     ``user.registered``) and treats a refusal as "no avatar": the sanitiser
     queue wait is ``IMPORT_SANITIZE_QUEUE_WAIT_S`` (short), not the upload
     routes' ``SANITIZE_QUEUE_WAIT_S``, so a busy sanitiser costs the login
-    about a second and then code ``sanitizer_busy``.
+    about a second and then code ``sanitizer_busy``. The whole import (fetch
+    + sanitise) runs under ``IMPORT_DEADLINE_S`` (default 5 s): the deadline
+    is checked between network reads (each bounded by
+    ``IMPORT_FROM_URL_TIMEOUT``) and what is left of it is the sanitiser's
+    timeout and queue wait; past it the code is ``deadline_exceeded``.
 
     The fetched host, the host that answered and the declared content type
-    are recorded in the row's source metadata (``import``), with whatever
-    the image itself carried; none of it is ever served.
+    are recorded in the row's source metadata (``import``). The file's own
+    EXIF/XMP/IPTC is not read: the row belongs to no account (service pool,
+    ``uploaded_by`` NULL), so nothing about a person is kept where no
+    account erasure reaches. None of it is ever served.
     """
     from .fetch import ImageImportError
 
@@ -369,7 +376,15 @@ def _import_from_url(payload: dict) -> dict:
     # Rate-limit BEFORE any DNS/network work — open-proxy / amplification guard.
     enforce_rate_limit(caller)
 
-    fetched = fetch_image(url)
+    deadline = time.monotonic() + float(cdn_settings.IMPORT_DEADLINE_S)
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ImageImportError("deadline_exceeded", "the import ran out of its time budget")
+        return left
+
+    fetched = fetch_image(url, deadline=deadline)
     data = fetched.data
     ext = detect_image_extension(data)
 
@@ -393,11 +408,13 @@ def _import_from_url(payload: dict) -> dict:
     except ValidationError as exc:
         raise ImageImportError("invalid_image_file", "; ".join(exc.messages)) from exc
 
+    left = remaining()
     try:
         content = sanitize_upload(
             content,
             provenance=fetched.provenance(),
-            queue_wait=float(cdn_settings.IMPORT_SANITIZE_QUEUE_WAIT_S),
+            queue_wait=min(float(cdn_settings.IMPORT_SANITIZE_QUEUE_WAIT_S), left),
+            timeout=min(float(cdn_settings.SANITIZE_TIMEOUT_S), left),
         )
         ext = content.name[content.name.rindex("."):].lower()
         image = create_media(
@@ -411,7 +428,9 @@ def _import_from_url(payload: dict) -> dict:
             uploaded_by=None,
         )
     except LocationStripRefused as exc:
-        if isinstance(exc, LocationStripBusy):
+        if time.monotonic() > deadline:
+            code = "deadline_exceeded"
+        elif isinstance(exc, LocationStripBusy):
             code = "sanitizer_busy"
         elif isinstance(exc, LocationStripTooManyPixels):
             code = "image_too_many_pixels"

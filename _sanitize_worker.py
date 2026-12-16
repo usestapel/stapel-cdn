@@ -23,6 +23,7 @@ leaves this process is bounded (:data:`META_CAP` bytes of JSON), binary
 values are replaced by ``{"omitted": "<n> bytes"}`` and every string is valid
 UTF-8 without control characters. The parent validates it again.
 """
+import datetime
 import json
 import math
 import os
@@ -40,6 +41,9 @@ import pyvips  # noqa: E402
 #: :data:`MAX_DOWNSCALE_STEPS` times) at the last quality.
 QUALITY_LADDER = (95, 90, 85, 80)
 MAX_DOWNSCALE_STEPS = 3
+#: libpng row filters, all of them (``VIPS_FOREIGN_PNG_FILTER_ALL``): with
+#: zlib level 9 the smallest lossless PNG libvips writes.
+PNG_FILTER_ALL = 0xF8
 FORBIDDEN_FIELDS = {"exif-data", "xmp-data", "iptc-data", "photoshop-data", "other-data"}
 FORBIDDEN_PREFIXES = ("exif-", "gps", "png-comment")
 MARKERS = (b"Exif\x00\x00", b"<x:xmpmeta", b"<?xpacket", b"Photoshop 3.0\x00", b"ns.adobe.com/xap")
@@ -67,7 +71,9 @@ IPTC_NAMES = {
     105: "Headline", 110: "Credit", 115: "Source", 116: "CopyrightNotice",
     120: "Caption",
 }
-_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+#: C0 controls (but tab/LF/CR), DEL, and the bidi overrides/isolates and
+#: line/paragraph separators that make text render other than it reads.
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 _EXIF_TAIL = re.compile(r", ([A-Za-z]+), (\d+) components, (\d+) bytes\)$")
 
 
@@ -190,6 +196,23 @@ def _xmp_gps(xmp):
     return None
 
 
+def _captured_at(stamp, offset):
+    """EXIF ``YYYY:MM:DD HH:MM:SS`` (+ ``OffsetTime``) as ISO 8601, or ``None``
+    for anything that is not a real calendar date and time."""
+    try:
+        moment = datetime.datetime.strptime(stamp, "%Y:%m:%d %H:%M:%S")
+    except ValueError:
+        return None
+    iso = moment.isoformat()
+    if re.fullmatch(r"[+-]\d{2}:\d{2}", offset):
+        try:
+            datetime.datetime.strptime(offset, "%z")
+        except ValueError:
+            return iso
+        iso += offset
+    return iso
+
+
 def _derived(raw_exif, xmp):
     derived = {}
     lat = _coordinate(_rationals(raw_exif.get("ifd3-GPSLatitude", "")), _first_word(raw_exif.get("ifd3-GPSLatitudeRef", "")), 90)
@@ -207,12 +230,8 @@ def _derived(raw_exif, xmp):
             derived["gps"] = gps
     taken = raw_exif.get("ifd2-DateTimeOriginal") or raw_exif.get("ifd0-DateTime")
     if taken:
-        stamp = _first_word(taken)
-        if re.fullmatch(r"\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}", stamp):
-            iso = stamp[:10].replace(":", "-") + "T" + stamp[11:]
-            offset = _first_word(raw_exif.get("ifd2-OffsetTimeOriginal", ""))
-            if re.fullmatch(r"[+-]\d{2}:\d{2}", offset):
-                iso += offset
+        iso = _captured_at(_first_word(taken), _first_word(raw_exif.get("ifd2-OffsetTimeOriginal", "")))
+        if iso:
             derived["captured_at"] = iso
     camera = {}
     for key, name in (("make", "ifd0-Make"), ("model", "ifd0-Model")):
@@ -225,37 +244,49 @@ def _derived(raw_exif, xmp):
     return derived
 
 
-def _shrink_to_cap(meta):
-    """Replace the largest values by markers until the JSON fits META_CAP."""
-    def size():
-        return len(json.dumps(meta, ensure_ascii=True))
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=True))
 
-    while size() > META_CAP:
-        candidates = []
-        for section in ("exif", "iptc", "comments"):
-            for key, value in meta.get(section, {}).items():
-                if not (isinstance(value, dict) and "omitted" in value):
-                    candidates.append((len(json.dumps(value)), section, key))
-        if isinstance(meta.get("xmp"), str):
-            candidates.append((len(json.dumps(meta["xmp"])), "xmp", None))
-        if not candidates:
-            # Only keys and markers left: drop whole sections.
-            for section in ("comments", "iptc", "exif", "blobs"):
-                if meta.get(section):
-                    meta[section] = {}
-                    break
-            else:
-                return {"v": 1, "truncated": True}
-            meta["truncated"] = True
-            continue
-        _, section, key = max(candidates)
+
+def _shrink_to_cap(meta):
+    """Replace the largest values by markers until the JSON fits META_CAP.
+
+    One sort, then a running total: a value's share of the document is its
+    own serialisation (default separators), so swapping it for a marker
+    changes the total by exactly the difference. Linear in the entries.
+    """
+    total = _size(meta)
+    if total <= META_CAP:
+        return meta
+    candidates = []
+    for section in ("exif", "iptc", "comments"):
+        for key, value in meta.get(section, {}).items():
+            if not (isinstance(value, dict) and "omitted" in value):
+                candidates.append((_size(value), section, key))
+    if isinstance(meta.get("xmp"), str):
+        candidates.append((_size(meta["xmp"]), "xmp", None))
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    if "truncated" not in meta:
+        meta["truncated"] = True
+        total += len(', "truncated": true')
+    for old, section, key in candidates:
+        if total <= META_CAP:
+            break
         if section == "xmp":
-            meta["xmp"] = {"omitted": "%d bytes" % len(meta["xmp"].encode("utf-8"))}
+            marker = {"omitted": "%d bytes" % len(meta["xmp"].encode("utf-8"))}
+            meta["xmp"] = marker
         else:
             value = meta[section][key]
-            meta[section][key] = {"omitted": "%d bytes" % len(json.dumps(value).encode("utf-8"))}
-        meta["truncated"] = True
-    return meta
+            marker = {"omitted": "%d bytes" % len(json.dumps(value).encode("utf-8"))}
+            meta[section][key] = marker
+        total += _size(marker) - old
+    # Only keys and markers left: drop whole sections.
+    for section in ("comments", "iptc", "exif", "blobs"):
+        if _size(meta) <= META_CAP:
+            return meta
+        if meta.get(section):
+            meta[section] = {}
+    return meta if _size(meta) <= META_CAP else {"v": 1, "truncated": True}
 
 
 def extract_metadata(image):
@@ -317,11 +348,41 @@ def extract_metadata(image):
 # ------------------------------------------------------------------ encoding
 
 
-def encode(image, kind, animated, data, keep, quality):
+def webp_lossless(data):
+    """Whether a WebP (still or animated) is lossless: every image chunk,
+    top-level or inside an ``ANMF`` frame, is ``VP8L``. One lossy frame
+    makes the file lossy. Bounded walk over the RIFF chunks."""
+    lossless = lossy = False
+    stack = [(12, len(data))]
+    walked = 0
+    while stack and walked < 65536:
+        i, end = stack.pop()
+        while i + 8 <= end and walked < 65536:
+            walked += 1
+            fourcc = data[i:i + 4]
+            (size,) = struct.unpack("<I", data[i + 4:i + 8])
+            body = i + 8
+            if fourcc == b"VP8L":
+                lossless = True
+            elif fourcc == b"VP8 ":
+                lossy = True
+            elif fourcc == b"ANMF":
+                stack.append((body + 16, min(body + size, end)))
+            i = body + size + (size & 1)
+    return lossless and not lossy
+
+
+def encode(image, kind, animated, keep, step):
+    """One encode of ``image``; ``step`` is ``{"q": int|None, "max": bool}``."""
+    quality, squeeze = step["q"], step["max"]
     if kind == "png":
+        if squeeze:
+            return image.pngsave_buffer(compression=9, filter=PNG_FILTER_ALL, **keep), ".png"
         return image.pngsave_buffer(**keep), ".png"
     if kind == "webp":
-        if b"VP8L" in data[:64]:
+        if quality is None:
+            if squeeze:
+                return image.webpsave_buffer(lossless=True, effort=6, **keep), ".webp"
             return image.webpsave_buffer(lossless=True, **keep), ".webp"
         return image.webpsave_buffer(Q=quality, **keep), ".webp"
     if kind == "gif":
@@ -335,10 +396,18 @@ def encode(image, kind, animated, data, keep, quality):
     return image.jpegsave_buffer(Q=quality, **keep), ".jpg"
 
 
-def is_lossy(kind, data):
-    if kind in ("jpeg", "heif"):
-        return True
-    return kind == "webp" and b"VP8L" not in data[:64]
+def encode_steps(kind, data):
+    """The encodes tried, in order, while the result is over the budget.
+
+    Lossy (JPEG, HEIF -> JPEG, lossy WebP still or animated): the quality
+    ladder. Lossless PNG / WebP: the default encode, then the maximum
+    compression of the same pixels. GIF: one encode (palette, no knob).
+    """
+    if kind in ("jpeg", "heif") or (kind == "webp" and not webp_lossless(data)):
+        return [{"q": q, "max": False} for q in QUALITY_LADDER]
+    if kind in ("png", "webp"):
+        return [{"q": None, "max": False}, {"q": None, "max": True}]
+    return [{"q": None, "max": False}]
 
 
 def _height(image, animated):
@@ -357,7 +426,13 @@ def sanitize(data, kind, max_pixels, max_stored_pixels, budget, deadline_s, want
         animated = True
     if image.width * image.height > max_pixels:
         refuse("image exceeds the %d pixel cap (%dx%d)" % (max_pixels, image.width, image.height), EXIT_TOO_MANY_PIXELS)
-    meta = extract_metadata(head) if want_meta else None
+    meta, meta_error = None, None
+    if want_meta:
+        # Metadata is for operators; failing to read it never refuses the image.
+        try:
+            meta = extract_metadata(head)
+        except Exception as exc:
+            meta_error = type(exc).__name__
     source = {"format": kind, "width": head.width, "height": _height(image, animated), "bytes": len(data)}
 
     downscaled = False
@@ -371,31 +446,38 @@ def sanitize(data, kind, max_pixels, max_stored_pixels, budget, deadline_s, want
             downscaled = True
         else:
             image = head.autorot()
-        image = image.copy_memory()  # decoded once, encoded per ladder step
 
     keep = keep_options()
-    lossy = is_lossy(kind, data) and not animated
-    ladder = QUALITY_LADDER if lossy else (QUALITY_LADDER[0],)
+    steps = encode_steps(kind, data)
     attempts = []
     step = 0
     scale_steps = 0
+    in_memory = False
     while True:
-        quality = ladder[min(step, len(ladder) - 1)]
-        out, ext = encode(image, kind, animated, data, keep, quality)
-        attempts.append({"q": quality if lossy else None, "w": image.width, "h": _height(image, animated), "bytes": len(out)})
-        if len(out) <= budget or animated:
+        current = steps[min(step, len(steps) - 1)]
+        out, ext = encode(image, kind, animated, keep, current)
+        attempt = {"q": current["q"], "w": image.width, "h": _height(image, animated), "bytes": len(out)}
+        if current["max"]:
+            attempt["max_compression"] = True
+        attempts.append(attempt)
+        if len(out) <= budget:
             break
         if time.monotonic() - started > deadline_s:
             break  # the parent refuses an oversize result with the attempts logged
-        if step + 1 < len(ladder):
+        if step + 1 < len(steps):
             step += 1
-            continue
-        if scale_steps >= MAX_DOWNSCALE_STEPS:
-            break
-        factor = max(0.5, min(0.9, math.sqrt(budget / len(out)) * 0.95))
-        image = image.resize(factor, kernel="lanczos3").copy_memory()
-        scale_steps += 1
-        downscaled = True
+        elif animated or scale_steps >= MAX_DOWNSCALE_STEPS:
+            break  # frames are never resized: what is left is the parent's 413
+        else:
+            factor = max(0.5, min(0.9, math.sqrt(budget / len(out)) * 0.95))
+            image = image.resize(factor, kernel="lanczos3")
+            in_memory = False
+            scale_steps += 1
+            downscaled = True
+        if not in_memory:
+            # A second encode of the same pixels: decode once, not per step.
+            image = image.copy_memory()
+            in_memory = True
     found = leftovers(out)
     if found:
         refuse("metadata survived the re-encode: %s" % found)
@@ -412,6 +494,8 @@ def sanitize(data, kind, max_pixels, max_stored_pixels, budget, deadline_s, want
         },
         "meta_bytes": len(meta_json),
     }
+    if meta_error:
+        header["meta_error"] = meta_error
     sys.stdout.buffer.write(json.dumps(header).encode() + b"\n" + meta_json + out)
 
 

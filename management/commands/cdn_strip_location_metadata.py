@@ -1,6 +1,6 @@
 """Remove location metadata from the images already in storage.
 
-    python manage.py cdn_strip_location_metadata [--dry-run]
+    python manage.py cdn_strip_location_metadata [--dry-run] [--apply-stored-size-policy]
 
 Since 0.34.0 every new original is re-encoded without metadata before it is
 written (``STAPEL_CDN["STRIP_LOCATION_METADATA"]``); this is the sweep for what
@@ -13,15 +13,22 @@ blob on disk -- under the sibling-group lock:
    of its rows that have none yet (``PRESERVE_SOURCE_METADATA``), committed
    in its own transaction BEFORE any file is rewritten, so a crash later in
    the group cannot lose it; a row that already holds metadata is never
-   overwritten;
+   overwritten. Only rows WITH an owner are captured: a row whose owner was
+   erased, or a service-owned one (``uploaded_by`` NULL, e.g. an imported
+   avatar), would hold personal data no account erasure can reach. Rows
+   older than ``SOURCE_METADATA_RETENTION_DAYS`` are not captured either;
 3. re-render the variants from the original (they are written without
    metadata), THEN
-3. atomically replace each distinct stored original of the group with its
+4. atomically replace each distinct stored original of the group with its
    metadata-free re-encode
    (``geostrip.sanitize_image``: JPEG q95, PNG lossless, HEIC/AVIF become
    JPEG with the stored name and ``file_extension`` updated on every row);
 5. read everything back; a group that still carries metadata is reported as
    failed.
+
+Resolution is kept: a privacy sweep does not shrink old photos. The
+stored-size policy of new uploads (``MAX_STORED_PIXELS``,
+``MAX_STORED_IMAGE_SIZE``) applies only with ``--apply-stored-size-policy``.
 
 A crash anywhere leaves the group not-done, so the next run picks it up.
 ``file_hash`` is not recomputed. Any exception is caught per group (reported
@@ -40,6 +47,8 @@ class Command(BaseCommand):
         "Strip EXIF/XMP/IPTC metadata (incl. GPS) from stored image originals "
         "and variants. Idempotent."
     )
+    #: ``--apply-stored-size-policy``: downscale / quality-step old originals.
+    _policy = False
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -47,11 +56,20 @@ class Command(BaseCommand):
             action="store_true",
             help="Count the groups that carry metadata; re-encode and write nothing.",
         )
+        parser.add_argument(
+            "--apply-stored-size-policy",
+            action="store_true",
+            help=(
+                "Also apply MAX_STORED_PIXELS / MAX_STORED_IMAGE_SIZE to the rewritten "
+                "originals (downscale, quality steps). Default: keep their resolution."
+            ),
+        )
 
     def handle(self, *args, **options):
         from stapel_cdn.models import Image
 
         dry = options["dry_run"]
+        self._policy = bool(options.get("apply_stored_size_policy"))
         report = {
             "groups": 0, "stripped": 0, "clean": 0, "missing": 0, "failed": 0,
             "rows_updated": 0, "captured": 0,
@@ -92,13 +110,21 @@ class Command(BaseCommand):
 
         from stapel_cdn.geostrip import metadata_fields, preserve_source_metadata, sanitize_image
         from stapel_cdn.ownership import lock_sibling_group
+        from stapel_cdn.source_metadata import retention_cutoff
 
         if not preserve_source_metadata():
             return {}
+        cutoff = retention_cutoff()
         done = {}
         with transaction.atomic():
             rows = lock_sibling_group(Image, file_hash, image_type)
-            pending = [r for r in rows if r.source_metadata is None and r.original.name]
+            pending = [
+                r for r in rows
+                if r.source_metadata is None
+                and r.original.name
+                and r.uploaded_by_id is not None
+                and (cutoff is None or r.created_at >= cutoff)
+            ]
             if not pending:
                 return {}
             storage = rows[0].original.storage
@@ -113,7 +139,7 @@ class Command(BaseCommand):
                 if dry:
                     report["captured"] += len(targets)
                     continue
-                clean = sanitize_image(raw)
+                clean = sanitize_image(raw, stored_size_policy=self._policy)
                 done[hashlib.sha256(raw).hexdigest()] = clean
                 if clean.source_metadata is not None:
                     report["captured"] += Image.objects.filter(
@@ -166,7 +192,9 @@ class Command(BaseCommand):
                 # Variants first: they never depend on what the original carries.
                 self._rerender(lead, ImageProcessingService)
                 for name in dirty_names:
-                    clean = captured.get(hashlib.sha256(raws[name]).hexdigest()) or sanitize_image(raws[name])
+                    clean = captured.get(hashlib.sha256(raws[name]).hexdigest()) or sanitize_image(
+                        raws[name], stored_size_policy=self._policy
+                    )
                     new_name = os.path.splitext(name)[0] + clean.extension
                     existed = storage.exists(new_name)
                     self._write(storage, new_name, clean.data)

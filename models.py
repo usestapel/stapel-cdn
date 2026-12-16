@@ -531,7 +531,12 @@ class Image(models.Model):
         self.original_width, self.original_height = clean.width, clean.height
         self.reencode_report = clean.report
         if self.source_metadata is None:
-            self.source_metadata = clean.source_metadata
+            from .source_metadata import for_row
+
+            # Only an owned row keeps what the file carried: the owner's
+            # erasure clears it. An ownerless row keeps at most the import
+            # provenance.
+            self.source_metadata = for_row(clean.source_metadata, owned=self.uploaded_by_id is not None)
 
 
 def _variant_url_property(size):

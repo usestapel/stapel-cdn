@@ -17,6 +17,7 @@ from PIL import Image as PILImage
 from stapel_cdn.models import Image
 from stapel_cdn.source_metadata import META_CAP, validate_source_metadata
 from stapel_cdn.tests.test_source_metadata import _iptc_segment, _jpeg, _make, _seg
+from stapel_cdn.tests.test_source_metadata import admin_site, audit  # noqa: F401 -- fixtures
 
 pytestmark = [
     pytest.mark.django_db,
@@ -81,7 +82,7 @@ def test_hostile_worker_documents_store_or_drop(raw):
     assert Image.objects.get(pk=row.pk).source_metadata == meta
 
 
-def test_the_has_location_lookup_runs_on_jsonb():
+def test_the_has_location_lookup_runs_on_jsonb(audit):  # noqa: F811
     from stapel_cdn.tests.test_strip_location import jpeg_with_gps
 
     from stapel_cdn.admin import HasLocationFilter
@@ -109,3 +110,34 @@ def test_the_has_location_lookup_runs_on_jsonb():
 
     assert run("yes") == [located.pk]
     assert run("no") == sorted([plain.pk, legacy.pk])
+    assert [p["value"] for _, p in audit if p["event"] == "cdn.source_metadata_filtered"] == ["yes", "no"]
+
+
+@pytest.mark.usefixtures("admin_site")
+def test_no_private_lookup_filters_the_changelist_on_jsonb():
+    """The admin oracle was first measured on Postgres JSONB (key transforms,
+    ``__contains``, ``__has_key`` all run there); the gate holds on it."""
+    from stapel_cdn.tests.test_admin_private_fields import _clients, _leaks, _rows
+
+    _rows()
+    assert _leaks(_clients()) == []
+
+
+@pytest.mark.usefixtures("admin_site")
+def test_the_gate_sees_the_jsonb_oracle():
+    from unittest.mock import patch
+
+    from django.contrib import admin
+
+    from stapel_cdn.admin import PrivateFieldsAdminMixin
+    from stapel_cdn.tests.test_admin_private_fields import _clients, _leaks, _rows
+
+    _rows()
+
+    def unguarded(self, lookup, value, request=None):
+        return admin.ModelAdmin.lookup_allowed(self, lookup, value, request)
+
+    with patch.object(PrivateFieldsAdminMixin, "lookup_allowed", unguarded):
+        leaks = _leaks(_clients())
+    probes = {probe for _, _, probe, _ in leaks}
+    assert any("gps__lat__gt" in p for p in probes) and any("__contains=" in p for p in probes)

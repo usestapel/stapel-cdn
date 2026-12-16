@@ -375,6 +375,13 @@ DEFAULTS = {
     # cleared when the owner is erased. False keeps nothing. Only effective
     # while STRIP_LOCATION_METADATA is on (otherwise the file keeps it).
     "PRESERVE_SOURCE_METADATA": True,
+    # Days a row keeps its source metadata. None keeps it while the image
+    # exists. Once set, `tasks.purge_source_metadata` (beat entry from
+    # `get_cdn_beat_schedule()`, cadence SOURCE_METADATA_PURGE_SCHEDULE) or
+    # `manage.py cdn_purge_source_metadata` clears it on older rows; the
+    # image and its re-encode report stay.
+    "SOURCE_METADATA_RETENTION_DAYS": None,
+    "SOURCE_METADATA_PURGE_SCHEDULE": {"minute": "17", "hour": "3"},
     # Largest stored original, in pixels (width * height). A larger image is
     # downscaled in the sanitiser child (orientation first, lanczos3) to fit;
     # 24 MP is 6000x4000 at 3:2, 5657x4243 at 4:3 — what a 24 MP camera
@@ -383,9 +390,11 @@ DEFAULTS = {
     # detail. 0 / None / "none" keeps every original at full resolution.
     "MAX_STORED_PIXELS": 24_000_000,
     # Byte budget of a stored (re-encoded) original. None means
-    # MAX_IMAGE_SIZE. Over it, JPEG/WebP quality steps 95 -> 90 -> 85 -> 80,
-    # then the image is downscaled (at most 3 steps); a 413 remains only for
-    # what still does not fit (lossless or animated images), logged.
+    # MAX_IMAGE_SIZE. Over it, lossy stills step quality 95 -> 90 -> 85 -> 80,
+    # lossless PNG/WebP are re-encoded at maximum compression, then a still is
+    # downscaled (at most 3 steps); animations are never resized (animated
+    # lossy WebP gets the quality steps). A 413 remains for what is still
+    # over it, logged with every attempt.
     "MAX_STORED_IMAGE_SIZE": None,
     # The decode runs in a child interpreter. `SANITIZE_PYTHON` names it
     # (default: sys.executable when that is a python, else sys.prefix/bin/python;
@@ -404,6 +413,12 @@ DEFAULTS = {
     # optional — when every slot stays busy the import fails with code
     # `sanitizer_busy` and the caller goes on without it.
     "IMPORT_SANITIZE_QUEUE_WAIT_S": 1,
+    # Wall-clock budget of one `cdn.import_from_url` (fetch + sanitise), in
+    # seconds: the caller is usually a sign-in. Checked between network
+    # reads (each bounded by IMPORT_FROM_URL_TIMEOUT) and passed to the
+    # sanitiser as its timeout; over it the import fails with code
+    # `deadline_exceeded` and the caller goes on without the avatar.
+    "IMPORT_DEADLINE_S": 5.0,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,

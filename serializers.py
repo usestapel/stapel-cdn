@@ -623,7 +623,7 @@ class FileUploadSerializer(serializers.Serializer):
             import logging
 
             logging.getLogger("stapel_cdn.views").warning(
-                "upload refused: file type .%s is not allowed", file_extension[:16]
+                "upload refused: file type %r is not allowed", "." + file_extension[:16]
             )
             raise StapelValidationError(ERR_400_FILE_TYPE_NOT_ALLOWED)
 
