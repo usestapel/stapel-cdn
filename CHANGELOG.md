@@ -2,55 +2,72 @@
 
 ## [0.34.0] — 2026-12-16
 
-Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`) and
-a new command `cdn_strip_location_metadata`; `docs/schema.json` byte-identical.
-Pre-1.0 minor: behaviour change, see *Changed*.
+Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`), a
+new command `cdn_strip_location_metadata`, a new error key
+`error.400.image_not_sanitizable` (`docs/errors.json`, `docs/schema.v2.json`);
+`docs/schema.json` byte-identical. Pre-1.0 minor: behaviour change, see
+*Changed*.
 
 ### Added — no geolocation in any downloadable image
 
-- **Originals are stripped before they are written.** `Image.save()` replaces
-  the pending upload with `geostrip.strip_location(bytes)`: the EXIF GPS IFD,
-  `SubjectLocation`, `MakerNote` and the IFD1 thumbnail, XMP location
-  properties (`exif:GPS*`, `photoshop:City/State/Country`, `Iptc4xmpCore:Location`,
-  `Iptc4xmpExt:Location*`, ...) and IPTC place datasets (2:90/92/95/100/101).
-  Lossless: JPEG, WebP, HEIC/HEIF/AVIF and TIFF are rewritten **in place with
-  the same length** (no re-encode, identical scan/codec payload); a PNG gets
-  its chunk list rebuilt (CRCs recomputed). The EXIF `Orientation` tag and the
-  rest of the EXIF (make, model, exposure) stay, so the picture displays as
-  before. Every upload route goes through `Image.save()`, so the upload
-  endpoints, `cdn.import_from_url` and the admin are all covered.
-  `file_hash` still names the bytes the client sent (it is the `file/exists/`
-  lookup key); `original_size` is the stored size.
-- `manage.py cdn_strip_location_metadata [--dry-run]` strips originals stored
+- **Originals are re-encoded before they are written.** `Image.save()` replaces
+  the pending upload with `geostrip.sanitize_image(bytes)`: libvips decodes
+  the image and writes a fresh file carrying pixels and the ICC profile only
+  (`keep=icc`), with the EXIF orientation baked into the pixels. No input
+  metadata byte is copied, so EXIF/GPS, XMP (any vocabulary), IPTC, Photoshop
+  resources, MPF/secondary images, embedded thumbnails and trailers cannot
+  survive by construction; the output is read back and refused if any metadata
+  field or marker is present. Every upload route goes through `Image.save()`
+  (upload endpoints, `cdn.import_from_url`, the admin).
+  Output format: JPEG -> JPEG q95, PNG -> PNG (lossless), WebP -> WebP
+  (lossless when the source is, else q95), GIF -> GIF with all frames when
+  this libvips can write GIF (else a PNG of the first frame),
+  HEIC/HEIF/AVIF -> JPEG q95 (alpha flattened on white). The stored
+  `file_extension`, `original_size`, `original_width/height` describe the
+  stored file; `file_hash` still names the bytes the client sent, so
+  `file/exists/` and dedup behave as before.
+- **Fail closed.** An image that cannot be decoded or re-encoded, exceeds
+  `MAX_IMAGE_PIXELS`, or exceeds the 30 s budget is refused with
+  `400 error.400.image_not_sanitizable` (import-from-URL: `ImageImportError`
+  code `image_not_sanitizable`); nothing is stored. With the setting on and
+  libvips missing every image is refused: set the setting to `False` on a
+  passthrough deployment.
+- **Decoding runs in a child process** (`_sanitize_worker.py`, wall-clock
+  timeout, pixel cap). Fuzzing found libvips aborting the interpreter on
+  damaged input (glib "VIPS-WARNING (recursed)"); a crash, hang or memory blow
+  now costs one disposable process and refuses the upload. Cost: roughly one
+  interpreter start (~0.1 s) per image upload.
+- `manage.py cdn_strip_location_metadata [--dry-run]` cleans what was stored
   before 0.34. Per `(type, file_hash)` group, under
-  `ownership.lock_sibling_group`, it rewrites the stored file in place,
-  updates `original_size` and re-renders the variants. Idempotent: a clean
-  group is not touched. Prints counts (stripped / already clean / missing /
-  failed / rows updated).
+  `ownership.lock_sibling_group`: inspect the original and every variant with
+  libvips; if any carries metadata, re-render the variants first, then
+  atomically replace the original (a HEIC/AVIF original becomes a JPEG, its
+  name and `file_extension` updated on every row of the group), then read
+  everything back. "Done" means original AND all variants are clean, so a
+  crash midway is picked up by the next run. Each group is guarded
+  (failures are reported and the sweep continues); `--dry-run` only inspects.
+  Idempotent. Prints counts (stripped / already clean / missing / failed /
+  rows updated).
 
 ### Changed — variants carry nothing but ICC
 
 - Every rendition (thumbnails, previews, the `clean/` copies, the inline
-  preview) is encoded through one `ImageProcessingService._save_bare` that
-  keeps only the ICC profile. Before, libvips carried the original's EXIF/XMP
-  (GPS included) into the WebP files. Rotation is baked into the pixels
-  (`autorot`) because the Orientation tag does not survive; thumbnails and
-  previews loaded without libvips' auto-rotation are now rotated too, so
-  `variants_meta` width/height match the displayed image.
-- Run `cdn_strip_location_metadata` once after upgrading: it also re-renders
-  the variants of every original it strips.
+  preview) is encoded through `ImageProcessingService._save_bare`: ICC only,
+  rotation baked in (`autorot`). Before, libvips carried the original's
+  EXIF/XMP (GPS included) into the WebP files. Thumbnails and previews loaded
+  without libvips' auto-rotation are now rotated too, so `variants_meta`
+  width/height match the displayed image.
 
 ### Trade-offs
 
-- Bytes that neither the walker nor libvips can read are stored unchanged with
-  an ERROR log (the upload validators refuse them first); the command counts
-  such rows as `failed`.
-- A walker failure on a readable image falls back to a bare libvips
-  re-encode (JPEG/WebP quality 95, rotation baked, ICC kept) rather than
-  storing the geotag.
-- Video and audio containers are out of scope (this release covers images).
-- `MakerNote` is dropped with the location data: vendors have put positions in
-  it. A non-location XMP/IPTC field is kept.
+- JPEG and lossy WebP originals are re-encoded once (q95): a slight
+  generation loss and a different byte size. PNG is lossless. HEIC/AVIF are
+  stored as JPEG. EXIF that is not location (camera model, exposure) is gone
+  too: "strip everything but ICC" is the only rule that is safe by
+  construction.
+- An animated WebP/GIF keeps its frames; if this libvips cannot write GIF a
+  GIF becomes a still PNG.
+- Run `cdn_strip_location_metadata` once after upgrading.
 
 ## [0.33.1] — 2026-12-16
 

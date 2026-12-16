@@ -777,6 +777,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.invalid_format",
               "error.400.invalid_image_type"
             ]
@@ -1352,6 +1353,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.invalid_format"
             ]
           },
@@ -1767,6 +1769,7 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
               "error.400.image_type_required",
               "error.400.invalid_format",
               "error.400.invalid_image_type"

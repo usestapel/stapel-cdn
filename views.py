@@ -80,6 +80,7 @@ from stapel_cdn.errors import (
     ERR_404_MEDIA_NOT_FOUND,
     ERR_404_NO_IMAGES,
     ERR_413_FILE_TOO_LARGE,
+    ERR_400_IMAGE_NOT_SANITIZABLE,
     ERR_503_IMAGE_DECODER_UNAVAILABLE,
 )
 from stapel_cdn.ownership import dedup_scope_q, quota_exceeded
@@ -99,6 +100,7 @@ from .dto import (
     FileUploadResponse as FileUploadResponseDTO,
 )
 from .metadata import DESCRIBE_MANY_LIMIT
+from .geostrip import LocationStripRefused
 from .ownership import create_media
 from .models import (
     Audio,
@@ -396,6 +398,9 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            logger.warning("image upload refused: %s", exc.reason)
+            return StapelErrorResponse(400, ERR_400_IMAGE_NOT_SANITIZABLE)
         except Exception:
             return error_500_internal()
 
@@ -946,6 +951,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            logger.warning("image upload refused: %s", exc.reason)
+            return StapelErrorResponse(400, ERR_400_IMAGE_NOT_SANITIZABLE)
         except Exception:
             return error_500_internal()
 
@@ -1061,6 +1069,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 uploaded_by=request.user,
                 site_key=request_site_key(request),
             )
+        except LocationStripRefused as exc:
+            logger.warning("image upload refused: %s", exc.reason)
+            return StapelErrorResponse(400, ERR_400_IMAGE_NOT_SANITIZABLE)
         except Exception:
             return error_500_internal()
 

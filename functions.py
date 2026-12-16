@@ -366,16 +366,21 @@ def import_from_url(payload: dict) -> dict:
 
     from .ownership import create_media
 
-    image = create_media(
-        Image,
-        file_hash=file_hash,
-        original_filename=content.name,
-        file_extension=ext,
-        type=image_type,
-        original=content,
-        original_size=content.size,
-        uploaded_by=None,
-    )
+    from .geostrip import LocationStripRefused
+
+    try:
+        image = create_media(
+            Image,
+            file_hash=file_hash,
+            original_filename=content.name,
+            file_extension=ext,
+            type=image_type,
+            original=content,
+            original_size=content.size,
+            uploaded_by=None,
+        )
+    except LocationStripRefused as exc:
+        raise ImageImportError("image_not_sanitizable", str(exc)) from exc
     return {"ref": f"{image_type}/{image.file_hash}"}
 
 

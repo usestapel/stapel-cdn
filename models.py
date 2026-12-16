@@ -406,6 +406,8 @@ class Image(models.Model):
             if not self.original_size:
                 self.original_size = self.original.size
 
+            self._sanitize_original()
+
             # Get image dimensions using pyvips (supports HEIC/HEIF).
             #
             # cdn-modularity.md §0.3: this used to be a single broad
@@ -466,17 +468,17 @@ class Image(models.Model):
                     self.original_width = self.original_width or 1
                     self.original_height = self.original_height or 1
 
-            self._strip_original_location()
-
         super().save(*args, **kwargs)
 
-    def _strip_original_location(self):
-        """Replace the pending upload with its location-free twin.
+    def _sanitize_original(self):
+        """Replace the pending upload with its metadata-free re-encode.
 
-        Runs before the FileField writes the bytes, so a geotagged original
-        never reaches storage. ``file_hash`` keeps naming the bytes the client
-        sent (that is what ``file/exists/`` looks up); ``original_size`` is the
-        size of what is actually stored.
+        Runs before the FileField writes the bytes, so an upload carrying
+        geolocation never reaches storage; a file that cannot be re-encoded
+        raises ``LocationStripRefused`` (a ``ValidationError``) and nothing is
+        stored. ``file_hash`` keeps naming the bytes the client sent (the
+        ``file/exists/`` lookup key); extension, size and dimensions describe
+        the stored file (HEIC/AVIF become JPEG).
         """
         if not cdn_settings.STRIP_LOCATION_METADATA:
             return
@@ -484,28 +486,18 @@ class Image(models.Model):
             return  # already in storage (a path, not a pending upload)
         from django.core.files.base import ContentFile
 
-        from .geostrip import strip_location_or_reencode
+        from .geostrip import sanitize_image
 
         file = self.original
         file.seek(0)
         raw = file.read()
         file.seek(0)
-        try:
-            clean = strip_location_or_reencode(raw, self.file_extension)
-        except Exception as exc:
-            # Bytes that neither the walker nor libvips can read are not a
-            # servable image (the upload validators refuse them before this
-            # point); storing them is logged, never silent, and
-            # `cdn_strip_location_metadata` reports the same row as failed.
-            logger.error(
-                "location metadata not stripped from %r (type=%s): %r",
-                self.original_filename, self.type, exc,
-            )
-            return
-        if clean is raw:
-            return
-        self.original = ContentFile(clean, name=os.path.basename(file.name))
-        self.original_size = len(clean)
+        clean = sanitize_image(raw)
+        stem = os.path.splitext(os.path.basename(file.name))[0]
+        self.original = ContentFile(clean.data, name=stem + clean.extension)
+        self.file_extension = clean.extension
+        self.original_size = len(clean.data)
+        self.original_width, self.original_height = clean.width, clean.height
 
 
 def _variant_url_property(size):

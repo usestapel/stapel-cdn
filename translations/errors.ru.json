@@ -1,6 +1,7 @@
 {
   "error.400.file_hash_required": "Требуется параметр file_hash",
   "error.400.file_type_not_allowed": "Недопустимый тип файла",
+  "error.400.image_not_sanitizable": "Не удалось безопасно обработать это изображение, попробуйте пересохранить его",
   "error.400.image_type_required": "Не указан тип изображения",
   "error.400.invalid_format": "Неподдерживаемый формат файла",
   "error.400.invalid_hash": "Неверный хеш файла",

@@ -53,13 +53,13 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   `--ref <service>/<entity_type>/<entity_id>` (a trailing `/` matches a prefix);
   `--dry-run` prints the exact selection;
   **Location privacy** (`stapel_cdn.geostrip`, `STAPEL_CDN["STRIP_LOCATION_METADATA"]`,
-  default on): `Image.save()` strips EXIF GPS / XMP / IPTC location fields from the
-  original before it is written -- lossless (same-length in-place rewrite for
-  JPEG/WebP/HEIC/TIFF, rebuilt chunks for PNG), Orientation kept -- and every
-  variant is encoded ICC-only (`ImageProcessingService._save_bare`, rotation baked
-  in). `file_hash` keeps naming the uploaded bytes. `manage.py
-  cdn_strip_location_metadata [--dry-run]` does the same for stored originals
-  (idempotent, under the sibling-group lock, re-renders variants).
+  default on): `Image.save()` replaces the upload with a libvips re-encode that
+  keeps only the ICC profile (orientation baked in; HEIC/AVIF become JPEG), decoded
+  in a child process (`_sanitize_worker.py`) with a timeout, and refuses what it
+  cannot re-encode (`error.400.image_not_sanitizable`). Every variant is ICC-only
+  (`ImageProcessingService._save_bare`). `file_hash` keeps naming the uploaded
+  bytes. `manage.py cdn_strip_location_metadata [--dry-run]` does the same for stored
+  originals and variants (idempotent, under the sibling-group lock).
   `manage.py cdn_backfill_media_meta` stamps render metadata on objects stored
   before the metadata pipeline existed (idempotent, resumable — see
   **Backfilling render metadata** below).
