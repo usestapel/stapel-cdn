@@ -368,6 +368,16 @@ DEFAULTS = {
     # the hash of the bytes the client sent (the `file/exists/` lookup key).
     # Existing originals: `manage.py cdn_strip_location_metadata`.
     "STRIP_LOCATION_METADATA": True,
+    # The decode runs in a child interpreter. `SANITIZE_PYTHON` names it
+    # (default: sys.executable when that is a python, else sys.prefix/bin/python;
+    # under uWSGI / mod_wsgi sys.executable is the server, so set it there).
+    # `SANITIZE_TIMEOUT_S` kills a decode that runs longer (keep it under the
+    # web server's request timeout, gunicorn's default is 30 s).
+    # `SANITIZE_MAX_CONCURRENCY` bounds simultaneous child decoders per process;
+    # when all slots are busy the upload is refused with a retryable 503.
+    "SANITIZE_PYTHON": None,
+    "SANITIZE_TIMEOUT_S": 20,
+    "SANITIZE_MAX_CONCURRENCY": 2,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,

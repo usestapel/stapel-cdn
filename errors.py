@@ -14,6 +14,9 @@ ERR_400_IMAGE_TYPE_REQUIRED = 'error.400.image_type_required'
 #: metadata (undecodable, over the pixel cap, over the time budget). Refused
 #: rather than stored with a geotag.
 ERR_400_IMAGE_NOT_SANITIZABLE = 'error.400.image_not_sanitizable'
+#: Every image-sanitiser slot of this process is busy; the upload is fine and
+#: the caller should retry shortly.
+ERR_503_IMAGE_SANITIZER_BUSY = 'error.503.image_sanitizer_busy'
 ERR_404_NO_IMAGES = 'error.404.no_images'
 #: A protected-media link that is expired, forged or names nothing, or an
 #: original the caller did not upload. One answer for all, on purpose.
@@ -61,6 +64,7 @@ CDN_ERRORS = {
     ERR_400_IMAGE_TYPE_REQUIRED: 'Image type is required',
     ERR_400_IMAGE_NOT_SANITIZABLE:
         'This image could not be processed safely; try re-exporting it',
+    ERR_503_IMAGE_SANITIZER_BUSY: 'Image processing is busy, please retry shortly',
     ERR_404_NO_IMAGES: 'No processed images found',
     ERR_404_MEDIA_NOT_FOUND: 'Media not found or link expired',
     ERR_400_FILE_HASH_REQUIRED: 'file_hash parameter is required',
@@ -83,6 +87,7 @@ CDN_ERRORS = {
 # file that was never the problem.
 CDN_REMEDIATION = {
     ERR_503_IMAGE_DECODER_UNAVAILABLE: 'contact_support',
+    ERR_503_IMAGE_SANITIZER_BUSY: 'retry',
 }
 
 register_service_errors(CDN_ERRORS, remediation=CDN_REMEDIATION)

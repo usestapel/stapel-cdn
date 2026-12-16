@@ -59,7 +59,13 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   cannot re-encode (`error.400.image_not_sanitizable`). Every variant is ICC-only
   (`ImageProcessingService._save_bare`). `file_hash` keeps naming the uploaded
   bytes. `manage.py cdn_strip_location_metadata [--dry-run]` does the same for stored
-  originals and variants (idempotent, under the sibling-group lock).
+  originals and variants (idempotent, under the sibling-group lock). Bounds:
+  `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
+  uWSGI/mod_wsgi), `MAX_IMAGE_SIZE` on the re-encoded output; the child sees a minimal
+  environment (no application secrets). Residual: `validate_image_file` still reads
+  image headers (dimensions, pixel cap) in the web process before the child runs;
+  that read is header-only and was there before 0.34. `checks.W018` warns when HEIC is
+  allowed but this libvips cannot decode HEVC (iPhone uploads would be refused).
   `manage.py cdn_backfill_media_meta` stamps render metadata on objects stored
   before the metadata pipeline existed (idempotent, resumable — see
   **Backfilling render metadata** below).

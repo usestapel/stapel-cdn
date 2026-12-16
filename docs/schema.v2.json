@@ -841,7 +841,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }
@@ -1416,7 +1417,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }
@@ -1834,7 +1836,8 @@
             },
             "description": "Service Unavailable",
             "x-stapel-errors": [
-              "error.503.image_decoder_unavailable"
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }

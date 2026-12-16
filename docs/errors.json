@@ -511,6 +511,14 @@
     "owner": "stapel_cdn"
   },
   {
+    "code": "error.503.image_sanitizer_busy",
+    "status": 503,
+    "params": [],
+    "remediation": "retry",
+    "en": "Image processing is busy, please retry shortly",
+    "owner": "stapel_cdn"
+  },
+  {
     "code": "error.503.mandate_unavailable",
     "status": 503,
     "params": [],

@@ -18,6 +18,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from PIL import Image as PILImage
 
+from stapel_cdn import geostrip
 from stapel_cdn.geostrip import LocationStripRefused, metadata_fields, sanitize_image
 from stapel_cdn.models import Image
 
@@ -446,12 +447,13 @@ class TestCommand:
         assert "stripped 0 group(s)" in report and "1 already clean" in report
         assert open(path, "rb").read() == clean
 
-    def test_legacy_heic_original_is_replaced_by_a_jpeg(self, tiny_heic_bytes, _media):
+    def test_legacy_heic_original_is_replaced_by_a_jpeg(self, tiny_heic_bytes, _media, django_capture_on_commit_callbacks):
         if not heic_decodes(tiny_heic_bytes):
             pytest.skip("this libvips build cannot decode HEVC (heifload without a decoder plugin)")
         image = _legacy(tiny_heic_bytes, "p.heic")
         old_path = image.original.path
-        assert "stripped 1 group(s)" in self._run()
+        with django_capture_on_commit_callbacks(execute=True):
+            assert "stripped 1 group(s)" in self._run()
         image.refresh_from_db()
         assert image.file_extension == ".jpg" and image.original.name.endswith(".jpg")
         assert not os.path.exists(old_path)
@@ -512,3 +514,318 @@ class TestFuzz:
                 assert_no_location(out.data, "fuzz")
             assert time.monotonic() - started < 10
         assert accepted + refused > 0
+
+
+class TestCommandSiblingsAndRollback:
+    """B1/B2 of the re-review."""
+
+    def _run(self):
+        out = StringIO()
+        call_command("cdn_strip_location_metadata", stdout=out, stderr=StringIO())
+        return out.getvalue()
+
+    def test_a_sibling_stored_under_another_name_is_stripped_too(self, _media):
+        data = jpeg_with_gps(size=(64, 48))
+        a = _legacy(data, "a.jpg")
+        # Same bytes, another row, another stored name (a different uploader).
+        from stapel_core.django.users.models import User
+
+        other = User.objects.create_user(username="o", email="o@example.com", password="x-pass-123")
+        from unittest.mock import patch
+
+        from django.conf import settings as dj
+
+        saved = dict(dj.STAPEL_CDN)
+        dj.STAPEL_CDN = {**saved, "STRIP_LOCATION_METADATA": False}
+        try:
+            with patch("stapel_cdn.tasks.process_image_async"):
+                b = Image.objects.create(
+                    file_hash=a.file_hash,
+                    original=SimpleUploadedFile("b.jpg", data, content_type="image/jpeg"),
+                    original_filename="b.jpg", file_extension=".jpg", type="avatar",
+                    uploaded_by=other, original_size=len(data),
+                )
+        finally:
+            dj.STAPEL_CDN = saved
+        assert a.original.name != b.original.name
+        paths = {a.original.path, b.original.path}
+        assert all(vips_location_fields(open(p, "rb").read()) for p in paths)
+        self._run()
+        a.refresh_from_db()
+        b.refresh_from_db()
+        for row in (a, b):
+            assert_no_location(open(row.original.path, "rb").read(), row.original.name)
+        assert a.original.name != b.original.name  # each row kept its own file
+
+    def test_failure_after_an_extension_change_leaves_the_old_file_in_place(self, _media, tiny_heic_bytes):
+        from unittest.mock import patch
+
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        image = _legacy(tiny_heic_bytes, "p.heic")
+        old_path = image.original.path
+        with patch(
+            "stapel_cdn.geostrip.metadata_fields",
+            side_effect=[["exif-data"], ["exif-data"], ["exif-data"]],
+        ):
+            out = StringIO()
+            call_command("cdn_strip_location_metadata", stdout=out, stderr=StringIO())
+        assert "1 failed" in out.getvalue()
+        image.refresh_from_db()
+        assert image.original.name.endswith(".heic")  # row rolled back ...
+        assert os.path.exists(old_path)  # ... and its file is still there
+
+
+# ------------------------------------------------- worker plumbing and bounds
+
+
+@pytest.fixture
+def fake_python(tmp_path, settings):
+    """Point SANITIZE_PYTHON at a shell script standing in for the child."""
+
+    def make(body: str, **extra):
+        script = tmp_path / "fakepy"
+        script.write_text("#!/bin/sh\n" + body + "\n")
+        script.chmod(0o755)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_PYTHON": str(script), **extra}
+
+    return make
+
+
+class TestWorkerPlumbing:
+    def test_timeout_refuses(self, fake_python):
+        fake_python("cat >/dev/null; sleep 5", SANITIZE_TIMEOUT_S=0.5)
+        started = time.monotonic()
+        with pytest.raises(LocationStripRefused, match="time budget"):
+            sanitize_image(_jpeg())
+        assert time.monotonic() - started < 4
+
+    def test_non_zero_exit_refuses(self, fake_python):
+        fake_python("cat >/dev/null; exit 9")
+        with pytest.raises(LocationStripRefused, match="exit 9"):
+            sanitize_image(_jpeg())
+
+    def test_garbage_header_refuses(self, fake_python):
+        fake_python("cat >/dev/null; echo not-json; echo more")
+        with pytest.raises(LocationStripRefused, match="garbage"):
+            sanitize_image(_jpeg())
+
+    def test_empty_body_refuses(self, fake_python):
+        fake_python('cat >/dev/null; echo \'{"ext": ".jpg", "w": 1, "h": 1}\'')
+        with pytest.raises(LocationStripRefused, match="no image"):
+            sanitize_image(_jpeg())
+
+    def test_missing_interpreter_refuses(self, settings):
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_PYTHON": "/nonexistent/python"}
+        with pytest.raises(LocationStripRefused, match="cannot start"):
+            sanitize_image(_jpeg())
+
+    def test_output_over_max_image_size_is_refused(self, settings):
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_IMAGE_SIZE": 500}
+        with pytest.raises(geostrip.LocationStripTooLarge):
+            sanitize_image(_jpeg())
+
+    def test_busy_when_every_slot_is_taken(self, settings):
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_MAX_CONCURRENCY": 1}
+        geostrip._slots = None
+        held = geostrip._acquire_slot()
+        try:
+            with pytest.raises(geostrip.LocationStripBusy):
+                sanitize_image(_jpeg())
+        finally:
+            held.release()
+            geostrip._slots = None
+        assert sanitize_image(_jpeg()).extension == ".jpg"  # slot was released
+
+    def test_child_environment_has_no_secrets(self, monkeypatch):
+        monkeypatch.setenv("DJANGO_SECRET_KEY", "hunter2")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "hunter2")
+        monkeypatch.setenv("LC_ALL", "C")
+        env = geostrip._child_env()
+        assert "DJANGO_SECRET_KEY" not in env and "AWS_SECRET_ACCESS_KEY" not in env
+        assert env["LC_ALL"] == "C" and "PATH" in env and env["VIPS_WARNING"] == "0"
+
+    def test_interpreter_resolution(self, settings, monkeypatch):
+        import sys
+
+        monkeypatch.setattr(sys, "executable", "/usr/sbin/uwsgi")
+        assert geostrip._interpreter() == os.path.join(sys.prefix, "bin", "python")
+        monkeypatch.setattr(sys, "executable", "/opt/venv/bin/python3.12")
+        assert geostrip._interpreter() == "/opt/venv/bin/python3.12"
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_PYTHON": "/x/python"}
+        assert geostrip._interpreter() == "/x/python"
+
+    def test_worker_refuses_cleanly_on_any_exception(self, monkeypatch):
+        from stapel_cdn import _sanitize_worker as worker
+
+        def boom(*a):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr(worker, "sanitize", boom)
+        monkeypatch.setattr("sys.argv", ["w", "sanitize", "jpeg", "100"])
+        monkeypatch.setattr("sys.stdin", type("S", (), {"buffer": io.BytesIO(b"x")})())
+        with pytest.raises(SystemExit) as stop:
+            worker.main()
+        assert stop.value.code == 3
+
+    def test_sanitize_upload_is_idempotent_and_respects_the_setting(self, settings):
+        up = SimpleUploadedFile("a.jpg", jpeg_with_gps(), content_type="image/jpeg")
+        once = geostrip.sanitize_upload(up)
+        assert once is not up and once._stapel_sanitized
+        assert geostrip.sanitize_upload(once) is once
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False}
+        assert geostrip.sanitize_upload(up) is up
+
+
+class TestBootCheck:
+    def test_warns_when_heic_is_allowed_but_not_decodable(self, settings, monkeypatch):
+        from stapel_cdn import checks
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ALLOWED_IMAGE_EXTENSIONS": (".jpg", ".heic")}
+        monkeypatch.setattr(geostrip, "heic_decodes", lambda: False)
+        assert [f.id for f in checks.check_heic_sanitizable()] == [checks.W018_HEIC_UNSANITIZABLE]
+        monkeypatch.setattr(geostrip, "heic_decodes", lambda: True)
+        assert checks.check_heic_sanitizable() == []
+        monkeypatch.setattr(geostrip, "heic_decodes", lambda: False)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ALLOWED_IMAGE_EXTENSIONS": (".jpg",)}
+        assert checks.check_heic_sanitizable() == []
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False,
+                               "ALLOWED_IMAGE_EXTENSIONS": (".heic",)}
+        assert checks.check_heic_sanitizable() == []
+
+    def test_probe_matches_this_libvips(self, tiny_heic_bytes):
+        assert geostrip.heic_decodes() == heic_decodes(tiny_heic_bytes)
+
+
+# --------------------------------------------- every upload route's refusals
+
+_REFUSALS = [
+    (LocationStripRefused("nope"), 400, b"image_not_sanitizable"),
+    (geostrip.LocationStripBusy("busy"), 503, b"image_sanitizer_busy"),
+    (geostrip.LocationStripTooLarge("big"), 413, b"file_too_large"),
+]
+_ROUTES = [
+    ("/cdn/api/v1/upload/avatar/", {}),
+    ("/cdn/api/v1/upload/image/", {"type": "product"}),
+    ("/cdn/api/v1/images/product/upload/", {}),
+]
+
+
+class TestRouteRefusals:
+    def _post(self, url, extra):
+        from rest_framework.test import APIClient
+        from stapel_core.django.users.models import User
+
+        user, _ = User.objects.get_or_create(username="rr", defaults={"email": "rr@example.com"})
+        client = APIClient()
+        client.force_authenticate(user)
+        data = {"file": SimpleUploadedFile("g.jpg", jpeg_with_gps(), content_type="image/jpeg"), **extra}
+        return client.post(url, data, format="multipart")
+
+    @pytest.mark.parametrize("url,extra", _ROUTES)
+    @pytest.mark.parametrize("exc,status,key", _REFUSALS)
+    def test_refusal_before_the_lock(self, url, extra, exc, status, key):
+        from unittest.mock import patch
+
+        with patch("stapel_cdn.views.sanitize_upload", side_effect=exc):
+            response = self._post(url, extra)
+        assert response.status_code == status, response.content
+        assert key in response.content
+        assert Image.objects.count() == 0
+
+    @pytest.mark.parametrize("url,extra", _ROUTES)
+    def test_refusal_from_the_model_backstop(self, url, extra):
+        from unittest.mock import patch
+
+        with patch("stapel_cdn.views.create_media", side_effect=LocationStripRefused("late")):
+            response = self._post(url, extra)
+        assert response.status_code == 400 and b"image_not_sanitizable" in response.content
+
+    @pytest.mark.parametrize("url,extra", _ROUTES)
+    def test_happy_path_stores_a_clean_original(self, url, extra):
+        from unittest.mock import patch
+
+        with patch("stapel_cdn.tasks.process_image_async"):
+            response = self._post(url, extra)
+        assert response.status_code in (200, 201), response.content
+        image = Image.objects.get()
+        assert_no_location(open(image.original.path, "rb").read(), url)
+        assert image.original_size == os.path.getsize(image.original.path)
+
+
+class TestImportFromUrl:
+    def _import(self, monkeypatch, body):
+        import socket
+
+        from stapel_core.comm import call
+
+        from stapel_cdn import fetch
+
+        class Resp:
+            status = 200
+
+            def __init__(self):
+                self._b = io.BytesIO(body)
+
+            def getheader(self, name, default=None):
+                return {"content-type": "image/jpeg"}.get(name.lower(), default)
+
+            def read(self, n=-1):
+                return self._b.read(n)
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            socket, "getaddrinfo",
+            lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        )
+        monkeypatch.setattr(fetch, "_open", lambda *a: Resp())
+        return call("cdn.import_from_url", {"url": "https://cdn.provider.example/p.jpg", "image_type": "avatar", "caller": "c"})
+
+    def test_import_stores_a_clean_original(self, monkeypatch):
+        from unittest.mock import patch
+
+        with patch("stapel_cdn.tasks.process_image_async"):
+            result = self._import(monkeypatch, jpeg_with_gps())
+        assert result["ref"].startswith("avatar/")
+        assert_no_location(open(Image.objects.get().original.path, "rb").read(), "import")
+
+    @pytest.mark.parametrize("exc,message", [
+        (LocationStripRefused("plain"), "Image refused: plain"),
+        (geostrip.LocationStripBusy("busy"), "Image refused: busy"),
+    ])
+    def test_import_refusals(self, monkeypatch, exc, message):
+        from unittest.mock import patch
+
+        from stapel_core.comm.exceptions import FunctionCallError
+
+        with patch("stapel_cdn.geostrip.sanitize_upload", side_effect=exc), pytest.raises(FunctionCallError) as err:
+            self._import(monkeypatch, jpeg_with_gps())
+        assert message in str(err.value)
+        assert Image.objects.count() == 0
+
+
+class TestCommandEdges:
+    def test_empty_table(self):
+        out = StringIO()
+        call_command("cdn_strip_location_metadata", stdout=out)
+        assert "of 0; 0 already clean" in out.getvalue()
+
+    def test_group_whose_file_is_gone_is_reported_missing(self, _media):
+        image = _legacy(jpeg_with_gps(), "p.jpg")
+        os.unlink(image.original.path)
+        out, err = StringIO(), StringIO()
+        call_command("cdn_strip_location_metadata", stdout=out, stderr=err)
+        assert "1 missing" in out.getvalue() and "missing avatar/" in err.getvalue()
+
+    def test_readback_failure_is_reported_and_rolled_back(self, _media):
+        from unittest.mock import patch
+
+        image = _legacy(jpeg_with_gps(), "p.jpg")
+        with patch("stapel_cdn.geostrip.metadata_fields", side_effect=lambda data: ["x"]):
+            out, err = StringIO(), StringIO()
+            call_command("cdn_strip_location_metadata", stdout=out, stderr=err)
+        assert "1 failed" in out.getvalue() and "still present" in err.getvalue()
+        image.refresh_from_db()
+        assert image.original.name.endswith("p.jpg")

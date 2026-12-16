@@ -484,17 +484,15 @@ class Image(models.Model):
             return
         if getattr(self.original, "_committed", True):
             return  # already in storage (a path, not a pending upload)
-        from django.core.files.base import ContentFile
+        from .geostrip import sanitize_upload
 
-        from .geostrip import sanitize_image
-
-        file = self.original
-        file.seek(0)
-        raw = file.read()
-        file.seek(0)
-        clean = sanitize_image(raw)
-        stem = os.path.splitext(os.path.basename(file.name))[0]
-        self.original = ContentFile(clean.data, name=stem + clean.extension)
+        pending = getattr(self.original, "file", None)
+        if getattr(pending, "_stapel_sanitized", False):
+            clean = pending.sanitized  # the route sanitised it before locking
+        else:
+            pending = sanitize_upload(self.original.file)
+            self.original = pending
+            clean = pending.sanitized
         self.file_extension = clean.extension
         self.original_size = len(clean.data)
         self.original_width, self.original_height = clean.width, clean.height

@@ -365,10 +365,11 @@ def import_from_url(payload: dict) -> dict:
         raise ImageImportError("invalid_image_file", str(exc)) from exc
 
     from .ownership import create_media
-
-    from .geostrip import LocationStripRefused
+    from .geostrip import LocationStripBusy, LocationStripRefused, sanitize_upload
 
     try:
+        content = sanitize_upload(content)
+        ext = content.name[content.name.rindex("."):].lower()
         image = create_media(
             Image,
             file_hash=file_hash,
@@ -380,7 +381,8 @@ def import_from_url(payload: dict) -> dict:
             uploaded_by=None,
         )
     except LocationStripRefused as exc:
-        raise ImageImportError("image_not_sanitizable", str(exc)) from exc
+        code = "sanitizer_busy" if isinstance(exc, LocationStripBusy) else "image_not_sanitizable"
+        raise ImageImportError(code, str(exc)) from exc
     return {"ref": f"{image_type}/{image.file_hash}"}
 
 

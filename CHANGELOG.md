@@ -49,6 +49,20 @@ new command `cdn_strip_location_metadata`, a new error key
   Idempotent. Prints counts (stripped / already clean / missing / failed /
   rows updated).
 
+- **Bounds and plumbing.** `SANITIZE_TIMEOUT_S` (default 20 s),
+  `SANITIZE_MAX_CONCURRENCY` (default 2 per process; exhausted -> retryable
+  `503 error.503.image_sanitizer_busy`), `SANITIZE_PYTHON` (set under
+  uWSGI/mod_wsgi). The re-encoded output is held to `MAX_IMAGE_SIZE` too
+  (`413`). The routes sanitise before the quota check and before the
+  sibling-group lock, so a slow decode never holds the lock and quota counts
+  the stored size. The child gets a minimal environment, no secrets.
+  `checks.W018` warns when HEIC is allowed but this libvips cannot decode
+  HEVC. The upload validator still reads headers in the web process (header
+  only, as before).
+- The command rewrites every distinct stored file of a group (siblings under
+  another filename too), deletes old files only after commit and only when no
+  row references them, and removes the files it wrote if the attempt rolls back.
+
 ### Changed — variants carry nothing but ICC
 
 - Every rendition (thumbnails, previews, the `clean/` copies, the inline
@@ -59,6 +73,11 @@ new command `cdn_strip_location_metadata`, a new error key
   width/height match the displayed image.
 
 ### Trade-offs
+
+- **Every JPEG/WebP upload is re-encoded** (q95, one generation of loss), and
+  `cdn_strip_location_metadata` re-encodes legacy camera JPEGs the same way.
+  A HEIC grows roughly 2x as a JPEG. Each upload pays ~70 ms of child-process
+  start-up. The command takes on the order of 3 h per 10k groups.
 
 - JPEG and lossy WebP originals are re-encoded once (q95): a slight
   generation loss and a different byte size. PNG is lossless. HEIC/AVIF are

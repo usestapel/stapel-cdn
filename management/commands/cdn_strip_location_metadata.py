@@ -11,7 +11,8 @@ blob on disk -- under the sibling-group lock:
    IPTC and friends; a group is "done" only when ALL of them are clean);
 2. re-render the variants from the original (they are written without
    metadata), THEN
-3. atomically replace the original with its metadata-free re-encode
+3. atomically replace each distinct stored original of the group with its
+   metadata-free re-encode
    (``geostrip.sanitize_image``: JPEG q95, PNG lossless, HEIC/AVIF become
    JPEG with the stored name and ``file_extension`` updated on every row);
 4. read everything back; a group that still carries metadata is reported as
@@ -74,67 +75,95 @@ class Command(BaseCommand):
         from stapel_cdn.ownership import lock_sibling_group
         from stapel_cdn.services import ImageProcessingService
 
+        label = f"{image_type}/{file_hash[:12]}"
         with transaction.atomic():
             rows = lock_sibling_group(Image, file_hash, image_type)
             if not rows:
                 return "empty"
             lead = rows[0]
             storage = lead.original.storage
-            name = lead.original.name
-            if not name or not storage.exists(name):
+            # Rows of one group may sit on different stored names (another
+            # uploader, another filename); every distinct file is judged and
+            # rewritten on its own.
+            names = sorted({r.original.name for r in rows if r.original.name})
+            present = [n for n in names if storage.exists(n)]
+            if not present:
                 report["missing"] += 1
-                self.stderr.write(f"  missing {image_type}/{file_hash[:12]}: no stored original")
+                self.stderr.write(f"  missing {label}: no stored original")
                 return "missing"
 
-            with storage.open(name, "rb") as handle:
-                raw = handle.read()
+            raws = {}
+            for name in present:
+                with storage.open(name, "rb") as handle:
+                    raws[name] = handle.read()
+            dirty_names = [n for n in present if metadata_fields(raws[n])]
             variants = self._variant_paths(lead)
-            dirty = bool(metadata_fields(raw)) or any(
-                metadata_fields(self._read(p)) for p in variants
-            )
-            if not dirty:
+            variants_dirty = any(metadata_fields(self._read(p)) for p in variants)
+            if not dirty_names and not variants_dirty:
                 report["clean"] += 1
                 return "clean"
             report["stripped"] += 1
             if dry:
                 return "stripped"
 
-            # Variants first: they never depend on what the original carries.
-            self._rerender(lead, ImageProcessingService)
-            if metadata_fields(raw):
-                clean = sanitize_image(raw)
-                self._replace_original(Image, rows, storage, name, clean, report)
-            # Judge by reading back, original and variants.
-            lead.refresh_from_db()
-            leftovers = metadata_fields(self._read(storage.path(lead.original.name)))
-            for path in self._variant_paths(lead):
-                leftovers += metadata_fields(self._read(path))
-            if leftovers:
-                raise RuntimeError(f"metadata still present after the rewrite: {leftovers}")
+            written = []
+            retired = []
+            try:
+                # Variants first: they never depend on what the original carries.
+                self._rerender(lead, ImageProcessingService)
+                for name in dirty_names:
+                    clean = sanitize_image(raws[name])
+                    new_name = os.path.splitext(name)[0] + clean.extension
+                    self._write(storage, new_name, clean.data)
+                    if new_name != name:
+                        written.append(new_name)
+                        retired.append(name)
+                    report["rows_updated"] += Image.objects.filter(
+                        pk__in=[r.pk for r in rows if r.original.name == name]
+                    ).update(
+                        original=new_name,
+                        file_extension=clean.extension,
+                        original_size=len(clean.data),
+                        original_width=clean.width,
+                        original_height=clean.height,
+                    )
+                # Judge by reading back every row's file and every variant.
+                leftovers = []
+                for row in Image.objects.filter(pk__in=[r.pk for r in rows]):
+                    leftovers += metadata_fields(self._read(storage.path(row.original.name)))
+                for path in self._variant_paths(lead):
+                    leftovers += metadata_fields(self._read(path))
+                if leftovers:
+                    raise RuntimeError(f"metadata still present after the rewrite: {leftovers}")
+            except Exception:
+                # The DB rolls back to the old names: keep their files, drop
+                # the new ones this attempt created.
+                for new_name in written:
+                    storage.delete(new_name)
+                raise
+
+            # Old files go only once the new state is committed, and only
+            # when no row still points at them.
+            def retire(names=tuple(retired)):
+                for name in names:
+                    if not Image.objects.filter(original=name).exists() and storage.exists(name):
+                        storage.delete(name)
+
+            transaction.on_commit(retire)
             return "stripped"
+
+    @staticmethod
+    def _write(storage, name, data):
+        path = storage.path(name)
+        tmp = path + ".geostrip"
+        with open(tmp, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)  # atomic: readers see the old or the new file
 
     @staticmethod
     def _read(path):
         with open(path, "rb") as handle:
             return handle.read()
-
-    def _replace_original(self, Image, rows, storage, name, clean, report):
-        stem = os.path.splitext(name)[0]
-        new_name = stem + clean.extension
-        path = storage.path(new_name)
-        tmp = path + ".geostrip"
-        with open(tmp, "wb") as out:
-            out.write(clean.data)
-        os.replace(tmp, path)  # atomic: readers see the old or the new file
-        report["rows_updated"] += Image.objects.filter(pk__in=[r.pk for r in rows]).update(
-            original=new_name,
-            file_extension=clean.extension,
-            original_size=len(clean.data),
-            original_width=clean.width,
-            original_height=clean.height,
-        )
-        if new_name != name and storage.exists(name):
-            storage.delete(name)
 
     @staticmethod
     def _variant_paths(image):

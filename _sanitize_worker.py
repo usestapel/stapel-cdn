@@ -5,7 +5,7 @@ timeout set by the parent, so a native crash (fuzzing found libvips aborting
 the interpreter on damaged input), a hang or a memory blow-up costs one
 disposable process and the upload is refused.
 
-Protocol: ``python -I _sanitize_worker.py sanitize <kind> <max_pixels>`` or
+Protocol: ``python -I -m stapel_cdn._sanitize_worker sanitize <kind> <max_pixels>`` or
 ``... inspect``; the image bytes arrive on stdin. Success writes one JSON line
 and then, for ``sanitize``, the re-encoded bytes; exit 0. A refusal writes its
 reason to stderr and exits 3. Anything else (signal, abort) is the parent's
@@ -90,9 +90,16 @@ def main():
             sys.stdout.buffer.write(json.dumps({"fields": leftovers(data)}).encode() + b"\n")
         else:
             sanitize(data, sys.argv[2], int(sys.argv[3]))
-    except pyvips.Error as exc:
-        refuse("cannot decode or re-encode: %s" % str(exc).strip().replace("\n", " ")[:200])
+    except SystemExit:
+        raise
+    except BaseException as exc:  # incl. UnicodeDecodeError on non-UTF-8 libvips messages
+        try:
+            detail = str(exc).strip().replace("\n", " ")[:200]
+        except Exception:
+            detail = type(exc).__name__
+        refuse("cannot decode or re-encode: %s" % detail)
     sys.stdout.buffer.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()
