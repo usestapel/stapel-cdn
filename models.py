@@ -160,6 +160,14 @@ def get_default_upload_type():
 class Image(models.Model):
     """Model for storing images with multiple resolution variants."""
 
+    #: Columns the data audit (``cdn_claims_audit``) must not read as refs held
+    #: outside a claim. ``variants_meta`` stores the CDN's own derived variant
+    #: URLs (``/<type>/<hash>/<tier>.webp``), ``refs`` the holders' claim keys.
+    CDN_EXEMPT_FIELDS = {
+        "variants_meta": "the CDN's own variant URLs, derived from this row, not a holder's ref",
+        "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+    }
+
     # File identification
     file_hash = models.CharField(
         max_length=64, db_index=True, help_text="SHA-256 hash of the original file"
@@ -482,6 +490,11 @@ del _size
 class Video(models.Model):
     """Model for storing videos with multiple resolution variants."""
 
+    #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
+    CDN_EXEMPT_FIELDS = {
+        "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+    }
+
     # File identification
     file_hash = models.CharField(
         max_length=64,
@@ -750,6 +763,11 @@ class Video(models.Model):
 class File(models.Model):
     """Model for storing generic files (documents, archives, etc.)."""
 
+    #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
+    CDN_EXEMPT_FIELDS = {
+        "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+    }
+
     # File identification
     file_hash = models.CharField(
         max_length=64,
@@ -873,6 +891,11 @@ class Audio(models.Model):
     ``STAPEL_CDN["ENABLED_SUBMODULES"]``) that turns on
     ``checks.check_submodule_binaries``'s ffmpeg probe for this submodule.
     """
+
+    #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
+    CDN_EXEMPT_FIELDS = {
+        "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+    }
 
     # File identification
     # NOT globally unique — see Meta.constraints. 0.15's per-owner ownership

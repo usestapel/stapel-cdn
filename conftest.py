@@ -102,6 +102,7 @@ def pytest_configure(config):
                 "stapel_core.django.users",
                 "rest_framework",
                 "stapel_cdn",
+                "stapel_cdn.tests.claimapp",
             ],
             AUTH_USER_MODEL="users.User",
             DATABASES={
@@ -138,6 +139,7 @@ def pytest_configure(config):
             MIGRATION_MODULES={
                 "users": None,
                 "cdn": None,
+                "claimapp": None,
             },
             # The shipped default is ("avatar",) only (cdn-modularity.md
             # §2.1/§5 — zero-infrastructure, no marketplace-specific types

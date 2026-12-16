@@ -441,7 +441,7 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `tasks.get_cdn_beat_schedule()` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...}` — schedules `retry_unprocessed` (re-queues images stuck at `is_processed=False`; cadence `RETRY_UNPROCESSED_SCHEDULE`) and `sweep_unclaimed` (reaps zero-ref media past `UNCLAIMED_TTL_HOURS`; cadence `SWEEP_UNCLAIMED_SCHEDULE`). Nothing schedules itself. |
 | `checks.W008` (`stapel_cdn.tasks.W008`) | Warns when those settings name a queue that no Django-visible setting (`CELERY_TASK_QUEUES`, `CELERY_TASK_DEFAULT_QUEUE`, `CELERY_TASK_ROUTES`) mentions. It cannot read your compose file — proving a worker exists in the deploy is ADO-class and lives in stapel-tools (`stapel-adoption-lint`). |
 | `checks.W013` (`stapel_cdn.tasks.W013`) | Warns when this process runs a `CELERY_BEAT_SCHEDULE` for other work and it carries no `stapel_cdn.tasks.sweep_unclaimed` entry — unclaimed media then accumulates forever behind a TTL setting that says otherwise. Silent when no beat schedule exists at all (a host may sweep from cron via `manage.py cdn_sweep_unclaimed`). |
-| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run. |
+| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
 ### Signals
@@ -454,6 +454,79 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 Error keys: `errors.py` registers `error.400.*` / `error.413.*` / `error.404.*` keys via
 `stapel_core` `register_service_errors`; `CdnErrorKeysView.get_service_errors()` is an
 overridable listing seam.
+
+## Proving a holder's media survives the sweep
+
+Every module that stores a CDN ref claims it with `CdnRefField` /
+`CdnRefListField` (stapel-core 0.105.0, `cdn_claim`). The CDN reaps every
+upload nobody claimed after `UNCLAIMED_TTL_HOURS`, so a claim that never
+reaches it destroys users' media two days after upload. This module ships the
+proof, per module and per fleet.
+
+**`stapel_cdn.testing.sweep_survival`** runs the real sweep at `now + TTL + 1h`
+and asserts the outcome:
+
+```python
+from stapel_cdn.testing import sweep_survival
+
+def test_post_media_survives_sweep(client, user):
+    with sweep_survival() as media:
+        ref = media.upload_image(user, kind="post")   # the real typed-upload view
+        post_id = create_post_over_http(client, images=[ref], cover=ref)
+        media.assert_survives(ref)                    # row and bytes still there
+        delete_post_over_http(client, post_id)
+        media.assert_reaped(ref)                      # released, then reaped
+```
+
+- Write through the module's own public path (HTTP, or the service function
+  its clients call), never `Model.objects.create`.
+- Claims travel on the in-process bus; commit hooks a test transaction holds
+  back are run before each sweep.
+- Each sweep uploads an unattached control first and raises `SweepSawNothing`
+  unless that control was reaped: a sweep that saw no candidates proves
+  nothing.
+- `assert_survives` records the claim models whose key (`service/entity_type`)
+  the surviving row carries. A ref nobody claimed fails with `no claim reached
+  the CDN`.
+- **Session finalizer** (`stapel_cdn.pytest_plugin`, registered as a `pytest11`
+  entry point, so installing this package is enough): when a session used the
+  harness, every claim model whose module lives under the pytest root must
+  have been proven, otherwise the run exits red and names the models. Ini
+  option `cdn_claim_proof` (or env `STAPEL_CDN_CLAIM_PROOF`): `auto`
+  (default; enforced once the harness is used), `require` (a holder library
+  with no proof at all fails: set it in its `pyproject.toml`), `off`. Failed,
+  `-k`/`-m`-filtered, deselected and file/`::node` runs are never judged. The
+  same check is callable: `assert_every_claim_proven()`.
+
+**The fleet probe** (the operator's proof after an upgrade, and the seam test's
+assertion):
+
+```
+manage.py cdn_sweep_unclaimed --dry-run --as-of +49h --json
+```
+
+lists in `candidates` every ref the sweep would reap with the clock moved
+49 hours ahead (`+<n>m|h|d` or an ISO-8601 instant); nothing is deleted. A ref
+a holder stores must be absent; a control upload must be present. `--as-of`
+is accepted **only with `--dry-run`**: a destructive sweep on a moved clock is
+not a tool anyone should have (exit non-zero otherwise).
+
+**Upgrade order in a fleet** (when adopting claims in holder libraries):
+
+1. Stop the collector: remove the sweep beat entry, or set
+   `STAPEL_CDN["UNCLAIMED_TTL_HOURS"]` far above the age of the oldest
+   at-risk upload. Media younger than 48 h held by a non-claiming module is
+   savable only until the next sweep.
+2. Deploy the holder services on the fixed libraries; their bootstrap runs
+   `cdn_claims_sync` and `cdn_claims_audit`.
+3. Verify: `cdn_claims_sync --json` reports `added: 0` on a second run, and
+   the probe above lists no ref a holder holds.
+4. Restore the sweep configuration.
+
+**Own columns are exempt from the data audit.** `Image.variants_meta` (the
+CDN's derived variant URLs) and every media model's `refs` (the holders' claim
+keys) declare `CDN_EXEMPT_FIELDS`, so `cdn_claims_audit` does not report the
+CDN's own bookkeeping as refs held outside a claim.
 
 ## Admin categories (`stapel_core.access`)
 
