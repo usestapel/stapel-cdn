@@ -322,3 +322,28 @@ class TestSweepBeatCheck:
 
         with override_settings(CELERY_BEAT_SCHEDULE=get_cdn_beat_schedule()):
             assert self._findings() == []
+
+
+class TestSweepRechecksUnderTheLock:
+    def test_a_row_claimed_after_the_filter_is_left_alone(self):
+        """The sweep fetched the row as a candidate; a claim lands before the
+        destroy runs. The decision is re-made on the locked, fresh row."""
+        row = _image(refs=[])
+        Image.objects.filter(pk=row.pk).update(
+            unreferenced_since=timezone.now() - timedelta(hours=TTL_HOURS + 1)
+        )
+        stale = Image.objects.get(pk=row.pk)
+        apply_ref_sync("shop", "product", "1", [], [f"avatar/{row.file_hash}"])
+
+        from django.db.models import Q
+
+        from stapel_cdn.erasure import _destroy, _zero_counts
+
+        counts = _zero_counts()
+        gone = _destroy(
+            stale, counts,
+            recheck=Q(refs=[], unreferenced_since__lt=timezone.now()),
+        )
+        assert gone is False
+        assert counts["objects_removed"] == 0
+        assert Image.objects.filter(pk=row.pk).exists()

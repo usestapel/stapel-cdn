@@ -15,9 +15,14 @@ Idempotent: a second run over a swept table removes nothing.
 
 The probe: ``--dry-run --as-of +49h --json`` lists the refs the sweep WOULD
 reap with the clock moved ``--as-of`` ahead (``+<n>m|h|d`` or an ISO-8601
-instant). Run it after an upgrade: a ref a holder stores and a claim covers
-is absent from ``candidates``; one that is present is going to be destroyed
-once the TTL passes. ``--as-of`` is accepted only with ``--dry-run`` — a
+instant). Run it after an upgrade. ``candidates`` is a list of
+``{ref, row_id, claimed_sibling, blob_would_unlink}``, one per ROW the sweep
+would delete: a younger owner-duplicate of a claimed ref is a candidate with
+``claimed_sibling: true`` and ``blob_would_unlink: false`` (the claimed row
+keeps the bytes). A ref whose candidate has ``claimed_sibling: false`` is not
+held by any row and goes once the TTL passes. ``unique_refs`` counts distinct
+refs among the candidates, ``blobs_to_unlink`` the distinct blobs the sweep
+would remove; ``candidate_count`` counts rows. ``--as-of`` is accepted only with ``--dry-run`` — a
 destructive sweep on a moved clock is not a tool anyone should have.
 """
 import json
@@ -88,16 +93,21 @@ class Command(BaseCommand):
 
         report = sweep_unclaimed(dry_run=dry_run, now=now)
         if options.get("as_json"):
-            refs = report.get("candidate_refs")
+            details = report.get("candidate_details")
             payload = {
                 "dry_run": dry_run,
                 "as_of": (now or timezone.now()).isoformat(),
-                "candidates": refs if dry_run else report["candidates"],
+                "candidates": details if dry_run else report["candidates"],
                 "candidate_count": report["candidates"],
                 "objects_removed": report["objects_removed"],
                 "blobs_unlinked": report["blobs_unlinked"],
                 "stranded": report["stranded"],
             }
+            if dry_run:
+                payload["unique_refs"] = len({d["ref"] for d in details})
+                payload["blobs_to_unlink"] = len(
+                    {d["ref"] for d in details if d["blob_would_unlink"]}
+                )
             self.stdout.write(json.dumps(payload, sort_keys=True))
             return
         verb = "would reap" if dry_run else "reaped"

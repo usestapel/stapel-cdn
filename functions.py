@@ -364,7 +364,10 @@ def import_from_url(payload: dict) -> dict:
     except ValidationError as exc:
         raise ImageImportError("invalid_image_file", str(exc)) from exc
 
-    image = Image.objects.create(
+    from .ownership import create_media
+
+    image = create_media(
+        Image,
         file_hash=file_hash,
         original_filename=content.name,
         file_extension=ext,

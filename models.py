@@ -9,7 +9,7 @@ import os
 import re
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.utils import timezone
@@ -1060,19 +1060,25 @@ def generate_image_variants_on_save(sender, instance, created, **kwargs):
     ``retry_unprocessed`` management command.
     """
     if created and instance.original and not instance.is_processed:
-        try:
-            from .tasks import process_image_async
+        # After commit: the upload runs inside the sibling-group lock's
+        # transaction, and a worker must not look for a row that is not
+        # visible yet.
+        def _enqueue():
+            try:
+                from .tasks import process_image_async
 
-            process_image_async.delay(instance.id)
-        except Exception as e:
-            import logging
+                process_image_async.delay(instance.id)
+            except Exception as e:
+                import logging
 
-            logger = logging.getLogger(__name__)
-            logger.error(
-                "Could not enqueue processing for image %s (broker down?): %s. "
-                "Run `manage.py retry_unprocessed` to pick it up.",
-                instance.id, e,
-            )
+                logger = logging.getLogger(__name__)
+                logger.error(
+                    "Could not enqueue processing for image %s (broker down?): %s. "
+                    "Run `manage.py retry_unprocessed` to pick it up.",
+                    instance.id, e,
+                )
+
+        transaction.on_commit(_enqueue)
 
 
 @receiver(post_save, sender=Video)
@@ -1111,13 +1117,16 @@ def extract_audio_metadata_on_save(sender, instance, created, **kwargs):
     the broker never accepted is picked up by ``retry_unprocessed``.
     """
     if created and instance.original and not instance.preview_b64:
-        try:
-            from .tasks import process_audio_async
+        def _enqueue():
+            try:
+                from .tasks import process_audio_async
 
-            process_audio_async.delay(instance.id)
-        except Exception as exc:
-            logger.error(
-                "Could not enqueue metadata extraction for audio %s (broker "
-                "down?): %s. `manage.py cdn_backfill_media_meta` picks it up.",
-                instance.id, exc,
-            )
+                process_audio_async.delay(instance.id)
+            except Exception as exc:
+                logger.error(
+                    "Could not enqueue metadata extraction for audio %s (broker "
+                    "down?): %s. `manage.py cdn_backfill_media_meta` picks it up.",
+                    instance.id, exc,
+                )
+
+        transaction.on_commit(_enqueue)

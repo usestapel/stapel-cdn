@@ -88,7 +88,30 @@ def tiny_heic():
     return SimpleUploadedFile("a.heic", TINY_HEIC, content_type="image/heic")
 
 
+def _test_database() -> dict:
+    """SQLite in memory; Postgres when ``STAPEL_TEST_PG_HOST`` is set.
+
+    Row locks (``select_for_update``) are a no-op on SQLite, so the sweep/upload
+    race can only be proven against a real Postgres (CI runs it in its own job).
+    """
+    import os
+
+    host = os.environ.get("STAPEL_TEST_PG_HOST")
+    if not host:
+        return {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+    return {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("STAPEL_TEST_PG_NAME", "postgres"),
+        "USER": os.environ.get("STAPEL_TEST_PG_USER", "postgres"),
+        "PASSWORD": os.environ.get("STAPEL_TEST_PG_PASSWORD", "pg"),
+        "HOST": host,
+        "PORT": os.environ.get("STAPEL_TEST_PG_PORT", "5432"),
+    }
+
+
 def pytest_configure(config):
+    import os
+
     from django.conf import settings
     if not settings.configured:
         settings.configure(
@@ -105,12 +128,7 @@ def pytest_configure(config):
                 "stapel_cdn.tests.claimapp",
             ],
             AUTH_USER_MODEL="users.User",
-            DATABASES={
-                "default": {
-                    "ENGINE": "django.db.backends.sqlite3",
-                    "NAME": ":memory:",
-                }
-            },
+            DATABASES={"default": _test_database()},
             DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
             USE_TZ=True,
             ROOT_URLCONF="stapel_cdn.tests.urls",
@@ -140,6 +158,13 @@ def pytest_configure(config):
                 "users": None,
                 "cdn": None,
                 "claimapp": None,
+                # Postgres enforces the FKs SQLite ignores: with `users` built
+                # by syncdb, the contrib apps it points at must be too.
+                **(
+                    {a: None for a in ("auth", "contenttypes", "admin", "sessions")}
+                    if os.environ.get("STAPEL_TEST_PG_HOST")
+                    else {}
+                ),
             },
             # The shipped default is ("avatar",) only (cdn-modularity.md
             # §2.1/§5 — zero-infrastructure, no marketplace-specific types
