@@ -360,6 +360,14 @@ DEFAULTS = {
     # cron). checks.W013 warns when this process runs beat for other work
     # and the sweep entry is absent. Hourly is plenty against a 48 h TTL.
     "SWEEP_UNCLAIMED_SCHEDULE": {"minute": "0"},
+    # --- location privacy ------------------------------------------------
+    # Remove geographic / shooting-place metadata (EXIF GPS IFD, XMP and
+    # IPTC location fields) from every image original BEFORE it is written,
+    # losslessly (`geostrip.strip_location`, no re-encode), and encode every
+    # variant without metadata. Orientation is preserved. `file_hash` stays
+    # the hash of the bytes the client sent (the `file/exists/` lookup key).
+    # Existing originals: `manage.py cdn_strip_location_metadata`.
+    "STRIP_LOCATION_METADATA": True,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,

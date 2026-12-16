@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.34.0] — 2026-12-16
+
+Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`) and
+a new command `cdn_strip_location_metadata`; `docs/schema.json` byte-identical.
+Pre-1.0 minor: behaviour change, see *Changed*.
+
+### Added — no geolocation in any downloadable image
+
+- **Originals are stripped before they are written.** `Image.save()` replaces
+  the pending upload with `geostrip.strip_location(bytes)`: the EXIF GPS IFD,
+  `SubjectLocation`, `MakerNote` and the IFD1 thumbnail, XMP location
+  properties (`exif:GPS*`, `photoshop:City/State/Country`, `Iptc4xmpCore:Location`,
+  `Iptc4xmpExt:Location*`, ...) and IPTC place datasets (2:90/92/95/100/101).
+  Lossless: JPEG, WebP, HEIC/HEIF/AVIF and TIFF are rewritten **in place with
+  the same length** (no re-encode, identical scan/codec payload); a PNG gets
+  its chunk list rebuilt (CRCs recomputed). The EXIF `Orientation` tag and the
+  rest of the EXIF (make, model, exposure) stay, so the picture displays as
+  before. Every upload route goes through `Image.save()`, so the upload
+  endpoints, `cdn.import_from_url` and the admin are all covered.
+  `file_hash` still names the bytes the client sent (it is the `file/exists/`
+  lookup key); `original_size` is the stored size.
+- `manage.py cdn_strip_location_metadata [--dry-run]` strips originals stored
+  before 0.34. Per `(type, file_hash)` group, under
+  `ownership.lock_sibling_group`, it rewrites the stored file in place,
+  updates `original_size` and re-renders the variants. Idempotent: a clean
+  group is not touched. Prints counts (stripped / already clean / missing /
+  failed / rows updated).
+
+### Changed — variants carry nothing but ICC
+
+- Every rendition (thumbnails, previews, the `clean/` copies, the inline
+  preview) is encoded through one `ImageProcessingService._save_bare` that
+  keeps only the ICC profile. Before, libvips carried the original's EXIF/XMP
+  (GPS included) into the WebP files. Rotation is baked into the pixels
+  (`autorot`) because the Orientation tag does not survive; thumbnails and
+  previews loaded without libvips' auto-rotation are now rotated too, so
+  `variants_meta` width/height match the displayed image.
+- Run `cdn_strip_location_metadata` once after upgrading: it also re-renders
+  the variants of every original it strips.
+
+### Trade-offs
+
+- Bytes that neither the walker nor libvips can read are stored unchanged with
+  an ERROR log (the upload validators refuse them first); the command counts
+  such rows as `failed`.
+- A walker failure on a readable image falls back to a bare libvips
+  re-encode (JPEG/WebP quality 95, rotation baked, ICC kept) rather than
+  storing the geotag.
+- Video and audio containers are out of scope (this release covers images).
+- `MakerNote` is dropped with the location data: vendors have put positions in
+  it. A non-location XMP/IPTC field is kept.
+
 ## [0.33.1] — 2026-12-16
 
 Patch. No migration, no new setting, `docs/schema.json` byte-identical.
