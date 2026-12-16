@@ -148,6 +148,16 @@
       ]
     },
     {
+      "name": "fetch_image",
+      "kind": "gate_function",
+      "path": "stapel_cdn.fetch.fetch_image",
+      "intent": "fetch_image_bytes plus what the fetch saw: a FetchedImage with the bytes, the declared Content-Type, the host asked for, the host that answered after redirects and the redirect count. Same SSRF hardening. Reach for it when the caller records provenance (cdn.import_from_url records provenance() for operators, admin-only — hosts, never the URL, whose query may be signed).",
+      "instead_of": [
+        "requests.get(url)",
+        "re-parsing the URL after fetch_image_bytes"
+      ]
+    },
+    {
       "name": "fetch_image_bytes",
       "kind": "gate_function",
       "path": "stapel_cdn.fetch.fetch_image_bytes",

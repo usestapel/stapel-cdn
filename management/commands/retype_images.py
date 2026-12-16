@@ -161,6 +161,9 @@ class Command(BaseCommand):
                 refs=claimed,
                 unreferenced_since=None,
                 uploaded_by_id=image.uploaded_by_id,
+                # Same upload, same owner: the copy is the same photo.
+                source_metadata=image.source_metadata,
+                reencode_report=image.reencode_report,
                 is_processed=True,  # rendered synchronously below
             )
             with open(source_path, "rb") as handle:

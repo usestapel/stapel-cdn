@@ -183,7 +183,7 @@ class ImageProcessingService:
         ext = os.path.splitext(file_path)[1].lower()
 
         # HEIF/HEIC - has larger embedded thumbnail (~512px)
-        if ext in (".heif", ".heic"):
+        if ext in (".heif", ".heic", ".hif"):
             try:
                 return pyvips.Image.heifload(file_path, thumbnail=True)
             except Exception:

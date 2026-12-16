@@ -80,7 +80,7 @@ def validate_image_file(file):
     uploader's, and it is reported separately for exactly that reason — see
     ``decoders`` for why the two used to be one message.
     """
-    allowed_extensions = cdn_settings.ALLOWED_IMAGE_EXTENSIONS
+    allowed_extensions = sorted(decoders.allowed_image_extensions())
     file_extension = os.path.splitext(file.name)[1].lower()
     if file_extension not in allowed_extensions:
         raise ValidationError(

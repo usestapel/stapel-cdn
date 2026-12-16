@@ -518,18 +518,24 @@ class TestImageUploadValidationMatrix:
         assert response.data['error'] == 'Unsupported file format'
         assert Image.objects.count() == 0
 
-    def test_decompression_bomb_rejected(self, authenticated_client):
-        # 100x100 = 10_000 px > 2 * 1_000 cap -> Pillow DecompressionBombError
+    def test_decompression_bomb_rejected(self, authenticated_client, caplog):
+        # 100x100 = 10_000 px > the 1_000 pixel cap: refused from the header,
+        # under its own key, and logged (it used to be a silent "invalid format").
         bomb = SimpleUploadedFile(
             'bomb.png', make_image_bytes(100, 100, fmt='PNG'), content_type='image/png'
         )
         # See test_oversize_rejected_with_413 above re: ASSET_TYPES carry-over.
         with override_settings(
             STAPEL_CDN={'MAX_IMAGE_PIXELS': 1000, 'ASSET_TYPES': ('avatar', 'product')}
-        ):
+        ), caplog.at_level('WARNING', logger='stapel_cdn'):
             response = authenticated_client.post(self.url, {'type': 'product', 'file': bomb}, format='multipart')
         assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert response.data['error'] == 'Unsupported file format'
+        assert response.data['localizable_error'] == 'error.400.image_too_many_pixels'
+        assert response.data['error'] == (
+            'This image has too many pixels (100x100; the maximum is 1000 pixels)'
+        )
+        refusals = [r for r in caplog.records if r.name.startswith('stapel_cdn')]
+        assert len(refusals) == 1 and '1000 pixel cap' in refusals[0].getMessage()
         assert Image.objects.count() == 0
 
     def test_create_failure_returns_500(self, authenticated_client):

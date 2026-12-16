@@ -166,7 +166,14 @@ class Image(models.Model):
     CDN_EXEMPT_FIELDS = {
         "variants_meta": "the CDN's own variant URLs, derived from this row, not a holder's ref",
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+        "source_metadata": "text the uploaded file carried (EXIF/XMP/IPTC), not a holder's ref",
+        "reencode_report": "the sanitiser's own geometry/byte counts, not a holder's ref",
     }
+
+    #: Columns that must never leave the server: no serializer, describe
+    #: snapshot, comm Function or file. tests/test_source_metadata.py walks
+    #: every public surface of the package against this tuple.
+    PRIVATE_FIELDS = ("source_metadata",)
 
     # File identification
     file_hash = models.CharField(
@@ -265,6 +272,26 @@ class Image(models.Model):
         help_text="List of references: service/entity_type/entity_id",
     )
 
+    # What the upload carried before the re-encode stripped it (EXIF incl.
+    # GPS, XMP, IPTC; stapel_cdn.source_metadata). Personal data: written
+    # once at upload, shown only in the admin behind
+    # `cdn.view_image_source_metadata`, never serialised, never in a file.
+    # NULL = not captured (setting off, or stored before 0.35).
+    source_metadata = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Original upload metadata (EXIF/GPS/XMP/IPTC); admin only, never served",
+    )
+    # What the sanitiser did: source vs stored geometry and bytes, the
+    # quality ladder steps (stapel_cdn.source_metadata.ReencodeReport).
+    reencode_report = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Re-encode of the original: source/stored size, quality, attempts",
+    )
+
     # User tracking
     uploaded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -299,6 +326,12 @@ class Image(models.Model):
         verbose_name = "Image"
         verbose_name_plural = "Images"
         ordering = ["-created_at"]
+        permissions = [
+            (
+                "view_image_source_metadata",
+                "Can view the original metadata (EXIF/GPS) of uploaded images",
+            ),
+        ]
         indexes = [
             models.Index(fields=["file_hash"]),
             models.Index(fields=["created_at"]),
@@ -496,6 +529,9 @@ class Image(models.Model):
         self.file_extension = clean.extension
         self.original_size = len(clean.data)
         self.original_width, self.original_height = clean.width, clean.height
+        self.reencode_report = clean.report
+        if self.source_metadata is None:
+            self.source_metadata = clean.source_metadata
 
 
 def _variant_url_property(size):

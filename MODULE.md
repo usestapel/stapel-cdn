@@ -61,8 +61,19 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   bytes. `manage.py cdn_strip_location_metadata [--dry-run]` does the same for stored
   originals and variants (idempotent, under the sibling-group lock). Bounds:
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
-  uWSGI/mod_wsgi), `MAX_IMAGE_SIZE` on the re-encoded output; the child sees a minimal
-  environment (no application secrets). Residual: `validate_image_file` still reads
+  uWSGI/mod_wsgi); the child sees a minimal environment (no application secrets).
+  **Stored size** (0.35): `MAX_IMAGE_SIZE` is checked on the uploaded bytes only; the
+  child downscales anything over `MAX_STORED_PIXELS` (default 24 MP, orientation first)
+  and steps JPEG/WebP quality 95 -> 90 -> 85 -> 80, then downscales, until the result
+  fits `MAX_STORED_IMAGE_SIZE` (default `MAX_IMAGE_SIZE`); what it did is
+  `Image.reencode_report`. **Source metadata** (0.35, `stapel_cdn.source_metadata`,
+  `PRESERVE_SOURCE_METADATA`, default on): the same child reads every EXIF/GPS/XMP/IPTC
+  field libvips exposes into bounded JSON (64 KiB, blobs as `{"omitted": "<n> bytes"}`,
+  derived `gps`/`captured_at`/`camera`), validated by pydantic in the parent and stored
+  on `Image.source_metadata` — admin only, behind `cdn.view_image_source_metadata`,
+  each view sent to `STAPEL_ACCESS["AUDIT_SINK"]`; `Image.PRIVATE_FIELDS` names it and
+  `tests/test_source_metadata.py` walks every serializer, URL, comm Function, contract
+  document and stored file for it. Never add it to a serializer seam. Residual: `validate_image_file` still reads
   image headers (dimensions, pixel cap) in the web process before the child runs;
   that read is header-only and was there before 0.34. `checks.W018` warns when HEIC is
   allowed but this libvips cannot decode HEVC (iPhone uploads would be refused).
@@ -416,7 +427,7 @@ to it matches.
 | `file` | a media ref, `<prefix>/<hash>` | **the bytes**: every row over that content (identical bytes held by two principals are two rows over one blob) and the blob itself. References still attached are counted as `refs_stranded` and logged — the host is expected to have released its own first; leaving the bytes because a stale reference exists would be the wrong failure | `objects_removed`, `blobs_unlinked`, `renditions_removed`, `refs_stranded` |
 | `recording` | the recording id | **the entity's reference**: dropped from every object carrying `*/recording/<id>`; an object left with no references at all is destroyed with its blob, an object another entity still uses keeps serving | `refs_removed`, `objects_removed`, `blobs_unlinked`, `renditions_removed`, `objects_kept_referenced` |
 | `workspace` | the workspace id | the same, for `*/workspace/<id>`. Media attached to *entities inside* the workspace is erased through those entities' own subjects — each owner library requests its own | same as `recording` |
-| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): the user's unreferenced media is destroyed (rows + bytes), media other content still references keeps serving with `uploaded_by` nulled | `objects_removed`, `objects_anonymized` |
+| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): the user's unreferenced media is destroyed (rows + bytes), media other content still references keeps serving with `uploaded_by` nulled and its `PRIVATE_FIELDS` (`Image.source_metadata`: where the photo was taken) cleared | `objects_removed`, `objects_anonymized` |
 
 Rules the subscriber keeps:
 
@@ -578,6 +589,11 @@ zero decorators added.
 - **Importing `stapel_cdn` from another Stapel module.** Cross-module calls go through
   `stapel_core.comm.call("cdn.media_exists", ...)` / `call("cdn.refs_sync", ...)` or the
   bus (`sync_cdn_refs` in stapel-core). Modules never import each other.
+- **Serving `Image.source_metadata`** (a serializer seam field, a describe key, a host
+  endpoint that dumps the row). It holds where the photo was taken; the admin
+  (permission-gated, audited) and the subject's GDPR export are its only readers.
+  Parsing EXIF/XMP in the web process is the same mistake from the other side: the
+  bytes are attacker-written, which is why the sanitiser child reads them.
 - **Mutating `refs` JSONField directly.** Ref bookkeeping is transactional
   (`select_for_update` in `services.apply_ref_sync`); go through `cdn.refs_sync`,
   `RefSyncView`, or the `cdn.ref.sync` bus event. Direct writes race with concurrent syncs

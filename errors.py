@@ -14,6 +14,11 @@ ERR_400_IMAGE_TYPE_REQUIRED = 'error.400.image_type_required'
 #: metadata (undecodable, over the pixel cap, over the time budget). Refused
 #: rather than stored with a geotag.
 ERR_400_IMAGE_NOT_SANITIZABLE = 'error.400.image_not_sanitizable'
+#: The image has more pixels than STAPEL_CDN["MAX_IMAGE_PIXELS"] (the
+#: decompression-bomb cap). Its own key so the client can say "this photo is
+#: too large" instead of "unsupported format"; `width`, `height` and `max`
+#: ride in the params.
+ERR_400_IMAGE_TOO_MANY_PIXELS = 'error.400.image_too_many_pixels'
 #: Every image-sanitiser slot of this process is busy; the upload is fine and
 #: the caller should retry shortly.
 ERR_503_IMAGE_SANITIZER_BUSY = 'error.503.image_sanitizer_busy'
@@ -64,6 +69,8 @@ CDN_ERRORS = {
     ERR_400_IMAGE_TYPE_REQUIRED: 'Image type is required',
     ERR_400_IMAGE_NOT_SANITIZABLE:
         'This image could not be processed safely; try re-exporting it',
+    ERR_400_IMAGE_TOO_MANY_PIXELS:
+        'This image has too many pixels ({width}x{height}; the maximum is {max} pixels)',
     ERR_503_IMAGE_SANITIZER_BUSY: 'Image processing is busy, please retry shortly',
     ERR_404_NO_IMAGES: 'No processed images found',
     ERR_404_MEDIA_NOT_FOUND: 'Media not found or link expired',

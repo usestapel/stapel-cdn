@@ -1,5 +1,109 @@
 # Changelog
 
+## [Unreleased] — target 0.35.0
+
+Minor. **Migration `0012_image_source_metadata`** (expand-only: two nullable
+JSON columns and one Meta permission; an INSERT from 0.34 omits the columns
+and gets NULL, so it is safe for a rolling deploy). New dependency `pydantic>=2.6,<3`
+(the boundary for attacker-written metadata). New settings
+`PRESERVE_SOURCE_METADATA`, `MAX_STORED_PIXELS`, `MAX_STORED_IMAGE_SIZE`,
+`IMPORT_SANITIZE_QUEUE_WAIT_S`; new error key `error.400.image_too_many_pixels`
+(`docs/errors.json`, `docs/schema.v2.json`); `docs/schema.json` changes only in
+the upload field's description (`hif`). Pre-1.0 minor: behaviour changes, see
+*Changed*.
+
+### Added — the original metadata of an upload, for operators only
+
+- **`Image.source_metadata`.** Since 0.34 the re-encode drops every metadata
+  byte from the stored file; the same sanitiser child now also reads what the
+  upload carried — every EXIF (incl. GPS), XMP and IPTC field libvips exposes
+  — into JSON bounded to 64 KiB, with binary values (MakerNote, embedded
+  thumbnails, the raw EXIF block) replaced by `{"omitted": "<n> bytes"}`,
+  strings made valid UTF-8 without NUL or control characters (PostgreSQL JSONB
+  takes them), and derived keys when present: `derived.gps` (decimal
+  `lat`/`lon`/`alt`, from EXIF or XMP), `derived.captured_at`,
+  `derived.camera`. The parent validates it with pydantic
+  (`stapel_cdn.source_metadata.SourceMetadata`, `extra="forbid"`, bounded
+  depth and sizes); a document that does not validate is dropped with a
+  WARNING and the upload proceeds. EXIF is never parsed in the web process.
+  Written once at upload, never copied into variants. `{"v": 1}` means
+  captured and empty; NULL means not captured.
+- **Never served.** Not in any serializer, describe snapshot, comm Function,
+  contract document or stored file. `Image.PRIVATE_FIELDS` names it, and
+  `tests/test_source_metadata.py` walks every serializer class of the package,
+  every URL (GET and POST, as owner and as superuser), every `cdn.*` comm
+  Function and every stored file for a sentinel planted in a real upload's
+  EXIF/XMP/IPTC (with an inversion test proving the walker catches a leak).
+- **Admin, behind a permission.** The image change page renders it read-only
+  and escaped, only for holders of the new permission
+  `cdn.view_image_source_metadata` (superusers implicitly; plain staff do not
+  see it). A "location in source metadata" list filter appears for the same
+  users; the field is not searchable. Each view goes to stapel-core's existing
+  access-audit seam (`STAPEL_ACCESS["AUDIT_SINK"]`, stream `AUDIT_STREAM`,
+  then `NOTIFY`) as `cdn.source_metadata_viewed` `{user_id, image_id,
+  file_hash, has_location}`, best-effort like core's own access events, plus
+  an INFO log line.
+- **Retention / GDPR.** Deleted with the row (image deletion, `file` and
+  entity erasure, the unclaimed sweep). Account erasure clears it on the rows
+  that are kept because other content still references them (it is the
+  owner's data, the row then belongs to nobody). The subject's own GDPR export
+  (`CDNGDPRProvider.export` / `export_to_staging`) includes it.
+- **`Image.reencode_report`**: what the sanitiser did — source and stored
+  format/size/bytes, the quality used, whether it downscaled, every attempt.
+  Not personal data; shown to every admin user.
+- **`cdn_strip_location_metadata` captures before it strips.** For each dirty
+  original it first writes the metadata into rows that have none, in its own
+  committed transaction, so a failure later in the group cannot lose it; a
+  row that already holds metadata is never overwritten; re-runs are
+  idempotent. `--dry-run` reports how many rows would be captured.
+- **Provider avatars record where they came from.** `cdn.import_from_url`
+  stores `import: {host, final_host, content_type, redirects}` (hosts, never
+  the URL: provider URLs carry signed query strings) with the metadata.
+
+### Changed — behaviour notes
+
+- **`PRESERVE_SOURCE_METADATA` defaults to `True`** (env
+  `PRESERVE_SOURCE_METADATA=false` turns it off): from this release every new
+  image row holds the location its upload carried, readable by superusers and
+  by holders of `cdn.view_image_source_metadata`. Turn it off where operators
+  must not hold it. Effective only with `STRIP_LOCATION_METADATA` on.
+- **A valid image that passed the input cap is no longer refused for the size
+  of the re-encode.** 0.34.0 held the re-encoded original to `MAX_IMAGE_SIZE`;
+  a 48 MP phone photo became an 11-13 MB JPEG and was refused with 413.
+  Now `MAX_IMAGE_SIZE` applies to the uploaded bytes only. Originals over
+  `MAX_STORED_PIXELS` (default 24 MP, i.e. 6000x4000; env override; `0`/`none`
+  disables) are downscaled in the child (EXIF orientation applied first,
+  lanczos3, shrink-on-load for JPEG). Over `MAX_STORED_IMAGE_SIZE` (default
+  `None` = `MAX_IMAGE_SIZE`), JPEG/WebP quality steps 95 -> 90 -> 85 -> 80, then
+  the image is downscaled in at most 3 steps; the loop stops at 60 % of
+  `SANITIZE_TIMEOUT_S`. `413 error.413.file_too_large` remains only for what
+  still does not fit (lossless or animated images), logged at WARNING with
+  dimensions and every attempt. Stored originals of large photos are therefore
+  smaller than the upload; `cdn_strip_location_metadata` applies the same rule
+  to the old originals it rewrites.
+- **Pixel cap has its own answer.** An image over `MAX_IMAGE_PIXELS` (the
+  decompression-bomb cap, unchanged, still read from the header before any
+  decode) answers `400 error.400.image_too_many_pixels` with `width`, `height`,
+  `max`, instead of a silent `error.400.invalid_format`; the same key when the
+  child hits the cap. Every image upload refusal (size, extension, format,
+  pixel cap, sanitiser) now logs one WARNING with its reason.
+- **`.hif` / `.heif` are accepted wherever `.heic` is**
+  (`decoders.allowed_image_extensions()`): a camera's `.hif` HEIF was refused
+  with `error.400.file_type_not_allowed`. The bytes decide the format; the
+  allowlist only widens.
+- **`cdn.import_from_url`** (provider avatars at sign-in): accepts a generic or
+  missing `Content-Type` (`application/octet-stream`, `binary/octet-stream`,
+  none) — the magic bytes and a full decode decide, as before; waits
+  `IMPORT_SANITIZE_QUEUE_WAIT_S` (default 1 s) for a sanitiser slot instead of
+  `SANITIZE_QUEUE_WAIT_S` (10 s), then fails with code `sanitizer_busy`; maps
+  refusals to `image_too_many_pixels` / `image_too_large` /
+  `image_not_sanitizable`; logs every refusal once at WARNING. New
+  `fetch.fetch_image()` returns the bytes with content type and hosts
+  (`fetch_image_bytes` unchanged).
+- The admin's change form and changelist are rendered while the viewing
+  request is known (`ViewerAdminMixin`), so request-aware display columns see
+  the viewer.
+
 ## [0.34.0] — 2026-12-16
 
 Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`), a

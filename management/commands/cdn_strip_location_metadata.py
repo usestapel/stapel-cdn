@@ -9,19 +9,25 @@ blob on disk -- under the sibling-group lock:
 
 1. inspect the stored original and every variant with libvips (EXIF, XMP,
    IPTC and friends; a group is "done" only when ALL of them are clean);
-2. re-render the variants from the original (they are written without
+2. capture what each dirty original carries into ``Image.source_metadata``
+   of its rows that have none yet (``PRESERVE_SOURCE_METADATA``), committed
+   in its own transaction BEFORE any file is rewritten, so a crash later in
+   the group cannot lose it; a row that already holds metadata is never
+   overwritten;
+3. re-render the variants from the original (they are written without
    metadata), THEN
 3. atomically replace each distinct stored original of the group with its
    metadata-free re-encode
    (``geostrip.sanitize_image``: JPEG q95, PNG lossless, HEIC/AVIF become
    JPEG with the stored name and ``file_extension`` updated on every row);
-4. read everything back; a group that still carries metadata is reported as
+5. read everything back; a group that still carries metadata is reported as
    failed.
 
 A crash anywhere leaves the group not-done, so the next run picks it up.
 ``file_hash`` is not recomputed. Any exception is caught per group (reported
 as failed, the sweep continues). ``--dry-run`` only inspects: nothing is
-re-encoded or written. Idempotent -- a clean group is skipped untouched.
+re-encoded or written; it reports how many rows would get metadata captured.
+Idempotent -- a clean group is skipped untouched.
 """
 import os
 
@@ -46,7 +52,10 @@ class Command(BaseCommand):
         from stapel_cdn.models import Image
 
         dry = options["dry_run"]
-        report = {"groups": 0, "stripped": 0, "clean": 0, "missing": 0, "failed": 0, "rows_updated": 0}
+        report = {
+            "groups": 0, "stripped": 0, "clean": 0, "missing": 0, "failed": 0,
+            "rows_updated": 0, "captured": 0,
+        }
         groups = Image.objects.order_by().values_list("type", "file_hash").distinct()
         for image_type, file_hash in list(groups):
             report["groups"] += 1
@@ -65,16 +74,61 @@ class Command(BaseCommand):
             f"cdn_strip_location_metadata: {verb} {report['stripped']} group(s) "
             f"of {report['groups']}; {report['clean']} already clean, "
             f"{report['missing']} missing, {report['failed']} failed, "
-            f"{report['rows_updated']} row(s) updated"
+            f"{report['rows_updated']} row(s) updated; "
+            f"{'would capture' if dry else 'captured'} source metadata for "
+            f"{report['captured']} row(s)"
         )
 
     # -- one group ---------------------------------------------------------
 
+    def _capture(self, Image, image_type, file_hash, dry, report):
+        """Phase 1: source metadata of dirty originals into rows lacking it.
+
+        Its own transaction, committed before phase 2 rewrites any file.
+        Returns ``{sha256(raw): Sanitized}`` so phase 2 does not decode the
+        same bytes twice.
+        """
+        import hashlib
+
+        from stapel_cdn.geostrip import metadata_fields, preserve_source_metadata, sanitize_image
+        from stapel_cdn.ownership import lock_sibling_group
+
+        if not preserve_source_metadata():
+            return {}
+        done = {}
+        with transaction.atomic():
+            rows = lock_sibling_group(Image, file_hash, image_type)
+            pending = [r for r in rows if r.source_metadata is None and r.original.name]
+            if not pending:
+                return {}
+            storage = rows[0].original.storage
+            for name in sorted({r.original.name for r in pending}):
+                if not storage.exists(name):
+                    continue
+                with storage.open(name, "rb") as handle:
+                    raw = handle.read()
+                if not metadata_fields(raw):
+                    continue  # clean file: nothing left to capture
+                targets = [r.pk for r in pending if r.original.name == name]
+                if dry:
+                    report["captured"] += len(targets)
+                    continue
+                clean = sanitize_image(raw)
+                done[hashlib.sha256(raw).hexdigest()] = clean
+                if clean.source_metadata is not None:
+                    report["captured"] += Image.objects.filter(
+                        pk__in=targets, source_metadata__isnull=True
+                    ).update(source_metadata=clean.source_metadata)
+        return done
+
     def _group(self, Image, image_type, file_hash, dry, report):
+        import hashlib
+
         from stapel_cdn.geostrip import metadata_fields, sanitize_image
         from stapel_cdn.ownership import lock_sibling_group
         from stapel_cdn.services import ImageProcessingService
 
+        captured = self._capture(Image, image_type, file_hash, dry, report)
         label = f"{image_type}/{file_hash[:12]}"
         with transaction.atomic():
             rows = lock_sibling_group(Image, file_hash, image_type)
@@ -112,7 +166,7 @@ class Command(BaseCommand):
                 # Variants first: they never depend on what the original carries.
                 self._rerender(lead, ImageProcessingService)
                 for name in dirty_names:
-                    clean = sanitize_image(raws[name])
+                    clean = captured.get(hashlib.sha256(raws[name]).hexdigest()) or sanitize_image(raws[name])
                     new_name = os.path.splitext(name)[0] + clean.extension
                     existed = storage.exists(new_name)
                     self._write(storage, new_name, clean.data)
@@ -128,6 +182,7 @@ class Command(BaseCommand):
                         original_size=len(clean.data),
                         original_width=clean.width,
                         original_height=clean.height,
+                        reencode_report=clean.report,
                     )
                 # Judge by reading back every row's file and every variant.
                 leftovers = []

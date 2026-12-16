@@ -308,7 +308,31 @@ def import_from_url(payload: dict) -> dict:
     Fails closed: any validation/fetch/format problem raises
     ``ImageImportError`` (surfaced to the caller as a ``FunctionCallError``);
     there is no code path that returns a ref for an unvalidated source.
+    Every refusal is logged once at WARNING with its code. The caller is
+    usually a sign-in (stapel-profiles imports the provider avatar on
+    ``user.registered``) and treats a refusal as "no avatar": the sanitiser
+    queue wait is ``IMPORT_SANITIZE_QUEUE_WAIT_S`` (short), not the upload
+    routes' ``SANITIZE_QUEUE_WAIT_S``, so a busy sanitiser costs the login
+    about a second and then code ``sanitizer_busy``.
+
+    The fetched host, the host that answered and the declared content type
+    are recorded in the row's source metadata (``import``), with whatever
+    the image itself carried; none of it is ever served.
     """
+    from .fetch import ImageImportError
+
+    try:
+        return _import_from_url(payload)
+    except ImageImportError as exc:
+        logger.warning(
+            "cdn.import_from_url refused (%s) for caller %s: %s",
+            exc.code, payload.get("caller") or "-", str(exc)[:300],
+        )
+        raise
+
+
+def _import_from_url(payload: dict) -> dict:
+    from django.core.exceptions import ValidationError
     from django.core.files.base import ContentFile
 
     from .conf import cdn_settings
@@ -316,9 +340,17 @@ def import_from_url(payload: dict) -> dict:
         ImageImportError,
         detect_image_extension,
         enforce_rate_limit,
-        fetch_image_bytes,
+        fetch_image,
+    )
+    from .geostrip import (
+        LocationStripBusy,
+        LocationStripRefused,
+        LocationStripTooLarge,
+        LocationStripTooManyPixels,
+        sanitize_upload,
     )
     from .models import Image
+    from .ownership import create_media, service_scope_q
     from .validators import validate_image_file
 
     url = payload["url"]
@@ -337,7 +369,8 @@ def import_from_url(payload: dict) -> dict:
     # Rate-limit BEFORE any DNS/network work — open-proxy / amplification guard.
     enforce_rate_limit(caller)
 
-    data = fetch_image_bytes(url)
+    fetched = fetch_image(url)
+    data = fetched.data
     ext = detect_image_extension(data)
 
     file_hash = hashlib.sha256(data).hexdigest()
@@ -345,8 +378,6 @@ def import_from_url(payload: dict) -> dict:
     # Content-addressed dedup, scoped to the service-owned pool (CDN-02):
     # this path runs for an opaque caller id with no user row behind it, so it
     # must not read — or hand back — an object some end user uploaded.
-    from .ownership import service_scope_q
-
     existing = Image.objects.filter(
         service_scope_q(), file_hash=file_hash, type=image_type
     ).first()
@@ -356,19 +387,18 @@ def import_from_url(payload: dict) -> dict:
     content = ContentFile(data, name=f"import_{file_hash[:16]}{ext}")
 
     # Route through the same validator the upload endpoints use
-    # (ALLOWED_IMAGE_EXTENSIONS + Pillow decode) for parity/defence-in-depth.
-    from django.core.exceptions import ValidationError
-
+    # (ALLOWED_IMAGE_EXTENSIONS + libvips decode) for parity/defence-in-depth.
     try:
         validate_image_file(content)
     except ValidationError as exc:
-        raise ImageImportError("invalid_image_file", str(exc)) from exc
-
-    from .ownership import create_media
-    from .geostrip import LocationStripBusy, LocationStripRefused, sanitize_upload
+        raise ImageImportError("invalid_image_file", "; ".join(exc.messages)) from exc
 
     try:
-        content = sanitize_upload(content)
+        content = sanitize_upload(
+            content,
+            provenance=fetched.provenance(),
+            queue_wait=float(cdn_settings.IMPORT_SANITIZE_QUEUE_WAIT_S),
+        )
         ext = content.name[content.name.rindex("."):].lower()
         image = create_media(
             Image,
@@ -381,7 +411,14 @@ def import_from_url(payload: dict) -> dict:
             uploaded_by=None,
         )
     except LocationStripRefused as exc:
-        code = "sanitizer_busy" if isinstance(exc, LocationStripBusy) else "image_not_sanitizable"
+        if isinstance(exc, LocationStripBusy):
+            code = "sanitizer_busy"
+        elif isinstance(exc, LocationStripTooManyPixels):
+            code = "image_too_many_pixels"
+        elif isinstance(exc, LocationStripTooLarge):
+            code = "image_too_large"
+        else:
+            code = "image_not_sanitizable"
         raise ImageImportError(code, str(exc)) from exc
     return {"ref": f"{image_type}/{image.file_hash}"}
 

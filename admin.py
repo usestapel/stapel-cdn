@@ -20,21 +20,31 @@ logger = logging.getLogger(__name__)
 _admin_request = contextvars.ContextVar("stapel_cdn_admin_request", default=None)
 
 
+def _rendered(response):
+    """Render a lazy ``TemplateResponse`` now, while the request is set:
+    display columns run at render time, not when the view returns."""
+    render = getattr(response, "render", None)
+    if callable(render) and not getattr(response, "is_rendered", True):
+        render()
+    return response
+
+
 class ViewerAdminMixin:
     """Keeps the rendering request in :data:`_admin_request` for the length
-    of the changelist and change-form views (reset afterwards)."""
+    of the changelist and change-form views, rendering included (reset
+    afterwards)."""
 
     def changelist_view(self, request, extra_context=None):
         token = _admin_request.set(request)
         try:
-            return super().changelist_view(request, extra_context)
+            return _rendered(super().changelist_view(request, extra_context))
         finally:
             _admin_request.reset(token)
 
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         token = _admin_request.set(request)
         try:
-            return super().changeform_view(request, object_id, form_url, extra_context)
+            return _rendered(super().changeform_view(request, object_id, form_url, extra_context))
         finally:
             _admin_request.reset(token)
 
@@ -83,6 +93,62 @@ class OrphanFilter(admin.SimpleListFilter):
         if self.value() == "no":
             return queryset.exclude(refs=[])
         return queryset
+
+
+#: ``<app_label>.<codename>`` of the permission that shows an image's source
+#: metadata. Superusers hold it implicitly; nobody else until granted.
+SOURCE_METADATA_PERMISSION = "cdn.view_image_source_metadata"
+
+
+def may_view_source_metadata(request) -> bool:
+    user = getattr(request, "user", None)
+    return bool(user is not None and user.is_active and user.has_perm(SOURCE_METADATA_PERMISSION))
+
+
+class HasLocationFilter(admin.SimpleListFilter):
+    """Images whose source metadata carried a GPS position."""
+
+    title = "location in source metadata"
+    parameter_name = "has_location"
+
+    def lookups(self, request, model_admin):
+        return [("yes", "Has location"), ("no", "No location")]
+
+    def queryset(self, request, queryset):
+        if not may_view_source_metadata(request):
+            return queryset
+        located = queryset.model.objects.filter(source_metadata__derived__has_key="gps")
+        if self.value() == "yes":
+            return queryset.filter(pk__in=located.values("pk"))
+        if self.value() == "no":
+            # NOT IN, not NOT(has_key): the JSON lookup is NULL (not false)
+            # on rows without the key, and NOT NULL excludes them on Postgres.
+            return queryset.exclude(pk__in=located.values("pk"))
+        return queryset
+
+
+def source_metadata_html(obj):
+    """Escaped, read-only rendering of ``obj.source_metadata``."""
+    import json
+
+    meta = obj.source_metadata
+    if meta is None:
+        return "not captured"
+    derived = meta.get("derived") or {} if isinstance(meta, dict) else {}
+    gps = derived.get("gps") or {}
+    camera = derived.get("camera") or {}
+    summary = format_html(
+        "<p>Location: {}<br>Captured at: {}<br>Camera: {}</p>",
+        f"{gps.get('lat')}, {gps.get('lon')}" if gps else "none",
+        derived.get("captured_at") or "unknown",
+        " ".join(str(v) for v in (camera.get("make"), camera.get("model")) if v) or "unknown",
+    )
+    body = json.dumps(meta, indent=2, ensure_ascii=False, sort_keys=True)
+    return format_html(
+        '{}<pre style="white-space: pre-wrap; max-height: 40em; overflow: auto;">{}</pre>',
+        summary,
+        body,
+    )
 
 
 @admin.register(Image)
@@ -168,6 +234,53 @@ class ImageAdmin(ViewerAdminMixin, admin.ModelAdmin):
         ("User Information", {"fields": ("uploaded_by",)}),
         ("Timestamps", {"fields": ("created_at", "updated_at")}),
     )
+
+    # -- source metadata (personal data) and the re-encode report ----------
+
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = list(super().get_fieldsets(request, obj))
+        if obj is None:
+            return fieldsets
+        fieldsets.append(("Re-encode", {"fields": ("reencode_report_display",)}))
+        if may_view_source_metadata(request):
+            fieldsets.append(
+                (
+                    "Source metadata (personal data, never served)",
+                    {"fields": ("source_metadata_display",)},
+                )
+            )
+        return fieldsets
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        fields.append("reencode_report_display")
+        if may_view_source_metadata(request):
+            fields.append("source_metadata_display")
+        return fields
+
+    def get_list_filter(self, request):
+        filters = list(super().get_list_filter(request))
+        if may_view_source_metadata(request):
+            filters.append(HasLocationFilter)
+        return filters
+
+    @admin.display(description="Re-encode report")
+    def reencode_report_display(self, obj):
+        import json
+
+        if obj.reencode_report is None:
+            return "-"
+        return format_html("<pre>{}</pre>", json.dumps(obj.reencode_report, indent=2, sort_keys=True))
+
+    @admin.display(description="Source metadata")
+    def source_metadata_display(self, obj):
+        from .source_metadata import record_source_metadata_access
+
+        request = _admin_request.get()
+        if not may_view_source_metadata(request):
+            return "permission required"
+        record_source_metadata_access(request.user, obj)
+        return source_metadata_html(obj)
 
     def save_model(self, request, obj, form, change):
         """Automatically set uploaded_by to current user if not set."""

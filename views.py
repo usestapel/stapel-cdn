@@ -66,7 +66,7 @@ from stapel_core.django.api.permissions import (
 from django.core.exceptions import ValidationError
 
 from stapel_cdn import bounds
-from stapel_cdn.decoders import ImageDecoderUnavailable
+from stapel_cdn.decoders import ImageDecoderUnavailable, ImageTooManyPixels, allowed_image_extensions
 from stapel_cdn.errors import (
     ERR_400_FILE_HASH_REQUIRED,
     ERR_400_FILE_TYPE_NOT_ALLOWED,
@@ -81,6 +81,7 @@ from stapel_cdn.errors import (
     ERR_404_NO_IMAGES,
     ERR_413_FILE_TOO_LARGE,
     ERR_400_IMAGE_NOT_SANITIZABLE,
+    ERR_400_IMAGE_TOO_MANY_PIXELS,
     ERR_503_IMAGE_DECODER_UNAVAILABLE,
     ERR_503_IMAGE_SANITIZER_BUSY,
 )
@@ -105,6 +106,7 @@ from .geostrip import (
     LocationStripBusy,
     LocationStripRefused,
     LocationStripTooLarge,
+    LocationStripTooManyPixels,
     sanitize_upload,
 )
 from .ownership import create_media
@@ -172,10 +174,15 @@ def _validate_image_upload(uploaded_file):
     Returns an error response, or None when the file is acceptable.
     """
     if _over_size_cap(uploaded_file, cdn_settings.MAX_IMAGE_SIZE):
+        logger.warning(
+            "image upload refused: %s bytes over the MAX_IMAGE_SIZE cap of %s",
+            getattr(uploaded_file, "size", None), cdn_settings.MAX_IMAGE_SIZE,
+        )
         return StapelErrorResponse(413, ERR_413_FILE_TOO_LARGE)
 
     file_extension = os.path.splitext(uploaded_file.name)[1].lower()
-    if file_extension not in cdn_settings.ALLOWED_IMAGE_EXTENSIONS:
+    if file_extension not in allowed_image_extensions():
+        logger.warning("image upload refused: extension %r is not allowed", file_extension[:16])
         return StapelErrorResponse(400, ERR_400_INVALID_FORMAT)
 
     try:
@@ -196,14 +203,26 @@ def _validate_image_upload(uploaded_file):
             ERR_503_IMAGE_DECODER_UNAVAILABLE,
             {"extension": exc.extension},
         )
-    except ValidationError:
+    except ImageTooManyPixels as exc:
+        logger.warning("image upload refused: %s", exc.messages[0])
+        return _too_many_pixels(exc.width, exc.height, exc.cap)
+    except ValidationError as exc:
+        logger.warning("image upload refused as invalid format: %s", "; ".join(exc.messages)[:200])
         return StapelErrorResponse(400, ERR_400_INVALID_FORMAT)
     return None
+
+
+def _too_many_pixels(width, height, cap):
+    return StapelErrorResponse(
+        400, ERR_400_IMAGE_TOO_MANY_PIXELS, {"width": width, "height": height, "max": cap}
+    )
 
 
 def _sanitize_refusal(exc):
     """The HTTP answer for an image the location-privacy pass refused."""
     logger.warning("image upload refused: %s", exc.reason)
+    if isinstance(exc, LocationStripTooManyPixels):
+        return _too_many_pixels(exc.width, exc.height, int(cdn_settings.MAX_IMAGE_PIXELS))
     if isinstance(exc, LocationStripBusy):
         response = StapelErrorResponse(503, ERR_503_IMAGE_SANITIZER_BUSY)
         response["Retry-After"] = "5"

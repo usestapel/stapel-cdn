@@ -361,13 +361,32 @@ DEFAULTS = {
     # and the sweep entry is absent. Hourly is plenty against a 48 h TTL.
     "SWEEP_UNCLAIMED_SCHEDULE": {"minute": "0"},
     # --- location privacy ------------------------------------------------
-    # Remove geographic / shooting-place metadata (EXIF GPS IFD, XMP and
-    # IPTC location fields) from every image original BEFORE it is written,
-    # losslessly (`geostrip.strip_location`, no re-encode), and encode every
-    # variant without metadata. Orientation is preserved. `file_hash` stays
-    # the hash of the bytes the client sent (the `file/exists/` lookup key).
+    # Re-encode every image original BEFORE it is written so no metadata of
+    # the upload (EXIF incl. GPS, XMP, IPTC, ...) reaches storage
+    # (`geostrip.sanitize_image`), and encode every variant without metadata.
+    # Orientation is baked into the pixels. `file_hash` stays the hash of the
+    # bytes the client sent (the `file/exists/` lookup key).
     # Existing originals: `manage.py cdn_strip_location_metadata`.
     "STRIP_LOCATION_METADATA": True,
+    # Keep what the upload carried (EXIF/GPS/XMP/IPTC, read in the sanitiser
+    # child, bounded to 64 KiB of JSON) on `Image.source_metadata` for
+    # operators: admin only, behind the `cdn.view_image_source_metadata`
+    # permission, never in a file or an API response. Erased with the row and
+    # cleared when the owner is erased. False keeps nothing. Only effective
+    # while STRIP_LOCATION_METADATA is on (otherwise the file keeps it).
+    "PRESERVE_SOURCE_METADATA": True,
+    # Largest stored original, in pixels (width * height). A larger image is
+    # downscaled in the sanitiser child (orientation first, lanczos3) to fit;
+    # 24 MP is 6000x4000 at 3:2, 5657x4243 at 4:3 — what a 24 MP camera
+    # writes and well above any rendition this library serves (1080 px).
+    # A pixel budget rather than a long-edge cap, so a panorama keeps its
+    # detail. 0 / None / "none" keeps every original at full resolution.
+    "MAX_STORED_PIXELS": 24_000_000,
+    # Byte budget of a stored (re-encoded) original. None means
+    # MAX_IMAGE_SIZE. Over it, JPEG/WebP quality steps 95 -> 90 -> 85 -> 80,
+    # then the image is downscaled (at most 3 steps); a 413 remains only for
+    # what still does not fit (lossless or animated images), logged.
+    "MAX_STORED_IMAGE_SIZE": None,
     # The decode runs in a child interpreter. `SANITIZE_PYTHON` names it
     # (default: sys.executable when that is a python, else sys.prefix/bin/python;
     # under uWSGI / mod_wsgi sys.executable is the server, so set it there).
@@ -380,6 +399,11 @@ DEFAULTS = {
     "SANITIZE_MAX_CONCURRENCY": 2,
     # Seconds an upload waits for a free decoder slot before the retryable 503.
     "SANITIZE_QUEUE_WAIT_S": 10,
+    # The same wait for `cdn.import_from_url` (provider avatars at sign-in):
+    # short, because the caller is usually inside a login and an avatar is
+    # optional — when every slot stays busy the import fails with code
+    # `sanitizer_busy` and the caller goes on without it.
+    "IMPORT_SANITIZE_QUEUE_WAIT_S": 1,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,
