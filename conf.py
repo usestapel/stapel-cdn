@@ -378,6 +378,8 @@ DEFAULTS = {
     "SANITIZE_PYTHON": None,
     "SANITIZE_TIMEOUT_S": 20,
     "SANITIZE_MAX_CONCURRENCY": 2,
+    # Seconds an upload waits for a free decoder slot before the retryable 503.
+    "SANITIZE_QUEUE_WAIT_S": 10,
     # --- generic (non-image, non-video) intake ---------------------------
     # Upload size cap for GenericFileUploadView (bytes).
     "MAX_FILE_SIZE": 50 * 1024 * 1024,

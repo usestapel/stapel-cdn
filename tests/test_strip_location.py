@@ -829,3 +829,112 @@ class TestCommandEdges:
         assert "1 failed" in out.getvalue() and "still present" in err.getvalue()
         image.refresh_from_db()
         assert image.original.name.endswith("p.jpg")
+
+
+class TestFinalReviewFixes:
+    def test_rollback_never_deletes_a_file_that_existed_before(self, _media, tiny_heic_bytes):
+        """Same bytes stored as p.heic and as another owner's p.jpg: a failed
+        attempt must leave the other owner's p.jpg alone."""
+        from unittest.mock import patch
+
+        from django.conf import settings as dj
+        from stapel_core.django.users.models import User
+
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        a = _legacy(tiny_heic_bytes, "p.heic")
+        other = User.objects.create_user(username="o2", email="o2@example.com", password="x-pass-123")
+        saved = dict(dj.STAPEL_CDN)
+        dj.STAPEL_CDN = {**saved, "STRIP_LOCATION_METADATA": False}
+        try:
+            with patch("stapel_cdn.tasks.process_image_async"):
+                b = Image.objects.create(
+                    file_hash=a.file_hash,
+                    original=SimpleUploadedFile("p.jpg", jpeg_with_gps(), content_type="image/jpeg"),
+                    original_filename="p.jpg", file_extension=".jpg", type="avatar",
+                    uploaded_by=other, original_size=1,
+                )
+        finally:
+            dj.STAPEL_CDN = saved
+        survivor = b.original.path
+        assert os.path.exists(survivor)
+        with patch("stapel_cdn.geostrip.metadata_fields", side_effect=lambda data: ["x"]):
+            out = StringIO()
+            call_command("cdn_strip_location_metadata", stdout=out, stderr=StringIO())
+        assert "failed" in out.getvalue() and "1 failed" in out.getvalue()
+        assert os.path.exists(survivor), "the other owner's file was deleted by the rollback"
+
+    def test_concurrent_identical_uploads_do_not_500(self, _media):
+        from stapel_cdn.ownership import create_media
+
+        first = _make(jpeg_with_gps(), "p.jpg")
+        again = create_media(
+            Image,
+            file_hash=first.file_hash,
+            original=SimpleUploadedFile("p.jpg", jpeg_with_gps(), content_type="image/jpeg"),
+            original_filename="p.jpg", file_extension=".jpg", type="avatar",
+            uploaded_by=first.uploaded_by,
+        )
+        assert again.pk == first.pk
+        assert Image.objects.count() == 1
+
+    def test_original_filename_stays_the_clients(self, _media, tiny_heic_bytes):
+        from unittest.mock import patch
+
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        from rest_framework.test import APIClient
+        from stapel_core.django.users.models import User
+
+        user = User.objects.create_user(username="fn", email="fn@example.com", password="x-pass-123")
+        client = APIClient()
+        client.force_authenticate(user)
+        with patch("stapel_cdn.tasks.process_image_async"):
+            response = client.post(
+                "/cdn/api/v1/upload/avatar/",
+                {"file": SimpleUploadedFile("IMG_0001.HEIC", tiny_heic_bytes, content_type="image/heic")},
+                format="multipart",
+            )
+        assert response.status_code in (200, 201), response.content
+        image = Image.objects.get(uploaded_by=user)
+        assert image.original_filename == "IMG_0001.HEIC"
+        assert image.file_extension == ".jpg" and image.original.name.endswith(".jpg")
+
+    def test_a_waiting_upload_gets_the_slot_when_it_frees(self, settings):
+        import threading
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_MAX_CONCURRENCY": 1, "SANITIZE_QUEUE_WAIT_S": 5}
+        geostrip._slots = None
+        held = geostrip._acquire_slot()
+        threading.Timer(0.5, held.release).start()
+        try:
+            assert sanitize_image(_jpeg()).extension == ".jpg"
+        finally:
+            geostrip._slots = None
+
+    def test_busy_waits_then_refuses_with_retry_after(self, settings):
+        from unittest.mock import patch
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_MAX_CONCURRENCY": 1, "SANITIZE_QUEUE_WAIT_S": 0.2}
+        geostrip._slots = None
+        held = geostrip._acquire_slot()
+        started = time.monotonic()
+        try:
+            with pytest.raises(geostrip.LocationStripBusy):
+                sanitize_image(_jpeg())
+            assert time.monotonic() - started >= 0.2
+        finally:
+            held.release()
+            geostrip._slots = None
+        with patch("stapel_cdn.views.sanitize_upload", side_effect=geostrip.LocationStripBusy("b")):
+            response = TestRouteRefusals()._post("/cdn/api/v1/upload/avatar/", {})
+        assert response.status_code == 503 and response["Retry-After"]
+
+    def test_sanitizer_smoke_check(self, settings, fake_python):
+        from stapel_cdn import checks
+
+        assert checks.check_sanitizer_runs() == []
+        fake_python("cat >/dev/null; exit 1")
+        assert [f.id for f in checks.check_sanitizer_runs()] == [checks.W019_SANITIZER_NOT_RUNNABLE]
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False}
+        assert checks.check_sanitizer_runs() == []

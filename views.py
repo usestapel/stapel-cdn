@@ -205,7 +205,9 @@ def _sanitize_refusal(exc):
     """The HTTP answer for an image the location-privacy pass refused."""
     logger.warning("image upload refused: %s", exc.reason)
     if isinstance(exc, LocationStripBusy):
-        return StapelErrorResponse(503, ERR_503_IMAGE_SANITIZER_BUSY)
+        response = StapelErrorResponse(503, ERR_503_IMAGE_SANITIZER_BUSY)
+        response["Retry-After"] = "5"
+        return response
     if isinstance(exc, LocationStripTooLarge):
         return StapelErrorResponse(413, ERR_413_FILE_TOO_LARGE)
     return StapelErrorResponse(400, ERR_400_IMAGE_NOT_SANITIZABLE)
@@ -410,7 +412,9 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type=upload_type,
@@ -967,7 +971,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type="avatar",
@@ -1089,7 +1095,9 @@ Enforced before the body is hashed; over it the answer is 413.
                 Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
-                    Image, "original_filename", uploaded_file.name
+                    Image,
+                    "original_filename",
+                    getattr(uploaded_file, "client_name", uploaded_file.name),
                 ),
                 file_extension=bounds.fit(Image, "file_extension", file_extension),
                 type=image_type,

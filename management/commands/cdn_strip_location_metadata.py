@@ -114,9 +114,11 @@ class Command(BaseCommand):
                 for name in dirty_names:
                     clean = sanitize_image(raws[name])
                     new_name = os.path.splitext(name)[0] + clean.extension
+                    existed = storage.exists(new_name)
                     self._write(storage, new_name, clean.data)
                     if new_name != name:
-                        written.append(new_name)
+                        if not existed:
+                            written.append(new_name)  # only files THIS attempt created
                         retired.append(name)
                     report["rows_updated"] += Image.objects.filter(
                         pk__in=[r.pk for r in rows if r.original.name == name]

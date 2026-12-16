@@ -122,7 +122,7 @@ def _acquire_slot() -> threading.BoundedSemaphore:
         if _slots is None:
             _slots = threading.BoundedSemaphore(max(1, int(cdn_settings.SANITIZE_MAX_CONCURRENCY)))
         slots = _slots
-    if not slots.acquire(blocking=False):
+    if not slots.acquire(timeout=float(cdn_settings.SANITIZE_QUEUE_WAIT_S)):
         raise LocationStripBusy("all image sanitiser slots are busy; retry shortly")
     return slots
 
@@ -217,6 +217,7 @@ def sanitize_upload(uploaded):
     stem = os.path.splitext(os.path.basename(uploaded.name))[0]
     out = ContentFile(clean.data, name=stem + clean.extension)
     out._stapel_sanitized = True
+    out.client_name = os.path.basename(uploaded.name)  # what the client called it
     out.sanitized = clean
     return out
 

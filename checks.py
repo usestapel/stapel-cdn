@@ -98,6 +98,7 @@ W015_WATERMARK_UNUSABLE = "stapel_cdn.watermark.W015"
 W016_PRIVATE_MEDIA_PUBLIC = "stapel_cdn.private.W016"
 W017_PRIVATE_URL_AUDIENCE = "stapel_cdn.private.W017"
 W018_HEIC_UNSANITIZABLE = "stapel_cdn.images.W018"
+W019_SANITIZER_NOT_RUNNABLE = "stapel_cdn.images.W019"
 
 
 @checks.register("stapel_cdn")
@@ -893,3 +894,37 @@ def check_heic_sanitizable(app_configs=None, **kwargs):
             id=W018_HEIC_UNSANITIZABLE,
         )
     ]
+
+
+#: A 1x1 PNG for the sanitiser smoke test.
+_SMOKE_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082"
+)
+
+
+@checks.register("stapel_cdn")
+def check_sanitizer_runs(app_configs=None, **kwargs):
+    """W019: the sanitising child cannot run (wrong interpreter, package not importable)."""
+    from . import decoders, geostrip
+    from .conf import cdn_settings
+
+    if not cdn_settings.STRIP_LOCATION_METADATA or not decoders.available():
+        return []
+    try:
+        geostrip.sanitize_image(_SMOKE_PNG)
+    except Exception as exc:
+        return [
+            checks.Warning(
+                "STAPEL_CDN['STRIP_LOCATION_METADATA'] is on but the image "
+                f"sanitiser child cannot run ({exc}); every image upload will be "
+                "refused (error.400.image_not_sanitizable).",
+                hint="Set STAPEL_CDN['SANITIZE_PYTHON'] to the interpreter of the "
+                     "environment stapel_cdn is installed in (under uWSGI/mod_wsgi "
+                     "sys.executable is the server); the child runs "
+                     "`python -I -m stapel_cdn._sanitize_worker`, so a source "
+                     "checkout that is only on sys.path does not work.",
+                id=W019_SANITIZER_NOT_RUNNABLE,
+            )
+        ]
+    return []

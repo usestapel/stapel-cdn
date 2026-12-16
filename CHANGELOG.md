@@ -59,6 +59,7 @@ new command `cdn_strip_location_metadata`, a new error key
   `checks.W018` warns when HEIC is allowed but this libvips cannot decode
   HEVC. The upload validator still reads headers in the web process (header
   only, as before).
+- An upload waits up to `SANITIZE_QUEUE_WAIT_S` (10 s) for a decoder slot before the 503, which carries `Retry-After`. `checks.W019` runs the sanitiser once at boot and warns when the child cannot run. Two identical uploads at once no longer 500 on the unique constraint: the loser gets the existing row. `original_filename` stays the client's name.
 - The command rewrites every distinct stored file of a group (siblings under
   another filename too), deletes old files only after commit and only when no
   row references them, and removes the files it wrote if the attempt rolls back.
