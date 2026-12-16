@@ -1,6 +1,6 @@
 """Reap media that is zero-ref AND past its unclaimed TTL — bytes and row.
 
-    python manage.py cdn_sweep_unclaimed [--dry-run]
+    python manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]
 
 The operator's handle on the same mechanism the beat entry runs
 (``stapel_cdn.tasks.sweep_unclaimed``): both wrap
@@ -12,8 +12,41 @@ referenced is ever touched and nothing recently detached goes before its
 grace window (``STAPEL_CDN["UNCLAIMED_TTL_HOURS"]``) has passed.
 
 Idempotent: a second run over a swept table removes nothing.
+
+The probe: ``--dry-run --as-of +49h --json`` lists the refs the sweep WOULD
+reap with the clock moved ``--as-of`` ahead (``+<n>m|h|d`` or an ISO-8601
+instant). Run it after an upgrade: a ref a holder stores and a claim covers
+is absent from ``candidates``; one that is present is going to be destroyed
+once the TTL passes. ``--as-of`` is accepted only with ``--dry-run`` — a
+destructive sweep on a moved clock is not a tool anyone should have.
 """
-from django.core.management.base import BaseCommand
+import json
+import re
+from datetime import datetime, timedelta, timezone as dt_timezone
+
+from django.core.management.base import BaseCommand, CommandError
+from django.utils import timezone
+
+_OFFSET = re.compile(r"^\+(\d+(?:\.\d+)?)([mhd])$")
+_UNIT = {"m": "minutes", "h": "hours", "d": "days"}
+
+
+def parse_as_of(value: str, *, base=None):
+    """``+49h`` / ``+2d`` / ``+30m`` relative to *base* (now), or an ISO-8601
+    instant (naive means UTC)."""
+    base = base or timezone.now()
+    m = _OFFSET.match(value.strip())
+    if m:
+        return base + timedelta(**{_UNIT[m.group(2)]: float(m.group(1))})
+    try:
+        moment = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise CommandError(
+            f"--as-of {value!r}: expected +<n>m, +<n>h, +<n>d or an ISO-8601 instant"
+        ) from None
+    if timezone.is_naive(moment):
+        moment = moment.replace(tzinfo=dt_timezone.utc)
+    return moment
 
 
 class Command(BaseCommand):
@@ -28,14 +61,48 @@ class Command(BaseCommand):
             action="store_true",
             help="Count what would be reaped and delete nothing.",
         )
+        parser.add_argument(
+            "--as-of",
+            dest="as_of",
+            default=None,
+            help="With --dry-run only: evaluate the sweep at this moment "
+                 "(+49h, +2d, +30m or an ISO-8601 instant).",
+        )
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            help="Print the report as JSON; a dry run lists the candidate refs.",
+        )
 
     def handle(self, *args, **options):
         from ...services import sweep_unclaimed
 
-        report = sweep_unclaimed(dry_run=options["dry_run"])
-        verb = "would reap" if options["dry_run"] else "reaped"
+        dry_run = options["dry_run"]
+        as_of = options.get("as_of")
+        if as_of is not None and not dry_run:
+            raise CommandError(
+                "--as-of moves the clock and is accepted only with --dry-run"
+            )
+        now = parse_as_of(as_of) if as_of is not None else None
+
+        report = sweep_unclaimed(dry_run=dry_run, now=now)
+        if options.get("as_json"):
+            refs = report.get("candidate_refs")
+            payload = {
+                "dry_run": dry_run,
+                "as_of": (now or timezone.now()).isoformat(),
+                "candidates": refs if dry_run else report["candidates"],
+                "candidate_count": report["candidates"],
+                "objects_removed": report["objects_removed"],
+                "blobs_unlinked": report["blobs_unlinked"],
+                "stranded": report["stranded"],
+            }
+            self.stdout.write(json.dumps(payload, sort_keys=True))
+            return
+        verb = "would reap" if dry_run else "reaped"
         self.stdout.write(
-            f"{verb} {report['candidates'] if options['dry_run'] else report['objects_removed']} "
+            f"{verb} {report['candidates'] if dry_run else report['objects_removed']} "
             f"object(s), {report['blobs_unlinked']} blob(s) unlinked, "
             f"{report['stranded']} stranded"
         )

@@ -972,6 +972,21 @@ def apply_ref_sync(
     return {"added": added, "removed": removed, "errors": errors}
 
 
+def media_ref(row) -> str:
+    """The ``<prefix>/<hash>`` ref a holder stores for a media row."""
+    from .models import Audio, File, Video
+
+    if isinstance(row, Video):
+        prefix = "video"
+    elif isinstance(row, File):
+        prefix = "file"
+    elif isinstance(row, Audio):
+        prefix = "audio"
+    else:
+        prefix = row.type
+    return f"{prefix}/{row.file_hash}"
+
+
 def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     """Reap media that is zero-ref AND expired: bytes and row.
 
@@ -993,7 +1008,10 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     ``stapel_cdn.tasks.sweep_unclaimed``, cadence
     ``STAPEL_CDN["SWEEP_UNCLAIMED_SCHEDULE"]``) or run by hand with
     ``manage.py cdn_sweep_unclaimed``. Idempotent; ``dry_run`` counts the
-    candidates and deletes nothing.
+    candidates and deletes nothing and also returns them as
+    ``candidate_refs`` (the probe behind ``cdn_sweep_unclaimed --as-of``).
+    ``now`` moves the clock; only a dry run or the survival harness
+    (``stapel_cdn.testing``) should pass it.
     """
     from datetime import timedelta
 
@@ -1019,6 +1037,7 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     counts = _zero_counts()
     candidates = 0
     stranded = 0
+    candidate_refs: list[str] = []
     for model in media_models():
         # `unreferenced_since__lt` excludes NULL (claimed) rows by itself;
         # `refs=[]` is a belt-and-braces guard so a row whose stamp went
@@ -1028,6 +1047,7 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
         for row in rows.iterator():
             candidates += 1
             if dry_run:
+                candidate_refs.append(media_ref(row))
                 continue
             try:
                 _destroy(row, counts)
@@ -1042,6 +1062,8 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
         "blobs_unlinked": counts["blobs_unlinked"],
         "stranded": stranded,
     }
+    if dry_run:
+        report["candidate_refs"] = sorted(candidate_refs)
     if candidates:
         logger.info("cdn: sweep_unclaimed cutoff=%s %s", cutoff.isoformat(), report)
     return report

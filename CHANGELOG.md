@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.33.0] — 2026-12-16
+
+Minor (pre-1.0). No migration, no new setting, no API change
+(`docs/schema.json` is byte-identical to 0.32.0). Floor raised to
+`stapel-core>=0.105.0`: the release that owns `CdnRefField` claims,
+`registered_claims()`, `CDN_EXEMPT_FIELDS` and `cdn_claims_audit`.
+
+Upgrade order in a fleet adopting claims (also in MODULE.md): stop the
+collector first (drop the sweep beat entry or raise `UNCLAIMED_TTL_HOURS`
+above the age of the oldest at-risk upload), deploy the holders, check
+`cdn_claims_sync --json` reports `added: 0` twice and the probe below lists
+no held ref, restore the sweep.
+
+### Added — `stapel_cdn.testing.sweep_survival`
+
+- A holder module proves its media survives the CDN's collector: the harness
+  uploads through the real typed-upload view, lets the module claim through its
+  own public write path, runs the **real** `sweep_unclaimed` at `now + TTL + 1h`
+  and asserts the row and the bytes are still there (`assert_survives`), or
+  gone after the release (`assert_reaped`).
+- Every sweep first uploads an unattached control and raises `SweepSawNothing`
+  unless the control was reaped; a sweep that saw no candidates proves nothing.
+- A pytest plugin (`pytest11` entry point, `stapel_cdn.pytest_plugin`) is the
+  session finalizer: once a session used the harness, every claim model under
+  the pytest root must have been proven or the run exits red naming the model
+  (`cdn_claim_proof = auto | require | off`; `assert_every_claim_proven()` is
+  the same check as a function).
+
+### Added — the sweep probe
+
+- `manage.py cdn_sweep_unclaimed --dry-run --as-of +49h --json` lists the refs
+  the sweep would reap on a clock moved ahead (`candidates`, plus
+  `candidate_count`). `--as-of` is refused without `--dry-run`.
+- `services.sweep_unclaimed(dry_run=True)` now also returns `candidate_refs`.
+  `services.media_ref(row)` names a row's `<prefix>/<hash>` ref.
+
+### Changed — the CDN's own columns are exempt from the data audit
+
+- `Image.variants_meta` (derived variant URLs, which match the hash-ref shape)
+  and the `refs` column of `Image`, `Video`, `File` and `Audio` (holders' claim
+  keys) declare `CDN_EXEMPT_FIELDS` with a reason; `cdn_claims_audit` run over
+  a processed upload reported `cdn.Image.variants_meta` before, nothing now.
+
 ## [0.32.0] — 2026-12-10
 
 Minor (pre-1.0: a visible behaviour change). No migration, no new setting.
