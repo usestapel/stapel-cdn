@@ -987,6 +987,33 @@ def media_ref(row) -> str:
     return f"{prefix}/{row.file_hash}"
 
 
+def _describe_candidates(candidate_rows: list[tuple]) -> list[dict]:
+    """Per dry-run candidate: what the real sweep would do with its row and blob.
+
+    ``claimed_sibling``: another row of the same blob group holds refs, so the
+    ref a holder stores is claimed even though THIS row is a candidate (an
+    owner-duplicate). ``blob_would_unlink``: no sibling outside the candidate
+    set survives, so the sweep removes the bytes when the last candidate of
+    the group goes.
+    """
+    in_play = {(model, row.pk) for model, row in candidate_rows}
+    details = []
+    for model, row in sorted(candidate_rows, key=lambda mr: (media_ref(mr[1]), mr[1].pk)):
+        siblings = model.objects.filter(file_hash=row.file_hash).exclude(pk=row.pk)
+        if hasattr(row, "type"):
+            siblings = siblings.filter(type=row.type)
+        survivors = [
+            s for s in siblings.only("pk", "refs") if (model, s.pk) not in in_play
+        ]
+        details.append({
+            "ref": media_ref(row),
+            "row_id": row.pk,
+            "claimed_sibling": any(s.refs for s in siblings.only("pk", "refs")),
+            "blob_would_unlink": not survivors,
+        })
+    return details
+
+
 def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     """Reap media that is zero-ref AND expired: bytes and row.
 
@@ -1015,6 +1042,8 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     """
     from datetime import timedelta
 
+    from django.db.models import Q
+
     from .erasure import _destroy, _zero_counts, media_models
     from .gdpr import MediaErasureIncomplete
 
@@ -1038,19 +1067,24 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     candidates = 0
     stranded = 0
     candidate_refs: list[str] = []
+    candidate_rows: list[tuple] = []
     for model in media_models():
         # `unreferenced_since__lt` excludes NULL (claimed) rows by itself;
         # `refs=[]` is a belt-and-braces guard so a row whose stamp went
         # stale through some path outside apply_ref_sync is still never
         # reaped while anything references it.
-        rows = model.objects.filter(refs=[], unreferenced_since__lt=cutoff)
+        eligible = Q(refs=[], unreferenced_since__lt=cutoff)
+        rows = model.objects.filter(eligible)
         for row in rows.iterator():
             candidates += 1
             if dry_run:
                 candidate_refs.append(media_ref(row))
+                candidate_rows.append((model, row))
                 continue
             try:
-                _destroy(row, counts)
+                # Re-checked under the sibling-group lock: a claim or an
+                # upload of the same bytes may have landed since the filter.
+                _destroy(row, counts, recheck=eligible)
             except MediaErasureIncomplete:
                 # _destroy logged the row; keep sweeping — a janitor that
                 # aborts on the first bad blob never reaps anything again.
@@ -1064,6 +1098,7 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     }
     if dry_run:
         report["candidate_refs"] = sorted(candidate_refs)
+        report["candidate_details"] = _describe_candidates(candidate_rows)
     if candidates:
         logger.info("cdn: sweep_unclaimed cutoff=%s %s", cutoff.isoformat(), report)
     return report

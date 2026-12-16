@@ -441,7 +441,7 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `tasks.get_cdn_beat_schedule()` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...}` — schedules `retry_unprocessed` (re-queues images stuck at `is_processed=False`; cadence `RETRY_UNPROCESSED_SCHEDULE`) and `sweep_unclaimed` (reaps zero-ref media past `UNCLAIMED_TTL_HOURS`; cadence `SWEEP_UNCLAIMED_SCHEDULE`). Nothing schedules itself. |
 | `checks.W008` (`stapel_cdn.tasks.W008`) | Warns when those settings name a queue that no Django-visible setting (`CELERY_TASK_QUEUES`, `CELERY_TASK_DEFAULT_QUEUE`, `CELERY_TASK_ROUTES`) mentions. It cannot read your compose file — proving a worker exists in the deploy is ADO-class and lives in stapel-tools (`stapel-adoption-lint`). |
 | `checks.W013` (`stapel_cdn.tasks.W013`) | Warns when this process runs a `CELERY_BEAT_SCHEDULE` for other work and it carries no `stapel_cdn.tasks.sweep_unclaimed` entry — unclaimed media then accumulates forever behind a TTL setting that says otherwise. Silent when no beat schedule exists at all (a host may sweep from cron via `manage.py cdn_sweep_unclaimed`). |
-| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run. |
+| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
 ### Signals
@@ -505,9 +505,16 @@ assertion):
 manage.py cdn_sweep_unclaimed --dry-run --as-of +49h --json
 ```
 
-lists in `candidates` every ref the sweep would reap with the clock moved
-49 hours ahead (`+<n>m|h|d` or an ISO-8601 instant); nothing is deleted. A ref
-a holder stores must be absent; a control upload must be present. `--as-of`
+lists in `candidates` every ROW the sweep would reap with the clock moved
+49 hours ahead (`+<n>m|h|d` or an ISO-8601 instant); nothing is deleted. Each
+candidate is `{ref, row_id, claimed_sibling, blob_would_unlink}`: a younger
+owner-duplicate of a claimed ref is a candidate with `claimed_sibling: true`
+and `blob_would_unlink: false` (the claimed row keeps the bytes), so it is not
+"a claimed ref about to be reaped". `candidate_count` counts rows,
+`unique_refs` distinct refs, `blobs_to_unlink` distinct blobs the sweep would
+remove. A ref a holder stores must have no candidate with
+`claimed_sibling: false`; a control upload must be present. (0.33.1: `candidates`
+was a list of bare ref strings.) `--as-of`
 is accepted **only with `--dry-run`**: a destructive sweep on a moved clock is
 not a tool anyone should have (exit non-zero otherwise).
 

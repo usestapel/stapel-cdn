@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.33.1] — 2026-12-16
+
+Patch. No migration, no new setting, `docs/schema.json` byte-identical.
+
+### Fixed
+
+- **Sweep versus upload race.** `erasure._destroy` unlinked the blob when no
+  sibling row held it, without locking the group, and the storage overwrites
+  in place: an upload of the same bytes (or a claim) landing between the
+  sweep's filter and the unlink left a live row without a file. `_destroy` now
+  runs in one `atomic`, row-locks the `(model, type, file_hash)` group
+  (`ownership.lock_sibling_group`, pk order), re-checks the row's eligibility
+  (`refs=[]`, past the cutoff) and `shared_binary_exists` under the lock, and
+  only then unlinks. Every upload create goes through `ownership.create_media`,
+  which takes the same lock around the file write and the insert. Image and
+  audio processing is enqueued on commit now (the create runs in a
+  transaction). Proved by a two-connection Postgres test
+  (`tests/test_sweep_race_postgres.py`, own CI job; row locks are a no-op on
+  SQLite) that is red without the lock.
+
+### Changed — JSON shape
+
+- `cdn_sweep_unclaimed --dry-run --json`: `candidates` is now a list of
+  `{ref, row_id, claimed_sibling, blob_would_unlink}` (one per row) instead of
+  bare ref strings, so a younger owner-duplicate of a claimed ref no longer
+  reads as "a claimed ref is a candidate". Added `unique_refs` and
+  `blobs_to_unlink`; `candidate_count` is unchanged. The non-dry-run report is
+  unchanged. `services.sweep_unclaimed(dry_run=True)` keeps `candidate_refs`
+  and adds `candidate_details`.
+
 ## [0.33.0] — 2026-12-16
 
 Minor (pre-1.0). No migration, no new setting, no API change

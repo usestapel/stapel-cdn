@@ -44,16 +44,75 @@ def test_probe_lists_the_unclaimed_and_not_the_held():
 
     later = _probe("--dry-run", "--as-of", "+49h", "--json")
     assert later["dry_run"] is True
-    assert later["candidates"] == [f"product/{loose.file_hash}"]
+    assert [c["ref"] for c in later["candidates"]] == [f"product/{loose.file_hash}"]
+    assert later["candidates"][0] == {
+        "ref": f"product/{loose.file_hash}",
+        "row_id": loose.pk,
+        "claimed_sibling": False,
+        "blob_would_unlink": True,
+    }
     assert later["candidate_count"] == 1
+    assert later["unique_refs"] == 1
+    assert later["blobs_to_unlink"] == 1
     assert Image.objects.count() == 2  # a probe deletes nothing
 
 
 def test_probe_sees_the_ref_that_no_claim_covers():
     image = _image()
-    assert _probe("--dry-run", "--as-of", "+49h", "--json")["candidates"] == [
-        f"product/{image.file_hash}"
-    ]
+    assert [
+        c["ref"] for c in _probe("--dry-run", "--as-of", "+49h", "--json")["candidates"]
+    ] == [f"product/{image.file_hash}"]
+
+
+def test_a_younger_owner_duplicate_of_a_claimed_ref_is_told_apart():
+    """Two rows, one ref: the claimed one is untouchable, the duplicate is a
+    candidate that must say a claimed sibling holds the bytes."""
+    from stapel_core.django.users.models import User
+
+    a = User.objects.create_user(username="a", email="a@x.example", password="x")
+    b = User.objects.create_user(username="b", email="b@x.example", password="x")
+    h = "cc" * 32
+    held = _image(h)
+    held.uploaded_by = a
+    held.save()
+    dup = Image.objects.create(
+        file_hash=h, original_filename="p.jpg", file_extension=".jpg",
+        type="product", original_width=1, original_height=1, original_size=1,
+        refs=[], uploaded_by=b,
+    )
+    sync_cdn_refs("shop", "product", 1, [], [f"product/{h}"])
+    held.refresh_from_db()
+    assert held.refs and not dup.refs
+
+    out = _probe("--dry-run", "--as-of", "+49h", "--json")
+    assert out["candidates"] == [{
+        "ref": f"product/{h}",
+        "row_id": dup.pk,
+        "claimed_sibling": True,
+        "blob_would_unlink": False,
+    }]
+    assert out["candidate_count"] == 1
+    assert out["unique_refs"] == 1
+    assert out["blobs_to_unlink"] == 0
+
+
+def test_two_unclaimed_duplicates_unlink_the_blob_once():
+    from stapel_core.django.users.models import User
+
+    a = User.objects.create_user(username="a", email="a@x.example", password="x")
+    b = User.objects.create_user(username="b", email="b@x.example", password="x")
+    h = "dd" * 32
+    for u in (a, b):
+        Image.objects.create(
+            file_hash=h, original_filename="p.jpg", file_extension=".jpg",
+            type="product", original_width=1, original_height=1, original_size=1,
+            refs=[], uploaded_by=u,
+        )
+    out = _probe("--dry-run", "--as-of", "+49h", "--json")
+    assert out["candidate_count"] == 2
+    assert out["unique_refs"] == 1
+    assert out["blobs_to_unlink"] == 1
+    assert all(c["blob_would_unlink"] and not c["claimed_sibling"] for c in out["candidates"])
 
 
 def test_json_without_dry_run_is_the_real_sweep_report():

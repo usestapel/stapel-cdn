@@ -99,6 +99,7 @@ from .dto import (
     FileUploadResponse as FileUploadResponseDTO,
 )
 from .metadata import DESCRIBE_MANY_LIMIT
+from .ownership import create_media
 from .models import (
     Audio,
     File,
@@ -382,7 +383,8 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
         # Dimensions are calculated in model.save() via pyvips
         # Variants will be automatically generated via post_save signal
         try:
-            image = Image.objects.create(
+            image = create_media(
+                Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     Image, "original_filename", uploaded_file.name
@@ -503,7 +505,8 @@ Enforced before the body is hashed; over it the answer is 413.
         # Create Video record
         # Variants will be automatically generated via post_save signal (TODO: implement)
         try:
-            video = Video.objects.create(
+            video = create_media(
+                Video,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     Video, "original_filename", uploaded_file.name
@@ -644,7 +647,8 @@ object; over them the answer is 403.
         # request thread turns every voice message into a synchronous
         # transcode, and the recording is usable without it.
         try:
-            audio = Audio.objects.create(
+            audio = create_media(
+                Audio,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     Audio, "original_filename", uploaded_file.name
@@ -929,7 +933,8 @@ Enforced before the body is hashed; over it the answer is 413.
         file_extension = os.path.splitext(uploaded_file.name)[1].lower()
 
         try:
-            image = Image.objects.create(
+            image = create_media(
+                Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     Image, "original_filename", uploaded_file.name
@@ -1043,7 +1048,8 @@ Enforced before the body is hashed; over it the answer is 413.
         file_extension = os.path.splitext(uploaded_file.name)[1].lower()
 
         try:
-            image = Image.objects.create(
+            image = create_media(
+                Image,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     Image, "original_filename", uploaded_file.name
@@ -1350,7 +1356,8 @@ class GenericFileUploadView(SerializerSeamMixin, APIView):
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
 
         try:
-            file_obj = File.objects.create(
+            file_obj = create_media(
+                File,
                 file_hash=file_hash,
                 original_filename=bounds.fit_filename(
                     File, "original_filename", uploaded_file.name

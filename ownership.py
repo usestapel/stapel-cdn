@@ -123,6 +123,38 @@ def shared_binary_exists(instance) -> bool:
     return siblings.exists()
 
 
+def lock_sibling_group(model, file_hash: str, type: str | None = None) -> list:
+    """Row-lock every row serving one content-addressed blob (Postgres).
+
+    Rows of one ``(model, type, file_hash)`` group share a single path on
+    disk and the storage overwrites in place, so "does another row still hold
+    these bytes?" is only a stable answer while nobody can add or remove a
+    sibling. The sweep's unlink and every upload that writes the group's blob
+    take this lock first, in primary-key order so two takers cannot deadlock.
+    Must run inside ``transaction.atomic()``; a no-op on SQLite, which
+    serialises writers anyway.
+    """
+    qs = model.objects.filter(file_hash=file_hash)
+    if type is not None:
+        qs = qs.filter(type=type)
+    return list(qs.select_for_update().order_by("pk"))
+
+
+def create_media(model, **fields):
+    """``model.objects.create(**fields)`` under the sibling-group lock.
+
+    The create-or-reuse path of every upload: the file write and the row
+    insert happen while the group is locked, so a sweep that is deciding
+    whether to unlink the shared blob either finishes first (the upload then
+    rewrites the bytes) or sees the new row and keeps the file.
+    """
+    from django.db import transaction
+
+    with transaction.atomic():
+        lock_sibling_group(model, fields["file_hash"], fields.get("type"))
+        return model.objects.create(**fields)
+
+
 def owner_usage(principal) -> tuple[int, int]:
     """``(objects, bytes)`` currently stored for ``principal`` across all media."""
     pk = owner_id(principal)

@@ -215,48 +215,65 @@ def _resolve_ref(ref: str):
     )
 
 
-def _destroy(row, counts: dict) -> None:
+def _destroy(row, counts: dict, *, recheck=None) -> bool:
     """Delete one row, unlinking its blob when nothing else holds those bytes.
 
     Same fail-closed rule as the account path: a blob that cannot be unlinked
     keeps its row, because the row is the only record of where the file is —
     deleting it would turn a failed erasure into personal data nobody can
     ever find again.
+
+    The whole decision runs under the sibling-group lock
+    (``ownership.lock_sibling_group``): an upload of the same bytes cannot
+    land between "no sibling holds this blob" and the unlink. ``recheck`` is a
+    ``Q`` the row must STILL satisfy once the lock is held (the sweep passes
+    "zero refs and past the cutoff"); a row that was claimed or removed in the
+    meantime is left alone and ``False`` is returned.
     """
+    from django.db import transaction
+
     from .gdpr import MediaErasureIncomplete
-    from .ownership import shared_binary_exists
+    from .ownership import lock_sibling_group, shared_binary_exists
     from .renditions import RenditionRemovalFailed, remove_derived
 
-    if not shared_binary_exists(row):
-        try:
-            row.original.delete(save=False)
-        except Exception as exc:
-            logger.error(
-                "erasure incomplete: could not unlink %s %s (%s) — the row is "
-                "kept so the file stays findable: %s",
-                type(row).__name__, row.pk, row.original.name, exc,
-            )
-            raise MediaErasureIncomplete(
-                f"{type(row).__name__} {row.pk} still holds its bytes on disk; "
-                f"its row was kept so the file remains findable. This subject "
-                f"is NOT erased."
-            ) from exc
-        counts["blobs_unlinked"] += 1
-        # Every derived file goes with the original: thumbnails, preview
-        # branches, clean copies, the poster (stapel_cdn.renditions).
-        try:
-            counts["renditions_removed"] += remove_derived(row)
-        except RenditionRemovalFailed as exc:
-            logger.error(
-                "erasure incomplete: %s — the row is kept so the files stay "
-                "findable", exc,
-            )
-            raise MediaErasureIncomplete(
-                f"{type(row).__name__} {row.pk} still has derived files on "
-                f"disk; its row was kept. This subject is NOT erased."
-            ) from exc
-    row.delete()
+    model = type(row)
+    with transaction.atomic():
+        lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
+        if recheck is not None:
+            row = model.objects.filter(pk=row.pk).filter(recheck).first()
+            if row is None:
+                return False
+        if not shared_binary_exists(row):
+            try:
+                row.original.delete(save=False)
+            except Exception as exc:
+                logger.error(
+                    "erasure incomplete: could not unlink %s %s (%s) — the row is "
+                    "kept so the file stays findable: %s",
+                    type(row).__name__, row.pk, row.original.name, exc,
+                )
+                raise MediaErasureIncomplete(
+                    f"{type(row).__name__} {row.pk} still holds its bytes on disk; "
+                    f"its row was kept so the file remains findable. This subject "
+                    f"is NOT erased."
+                ) from exc
+            counts["blobs_unlinked"] += 1
+            # Every derived file goes with the original: thumbnails, preview
+            # branches, clean copies, the poster (stapel_cdn.renditions).
+            try:
+                counts["renditions_removed"] += remove_derived(row)
+            except RenditionRemovalFailed as exc:
+                logger.error(
+                    "erasure incomplete: %s — the row is kept so the files stay "
+                    "findable", exc,
+                )
+                raise MediaErasureIncomplete(
+                    f"{type(row).__name__} {row.pk} still has derived files on "
+                    f"disk; its row was kept. This subject is NOT erased."
+                ) from exc
+        row.delete()
     counts["objects_removed"] += 1
+    return True
 
 
 __all__ = [
