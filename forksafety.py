@@ -21,8 +21,8 @@ unreadable ``/proc`` (a hardened container) is reported once, at
 
 Detection relies on libvips naming its pool threads ``libvips worker``
 (``comm`` is ``libvips worker``, truncated to 15 bytes by the kernel).
-Verified on libvips 8.14 (Debian bookworm), 8.15 (Ubuntu 24.04, the CI
-runner) and 8.16 (Debian trixie); see :data:`VERIFIED_LIBVIPS`.
+Verified on libvips 8.14 (Debian bookworm), 8.16 (Debian trixie) and 8.18
+(the CI runner's Ubuntu package); see :data:`VERIFIED_LIBVIPS`.
 
 A process that legitimately runs libvips and also forks (``os.fork``, a
 ``multiprocessing`` pool with the ``fork`` start method) pays for it: each
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 #: libvips names its pool threads "libvips worker" (comm, 15 chars max).
 THREAD_PREFIX = "libvips"
 #: libvips releases whose pool-thread name this module was checked against.
-VERIFIED_LIBVIPS = ("8.14", "8.15", "8.16")
+VERIFIED_LIBVIPS = ("8.14", "8.16", "8.18")
 #: Upper bound on how long a fork waits for idle libvips threads to retire.
 #: libvips 8.15-8.17 retire them about 15 s after the last operation.
 FORK_WAIT_S = 30.0

@@ -139,7 +139,7 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   the `fork` start method) waits up to `FORK_WAIT_S` on each fork within ~15 s of its
   last libvips call, with the same ERROR; use the `spawn`/`forkserver` start method
   there. Detection reads `/proc/self/task` and the `libvips worker` thread name
-  (verified on libvips 8.14, 8.15, 8.16: `forksafety.VERIFIED_LIBVIPS`); on Linux
+  (verified on libvips 8.14, 8.16, 8.18: `forksafety.VERIFIED_LIBVIPS`); on Linux
   with `/proc` unreadable, `install()` logs one WARNING that the hook is blind.
   **One in-process entry**: every libvips call in this package outside the sanitiser
   child goes through `decoders.vips()` / `decoders.guarded_pyvips`, which run the

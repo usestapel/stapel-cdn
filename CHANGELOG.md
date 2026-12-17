@@ -215,7 +215,7 @@ the upload field's description (`hif`). Pre-1.0 minor: behaviour changes, see
   `multiprocessing` pool with the `fork` start method) waits up to
   `forksafety.FORK_WAIT_S` per fork and is told to use `spawn`/`forkserver`.
   Thread detection (the `libvips worker` name in `/proc/self/task/*/comm`) is
-  stated as verified on libvips 8.14, 8.15 and 8.16
+  stated as verified on libvips 8.14, 8.16 and 8.18
   (`forksafety.VERIFIED_LIBVIPS`); on Linux with `/proc` unreadable,
   `install()` logs one WARNING that the hook is blind instead of doing nothing.
 - The ERROR logged when an image cannot be queued named a
