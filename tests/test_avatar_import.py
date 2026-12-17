@@ -262,8 +262,11 @@ class TestImportDeadline:
         assert Image.objects.count() == 0
 
     def test_the_sanitiser_gets_what_is_left_of_the_deadline(self, monkeypatch, settings):
+        # Wide margins: a 3 s deadline once ran out under load before the
+        # child answered. The timeout must still be the deadline's remainder,
+        # not SANITIZE_TIMEOUT_S.
         settings.STAPEL_CDN = {
-            **settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 3.0, "SANITIZE_TIMEOUT_S": 20,
+            **settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 30.0, "SANITIZE_TIMEOUT_S": 120,
             "IMPORT_SANITIZE_QUEUE_WAIT_S": 1,
         }
         _serve(monkeypatch, {(PROVIDER, "/a"): _Response(200, {"Content-Type": "image/png"}, _image("PNG"))})
@@ -276,7 +279,7 @@ class TestImportDeadline:
 
         monkeypatch.setattr(geostrip, "_run_worker", spy)
         assert _profiles_handler(f"https://{PROVIDER}/a")
-        assert 0 < seen["timeout"] <= 3.0 and seen["queue_wait"] <= 1
+        assert 0 < seen["timeout"] <= 30.0 and seen["queue_wait"] <= 1
 
     def test_a_sanitiser_timeout_past_the_deadline_is_named_so(self, monkeypatch, settings, caplog):
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "IMPORT_DEADLINE_S": 0.3}
@@ -284,7 +287,7 @@ class TestImportDeadline:
 
         def slow(*a, **k):
             time.sleep(0.4)
-            raise geostrip.LocationStripRefused("time budget of 0.3s exceeded")
+            raise geostrip.LocationStripInterrupted("time budget of 0.3s exceeded")
 
         monkeypatch.setattr(geostrip, "_run_worker", slow)
         with caplog.at_level(logging.WARNING):

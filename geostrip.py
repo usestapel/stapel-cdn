@@ -11,7 +11,8 @@ Output format per input format (decided from the bytes, never the filename):
 
 * JPEG -> JPEG, quality 95 (one generation of loss)
 * PNG  -> PNG (lossless)
-* WebP -> WebP, lossless when the source is, else quality 95
+* WebP -> WebP, lossless when the source is (lossy when only that fits the
+  stored-size budget), else quality 95
 * GIF  -> GIF with all frames when this libvips can write GIF, else a PNG of
   the first frame
 * HEIC / HEIF / AVIF -> JPEG, quality 95 (alpha flattened on white); not every
@@ -338,12 +339,13 @@ def sanitize_image(
     * larger than ``MAX_STORED_PIXELS`` -> downscaled (orientation first);
     * over the stored-size budget (``MAX_STORED_IMAGE_SIZE``) -> lossy stills
       (JPEG, HEIC/AVIF -> JPEG, lossy WebP) step through
-      ``_sanitize_worker.QUALITY_LADDER``; lossless stills (PNG, lossless
-      WebP) are re-encoded at maximum compression; then a still is downscaled
-      in at most ``MAX_DOWNSCALE_STEPS`` steps;
-    * animated images are never resized: an animated lossy WebP steps through
-      the quality ladder, an animated lossless WebP the default and the
-      maximum-compression encode, an animated GIF one encode;
+      ``_sanitize_worker.QUALITY_LADDER``; a lossless PNG is re-encoded at
+      maximum compression; a lossless WebP gets maximum compression and then
+      the quality ladder (lossy); then a still is downscaled in at most
+      ``MAX_DOWNSCALE_STEPS`` steps;
+    * animated images are never resized: an animated WebP steps through the
+      encodes above (lossless first when every frame is), an animated GIF
+      gets one encode;
     * the loop stops at 60 % of the time budget.
 
     Whatever is still over the budget after that is refused

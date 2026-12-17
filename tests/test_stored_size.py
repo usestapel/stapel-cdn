@@ -263,6 +263,31 @@ class TestAnimatedAndLossless:
         assert {(a["w"], a["h"]) for a in out.report["attempts"]} == {(160, 120)}  # frames never resized
         assert pyvips.Image.new_from_buffer(out.data, "").get("n-pages") == 4
 
+    def test_an_animated_lossless_webp_falls_back_to_the_quality_ladder(self, settings):
+        data = _animated_webp(lossless=True)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": 10 * MiB}
+        lossless = sanitize_image(data)
+        assert [a.get("q") for a in lossless.report["attempts"]] == [None]
+        smallest = min(a["bytes"] for a in sanitize_image(data).report["attempts"])
+        # Just under every lossless encode: 0.34.0 stored such a file as
+        # quality 95; lossless alone would answer 413.
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": smallest - 1}
+        out = sanitize_image(data)
+        qualities = [a.get("q") for a in out.report["attempts"]]
+        assert qualities[:2] == [None, None] and qualities[2] == 95
+        assert len(out.data) < smallest
+        assert {(a["w"], a["h"]) for a in out.report["attempts"]} == {(160, 120)}  # frames never resized
+        assert pyvips.Image.new_from_buffer(out.data, "").get("n-pages") == 4
+
+    def test_a_still_lossless_webp_tries_lossy_before_it_is_downscaled(self, settings):
+        noise = pyvips.Image.gaussnoise(400, 300, sigma=40, mean=128).cast("uchar")
+        data = noise.bandjoin([noise, noise]).copy(interpretation="srgb").webpsave_buffer(lossless=True)
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": len(data) // 2}
+        out = sanitize_image(data)
+        attempts = out.report["attempts"]
+        assert [a.get("q") for a in attempts][:3] == [None, None, 95]
+        assert (attempts[2]["w"], attempts[2]["h"]) == (400, 300)
+
     def test_an_animated_gif_over_the_budget_is_refused_after_one_encode(self, settings, caplog):
         frames = [PILImage.effect_noise((120, 90), 60 + 10 * i).convert("P") for i in range(4)]
         buf = io.BytesIO()
@@ -333,3 +358,20 @@ class TestRefusalLogs:
         (line,) = [r.getMessage() for r in caplog.records if r.name.startswith("stapel_cdn")]
         assert "\n" not in line and "\x1b" not in line
         assert "'.ex\\ne\\x1b[31m'" in line
+
+
+class TestOptimisedPngAtTheCap:
+    def test_a_png_libvips_cannot_match_is_downscaled_not_refused(self, settings):
+        # An optimised palette PNG exactly at the cap: libvips writes it as RGB,
+        # larger at every compression, so the still is downscaled to fit.
+        # Refused (413) only if the time budget runs out first.
+        im = PILImage.effect_noise((1200, 900), 80).convert("RGB").quantize(64)
+        buf = io.BytesIO()
+        im.save(buf, "PNG", optimize=True)
+        png = buf.getvalue()
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "MAX_STORED_IMAGE_SIZE": len(png)}
+        out = sanitize_image(png)
+        attempts = out.report["attempts"]
+        assert attempts[0]["bytes"] > len(png) and attempts[1]["max_compression"] is True
+        assert out.report["downscaled"] is True and out.width < 1200
+        assert len(out.data) <= len(png)

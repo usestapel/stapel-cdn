@@ -434,13 +434,19 @@ def encode_steps(kind, data):
     """The encodes tried, in order, while the result is over the budget.
 
     Lossy (JPEG, HEIF -> JPEG, lossy WebP still or animated): the quality
-    ladder. Lossless PNG / WebP: the default encode, then the maximum
-    compression of the same pixels. GIF: one encode (palette, no knob).
+    ladder. Lossless PNG: the default encode, then the maximum compression of
+    the same pixels. Lossless WebP (still or animated): the same two, then the
+    lossy quality ladder, so a file that fit as quality 95 before lossless
+    WebP was recognised still fits. GIF: one encode (palette, no knob).
     """
+    lossy = [{"q": q, "max": False} for q in QUALITY_LADDER]
     if kind in ("jpeg", "heif") or (kind == "webp" and not webp_lossless(data)):
-        return [{"q": q, "max": False} for q in QUALITY_LADDER]
-    if kind in ("png", "webp"):
-        return [{"q": None, "max": False}, {"q": None, "max": True}]
+        return lossy
+    lossless = [{"q": None, "max": False}, {"q": None, "max": True}]
+    if kind == "webp":
+        return lossless + lossy
+    if kind == "png":
+        return lossless
     return [{"q": None, "max": False}]
 
 
