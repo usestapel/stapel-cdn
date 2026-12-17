@@ -2,6 +2,17 @@
 
 ## [Unreleased] — target 0.35.0
 
+**Behaviour change: stored originals are downscaled to 24 MP by default.** An
+upload larger than `MAX_STORED_PIXELS` (default `24_000_000`, i.e. 6000x4000)
+is stored downscaled, and the row's `original_width` / `original_height` /
+`original_size` report the stored, smaller file — a 48 MP phone photo is kept
+at about 24 MP. The bytes of the upload are not kept anywhere. Set
+`MAX_STORED_PIXELS=0` (env or `STAPEL_CDN`) to keep full resolution;
+`MAX_STORED_IMAGE_SIZE` (default `MAX_IMAGE_SIZE`) can still shrink an image
+that does not fit it (see *Changed*). Already stored originals are not
+touched by the upgrade, and `cdn_strip_location_metadata` keeps their
+resolution unless asked otherwise.
+
 Minor. **Migration `0012_image_source_metadata`** (expand-only: two nullable
 JSON columns and one Meta permission; an INSERT from 0.34 omits the columns
 and gets NULL, so it is safe for a rolling deploy). New dependency `pydantic>=2.6,<3`
@@ -14,17 +25,6 @@ and gets NULL, so it is safe for a rolling deploy). New dependency `pydantic>=2.
 (`docs/errors.json`, `docs/schema.v2.json`); `docs/schema.json` changes only in
 the upload field's description (`hif`). Pre-1.0 minor: behaviour changes, see
 *Changed*.
-
-**Behaviour change: stored originals are downscaled to 24 MP by default.** An
-upload larger than `MAX_STORED_PIXELS` (default `24_000_000`, i.e. 6000x4000)
-is stored downscaled, and the row's `original_width` / `original_height` /
-`original_size` report the stored, smaller file — a 48 MP phone photo is kept
-at about 24 MP. The bytes of the upload are not kept anywhere. Set
-`MAX_STORED_PIXELS=0` (env or `STAPEL_CDN`) to keep full resolution;
-`MAX_STORED_IMAGE_SIZE` (default `MAX_IMAGE_SIZE`) can still shrink an image
-that does not fit it (see *Changed*). Already stored originals are not
-touched by the upgrade, and `cdn_strip_location_metadata` keeps their
-resolution unless asked otherwise.
 
 ### Added — the original metadata of an upload, for operators only
 
@@ -76,6 +76,16 @@ resolution unless asked otherwise.
   service-pool object, an imported avatar, a row whose owner was erased)
   keeps at most the `import` provenance block (`source_metadata.for_row`, in
   `Image.save`).
+- **Deleting a user directly clears it first.** `Image.uploaded_by` is
+  `SET_NULL`, and deleting a user outside the GDPR protocol (admin "delete
+  user", `user.delete()`, a queryset `delete()`) bypasses the providers: the
+  row survived ownerless with its full EXIF/GPS, out of reach of any later
+  erasure. A `pre_delete` receiver on the user model and its proxies
+  (`erasure.clear_private_fields_on_user_delete`, connected per class so other
+  models keep fast deletes) clears every `PRIVATE_FIELDS` column on that
+  user's media rows (all four media models are walked) inside the delete's
+  transaction. Not covered: raw SQL and `QuerySet._raw_delete()`, which send
+  no signal; call `erasure.clear_private_fields_of_owner(user_id)` first.
 - **Retention / GDPR.** Kept while the image exists by default;
   `SOURCE_METADATA_RETENTION_DAYS` (default `None`) clears it on rows older
   than that many days — `tasks.purge_source_metadata` (a beat entry from
@@ -124,10 +134,11 @@ resolution unless asked otherwise.
   `None` = `MAX_IMAGE_SIZE`): lossy stills (JPEG, HEIC/AVIF -> JPEG, lossy
   WebP) step quality 95 -> 90 -> 85 -> 80, lossless stills (PNG, lossless
   WebP) are re-encoded at maximum compression (zlib 9 with every PNG row
-  filter / WebP effort 6); then a still is downscaled in at most 3 steps.
+  filter / WebP effort 6), a lossless WebP then steps down the lossy ladder
+  (see below); then a still is downscaled in at most 3 steps.
   Animated images are never resized: an animated lossy WebP steps through the
   quality ladder, an animated lossless WebP gets the maximum-compression
-  encode, an animated GIF one encode. The loop stops at 60 % of
+  encode and then the ladder, an animated GIF one encode. The loop stops at 60 % of
   `SANITIZE_TIMEOUT_S`. `413 error.413.file_too_large` is answered for what is
   still over the budget after that — an animated GIF or WebP too large for it
   even at quality 80 / maximum compression, a still that three downscale
@@ -161,6 +172,55 @@ resolution unless asked otherwise.
   past it the code is `deadline_exceeded`. New `fetch.fetch_image()` returns
   the bytes with content type and hosts (`fetch_image_bytes` unchanged) and
   takes an optional `deadline`.
+- **Lossless WebP falls back to the quality ladder.** A lossless WebP (still
+  or every frame of an animation) is re-encoded lossless, then at maximum
+  compression, and when both are over `MAX_STORED_IMAGE_SIZE` it steps down
+  the lossy ladder (95 -> 90 -> 85 -> 80) before a still is downscaled or an
+  animation is refused. Without this, a near-cap animated lossless WebP that
+  0.34 stored as lossy quality 95 would have answered 413.
+- **An already-optimised PNG at the cap is downscaled, not refused.** libvips
+  re-encodes it larger (a palette PNG becomes RGB, an external optimiser's
+  gains are lost), at default and at maximum compression, so the stored
+  original is a downscaled PNG (`reencode_report.downscaled`). It answers
+  `413` only when the time budget (60 % of `SANITIZE_TIMEOUT_S`) runs out
+  before a downscale fits; that case is kept and logged with every attempt.
+- **A sanitiser stopped by the time budget or killed by SIGKILL answers 503,
+  not 400.** 0.34.1 answered `400 error.400.image_not_sanitizable` ("re-export
+  the file") for a child that hit `SANITIZE_TIMEOUT_S` or was killed by the
+  kernel OOM killer; both are capacity, not the file. They now raise
+  `geostrip.LocationStripInterrupted` (a `LocationStripUnavailable`), logged
+  at WARNING, answered `503 error.503.image_decoder_unavailable` with
+  `Retry-After: 5` (`cdn.import_from_url`: `image_decoder_unavailable`, or
+  `deadline_exceeded` past the import deadline). SIGSEGV, SIGABRT and SIGBUS
+  still blame the file (libvips failing on damaged input).
+- **Worker exit codes are one table.** `_sanitize_worker.EXIT_CODES` /
+  `geostrip.EXIT_MEANINGS`: 0 ok, 3 refused, 4 no image stack (0.34.1's
+  meaning, unchanged), 5 over the pixel cap (`LocationStripTooManyPixels`).
+  `tests/test_strip_location.py` pins the table and the uniqueness of every
+  `EXIT_*` constant, so a new code cannot reuse a number.
+- **Every in-process libvips call passes the after-fork guard.** 0.34.1 guarded
+  the variant pipelines only; the video poster (`_write_poster`), the inline
+  preview encode, the import-from-URL decode, `decode_dimensions` (upload
+  validation, `Image.save`) and the header read in `process_image_async` ran
+  libvips unguarded and could still hang in a child forked with live libvips
+  threads. One entry now: `decoders.vips()` / `decoders.guarded_pyvips` run
+  `forksafety.ensure_usable()` before libvips is touched;
+  `tests/test_libvips_entry_points.py` enumerates the package source and
+  fails when any other module imports pyvips. In such a child an upload
+  answers `503 error.503.image_decoder_unavailable`, `cdn.import_from_url`
+  `image_decoder_unavailable`, `Image.save` and `process_image_async` raise
+  (no 1x1 placeholder, no queued variants).
+- **Fork-hook messages.** The ERROR no longer assumes host code ran libvips at
+  import: a process that legitimately runs libvips and forks (`os.fork`, a
+  `multiprocessing` pool with the `fork` start method) waits up to
+  `forksafety.FORK_WAIT_S` per fork and is told to use `spawn`/`forkserver`.
+  Thread detection (the `libvips worker` name in `/proc/self/task/*/comm`) is
+  stated as verified on libvips 8.14, 8.15 and 8.16
+  (`forksafety.VERIFIED_LIBVIPS`); on Linux with `/proc` unreadable,
+  `install()` logs one WARNING that the hook is blind instead of doing nothing.
+- The ERROR logged when an image cannot be queued named a
+  `manage.py retry_unprocessed` command that does not exist; it now names the
+  `tasks.retry_unprocessed` beat entry and `manage.py regenerate_media --ids <id>`.
 - A malformed answer from the sanitiser child (missing or bad `ext`/`w`/`h`)
   is a refusal (`error.400.image_not_sanitizable`), not a 500.
 - The admin's change form and changelist are rendered while the viewing
