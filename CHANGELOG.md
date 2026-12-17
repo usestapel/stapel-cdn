@@ -1,8 +1,18 @@
 # Changelog
 
-## [0.34.1] — unreleased
+## [0.34.1] - 2026-12-17
 
-Patch. No migration, no new setting, no new error key. Two 0.34.0 defects.
+Patch. No migration, no new setting, no new HTTP error key
+(`error.503.image_decoder_unavailable` is already in 0.34.0's `docs/errors.json`).
+One new result code: `cdn.import_from_url` can now return
+`image_decoder_unavailable` (see below). Two 0.34.0 defects.
+
+**Operators still on 0.34.0 (workaround until you upgrade).** Set
+`CELERY_SKIP_CHECKS=1` in the Celery worker's own environment (not only the
+web service's) and verify it there, for example with `env` inside the worker
+container; that stops Celery running the system checks in the prefork parent.
+Switching to `--pool=threads` also avoids the fork, but it does not enforce
+hard task time limits.
 
 **Operators: after upgrading, restart every Celery worker.** Tasks that hung
 under 0.34.0 never finish by themselves: restart the worker (a hung child does
