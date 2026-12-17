@@ -59,7 +59,7 @@ from urllib.parse import urljoin, urlsplit
 
 from django.core.files.base import ContentFile
 
-from . import decoders
+from . import decoders, forksafety
 from .conf import cdn_settings
 
 logger = logging.getLogger(__name__)
@@ -393,6 +393,9 @@ def detect_image_extension(data: bytes) -> str:
         ) from exc
     except decoders.ImageTooManyPixels as exc:
         raise ImageImportError("image_too_many_pixels", exc.messages[0]) from exc
+    except forksafety.LibvipsUnusableAfterFork as exc:
+        # This process cannot run libvips; the payload was never judged.
+        raise ImageImportError("image_decoder_unavailable", str(exc)) from exc
     except Exception as exc:
         raise ImageImportError(
             "not_an_image", f"payload is not a decodable image: {exc}"

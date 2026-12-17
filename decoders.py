@@ -177,6 +177,43 @@ def _pyvips():
     return pyvips or None
 
 
+def vips():
+    """The pyvips module for in-process libvips work, or ``None`` without a decoder.
+
+    The one in-process entry to libvips in this package (the sanitiser child
+    imports pyvips itself). It runs :func:`forksafety.ensure_usable` first, so
+    a process forked while its parent held live libvips threads refuses with
+    :class:`forksafety.LibvipsUnusableAfterFork` instead of hanging on its
+    first threaded call. ``tests/test_fork_safety.py`` fails when any other
+    module imports pyvips.
+    """
+    module = _pyvips()
+    if module is not None:
+        from . import forksafety
+
+        forksafety.ensure_usable()
+    return module
+
+
+class _GuardedVips:
+    """``pyvips`` for module-level use: each attribute read goes through
+    :func:`vips` (the after-fork guard). Raises ``ImportError`` without pyvips."""
+
+    def __getattr__(self, name):
+        module = vips()
+        if module is None:
+            raise ImportError("pyvips/libvips is not importable in this interpreter")
+        return getattr(module, name)
+
+    def __repr__(self):
+        return "<pyvips behind stapel_cdn.forksafety>"
+
+
+#: ``from .decoders import guarded_pyvips as pyvips`` in modules that call
+#: libvips throughout (``services``, ``watermarks``).
+guarded_pyvips = _GuardedVips()
+
+
 def available() -> bool:
     """Whether this deployment has an image decoder at all."""
     return _pyvips() is not None
@@ -301,7 +338,7 @@ def decode_dimensions(file, extension: str, verify: bool = False) -> tuple[int, 
     bytes are genuinely not a decodable image. The file is never closed — callers
     keep using it for hashing and storage — only rewound.
     """
-    pyvips = _pyvips()
+    pyvips = vips()
     if pyvips is None:
         return None
 
@@ -346,6 +383,8 @@ __all__ = [
     "VIPS_LOADERS",
     "available",
     "decode_dimensions",
+    "guarded_pyvips",
+    "vips",
     "loadable_extensions",
     "sniff",
     "undecodable_allowed_extensions",

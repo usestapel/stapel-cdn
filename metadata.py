@@ -170,11 +170,9 @@ def encode_preview(
             return uri, ""
         # Fall through: re-encode from pixels if we can, else refuse.
 
-    try:
-        import pyvips
-    except ImportError:
-        pyvips = None
+    from . import decoders
 
+    pyvips = decoders.vips()  # the after-fork guard runs here
     if pyvips is None:
         # No decoder at all. Raw PNG straight from ffmpeg is still a usable
         # preview if it happens to fit — a named downgrade (PNG, not WebP),

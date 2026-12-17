@@ -36,12 +36,8 @@ import logging
 import os
 import threading
 
-try:
-    import pyvips
-except ImportError:  # pragma: no cover
-    pyvips = None  # type: ignore[assignment]
-
 from .conf import cdn_settings
+from .decoders import guarded_pyvips as pyvips  # every libvips call passes the after-fork guard
 
 logger = logging.getLogger(__name__)
 

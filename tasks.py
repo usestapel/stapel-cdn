@@ -211,9 +211,9 @@ def generate_previews(image_id: int, watermark: bool = True):
 @background_task()
 def process_image_async(image_id: int):
     """Schedule both thumbnail and preview generation."""
+    from . import decoders, forksafety
     from .models import Image
     from datetime import datetime
-    import pyvips
 
     # Initialize processing log and update dimensions if needed
     try:
@@ -222,6 +222,9 @@ def process_image_async(image_id: int):
 
         # Update dimensions if not set (1x1 means not yet read)
         if image.original_width <= 1 or image.original_height <= 1:
+            pyvips = decoders.vips()
+            if pyvips is None:
+                raise ImportError("pyvips/libvips is not importable in this interpreter")
             img = pyvips.Image.new_from_file(image.original.path, access='sequential')
             image.original_width = img.width
             image.original_height = img.height
@@ -231,6 +234,8 @@ def process_image_async(image_id: int):
     except Image.DoesNotExist:
         logger.error(f"Image {image_id} not found")
         return
+    except forksafety.LibvipsUnusableAfterFork:
+        raise  # this worker cannot run libvips: fail the task, do not queue more
     except Exception as e:
         logger.error(f"Error updating image dimensions: {e}")
 
@@ -356,7 +361,7 @@ def purge_source_metadata():
     (the command ``cdn_purge_source_metadata`` wraps the same function); a
     no-op while the setting is unset. Scheduled by ``get_cdn_beat_schedule()``
     on ``STAPEL_CDN["SOURCE_METADATA_PURGE_SCHEDULE"]`` once retention is set
-    (``checks.W020`` warns when this process runs beat without the entry).
+    (``checks.W021`` warns when this process runs beat without the entry).
     """
     from .source_metadata import purge_expired_source_metadata
 

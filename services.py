@@ -12,10 +12,7 @@ import time
 from datetime import datetime
 from typing import List
 
-try:
-    import pyvips
-except ImportError:  # pragma: no cover
-    pyvips = None  # type: ignore[assignment]
+from .decoders import guarded_pyvips as pyvips  # every libvips call passes the after-fork guard
 
 from django.db import transaction
 from django.utils import timezone
@@ -612,13 +609,12 @@ class VideoProcessingService:
         """
         from .metadata import REASON_DECODER_MISSING, encode_preview
 
-        # Imported here, not read off the module global, so "this deployment
-        # has no decoder" is evaluated at call time — the same way
-        # ``decoders``/``encode_preview`` evaluate it.
-        try:
-            import pyvips  # noqa: F811 - deliberate call-time probe
-        except ImportError:
-            pyvips = None
+        # Asked at call time, so "this deployment has no decoder" is evaluated
+        # the same way ``decoders``/``encode_preview`` evaluate it; raises
+        # LibvipsUnusableAfterFork in a child forked with live libvips threads.
+        from . import decoders
+
+        pyvips = decoders.vips()  # noqa: F811
 
         if pyvips is None:
             # No libvips: the poster frame cannot be re-encoded to WebP at

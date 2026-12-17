@@ -14,7 +14,7 @@ from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.utils import timezone
 
-from . import bounds, decoders, renditions
+from . import bounds, decoders, forksafety, renditions
 from .conf import DEFAULT_VARIANT_SIZES, cdn_settings
 from .storage import cdn_storage
 
@@ -474,6 +474,8 @@ class Image(models.Model):
                 )[1].lower()
                 try:
                     dimensions = decoders.decode_dimensions(self.original, extension)
+                except forksafety.LibvipsUnusableAfterFork:
+                    raise  # a broken worker, not an unreadable file: no 1x1 placeholder
                 except Exception as exc:
                     logger.error(
                         "libvips failed to read dimensions for image %r "
@@ -1127,7 +1129,7 @@ def generate_image_variants_on_save(sender, instance, created, **kwargs):
     Async only: falling back to synchronous processing would run the full
     pyvips pipeline inside the upload request whenever the broker is down —
     a trivial CPU DoS. Unprocessed images are picked up later by the
-    ``retry_unprocessed`` management command.
+    ``tasks.retry_unprocessed`` beat task (or ``manage.py regenerate_media``).
     """
     if created and instance.original and not instance.is_processed:
         # After commit: the upload runs inside the sibling-group lock's
@@ -1144,8 +1146,10 @@ def generate_image_variants_on_save(sender, instance, created, **kwargs):
                 logger = logging.getLogger(__name__)
                 logger.error(
                     "Could not enqueue processing for image %s (broker down?): %s. "
-                    "Run `manage.py retry_unprocessed` to pick it up.",
-                    instance.id, e,
+                    "The stapel_cdn.tasks.retry_unprocessed beat entry "
+                    "(get_cdn_beat_schedule) picks it up once the broker is back; "
+                    "`manage.py regenerate_media --ids %s` does it now.",
+                    instance.id, e, instance.id,
                 )
 
         transaction.on_commit(_enqueue)

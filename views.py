@@ -102,6 +102,7 @@ from .dto import (
     FileUploadResponse as FileUploadResponseDTO,
 )
 from .metadata import DESCRIBE_MANY_LIMIT
+from .forksafety import LibvipsUnusableAfterFork
 from .geostrip import (
     LocationStripBusy,
     LocationStripInterrupted,
@@ -189,6 +190,15 @@ def _validate_image_upload(uploaded_file):
 
     try:
         validate_image_file(uploaded_file)
+    except LibvipsUnusableAfterFork as exc:
+        # This worker process cannot run libvips (forksafety): the operator's
+        # problem, never the uploader's file.
+        logger.error("image upload refused with 503: %s", exc)
+        return StapelErrorResponse(
+            503,
+            ERR_503_IMAGE_DECODER_UNAVAILABLE,
+            {"extension": os.path.splitext(uploaded_file.name)[1].lower() or "image"},
+        )
     except ImageDecoderUnavailable as exc:
         # NOT the caller's fault, so not a 4xx and not "invalid format": this
         # deployment advertises an extension it has no decoder for. Logged at
