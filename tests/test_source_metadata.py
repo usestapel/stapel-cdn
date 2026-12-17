@@ -558,6 +558,72 @@ class TestErasure:
         erasure.erase("file", f"avatar/{image.file_hash}")
         assert not Image.objects.filter(file_hash=image.file_hash).exists()
 
+    # A user deleted outside the GDPR protocol: uploaded_by is SET_NULL, so
+    # without the pre_delete receiver the row would keep the GPS with no owner
+    # for any later erasure to find.
+
+    def test_deleting_a_user_directly_clears_private_fields_first(self):
+        user, other = _user("direct"), _user("bystander")
+        mine = _make(jpeg_with_gps(size=(32, 24)), "m.jpg", user=user)
+        theirs = _make(jpeg_with_gps(size=(40, 30)), "t.jpg", user=other)
+        assert mine.source_metadata and theirs.source_metadata
+
+        user.delete()
+
+        mine.refresh_from_db()
+        assert mine.uploaded_by_id is None
+        assert mine.source_metadata is None
+        assert mine.reencode_report is not None  # not personal data, kept
+        theirs.refresh_from_db()
+        assert theirs.source_metadata is not None
+
+    def test_a_queryset_delete_sends_pre_delete_per_user_and_clears_each(self):
+        from django.db.models.signals import pre_delete
+        from stapel_core.django.users.models import User
+
+        a, b, keep = _user("bulk-a"), _user("bulk-b"), _user("bulk-keep")
+        rows = [_make(jpeg_with_gps(size=(32 + i, 24)), f"{i}.jpg", user=u) for i, u in enumerate((a, b, keep))]
+        seen = []
+
+        def spy(sender, instance, **kwargs):
+            seen.append(instance.pk)
+
+        pre_delete.connect(spy, sender=User, dispatch_uid="test-spy")
+        try:
+            User.objects.filter(pk__in=[a.pk, b.pk]).delete()
+        finally:
+            pre_delete.disconnect(sender=User, dispatch_uid="test-spy")
+
+        assert sorted(seen) == sorted([a.pk, b.pk])  # Django sends it per object
+        for row in rows:
+            row.refresh_from_db()
+        assert [r.source_metadata is None for r in rows] == [True, True, False]
+
+    def test_every_media_model_with_private_fields_is_cleared(self):
+        from stapel_cdn import erasure
+
+        with_private = [m for m in erasure.media_models() if getattr(m, "PRIVATE_FIELDS", ())]
+        assert Image in with_private
+        user = _user("helper")
+        image = _make(jpeg_with_gps(size=(32, 24)), user=user)
+        assert erasure.clear_private_fields_of_owner(user.pk) == 1
+        image.refresh_from_db()
+        assert image.source_metadata is None and image.uploaded_by_id == user.pk
+        assert erasure.clear_private_fields_of_owner(user.pk) == 0  # idempotent
+
+    def test_the_receiver_is_per_user_class_never_global(self):
+        # A sender=None pre_delete receiver would disable fast deletes for
+        # every model of the host.
+        from django.contrib.auth import get_user_model
+        from django.db.models.signals import pre_delete
+
+        keys = [
+            key for key, *_ in pre_delete.receivers
+            if isinstance(key[0], str) and key[0].startswith("stapel_cdn.clear_private_fields")
+        ]
+        assert keys
+        assert {sender_id for _, sender_id in keys} == {id(get_user_model())}
+
     def test_the_subjects_export_carries_it(self, tmp_path):
         from stapel_cdn.gdpr import CDNGDPRProvider
 

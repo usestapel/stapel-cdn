@@ -64,6 +64,26 @@ class CdnConfig(AppConfig):
 
         register_gdpr_owner(OWNER, SUBJECT_TYPES, erase)
 
+        # A user deleted outside the GDPR protocol (admin, shell, queryset
+        # delete): media rows survive ownerless (SET_NULL), so their private
+        # fields go first. Connected per user class (the model and its
+        # proxies, which send their own class), never sender=None: a global
+        # pre_delete receiver would turn off fast deletes for every model.
+        from django.apps import apps as django_apps
+        from django.contrib.auth import get_user_model
+        from django.db.models.signals import pre_delete
+
+        from .erasure import clear_private_fields_on_user_delete
+
+        user_model = get_user_model()._meta.concrete_model
+        for model in django_apps.get_models():
+            if model._meta.concrete_model is user_model:
+                pre_delete.connect(
+                    clear_private_fields_on_user_delete,
+                    sender=model,
+                    dispatch_uid=f"stapel_cdn.clear_private_fields:{model._meta.label}",
+                )
+
         # comm Function providers (cdn.media_exists, cdn.describe,
         # cdn.describe_many, cdn.ownership, cdn.import_from_url, cdn.refs_sync).
         # Idempotent even if ready() runs more than once: the module import

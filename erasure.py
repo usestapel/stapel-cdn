@@ -176,6 +176,44 @@ def media_models() -> tuple:
     return (Image, Video, File, Audio)
 
 
+def clear_private_fields_of_owner(user_id) -> int:
+    """Clear every ``PRIVATE_FIELDS`` column on the media ``user_id`` uploaded.
+
+    Rows that keep a file after their owner is gone (``uploaded_by`` is
+    ``SET_NULL``) must not keep what the file carried about that owner: once
+    the link is cut no later erasure can find them. One ``UPDATE`` per field
+    and model, no ``save()``; returns the number of rows changed.
+    """
+    cleared = 0
+    for model in media_models():
+        for field in getattr(model, "PRIVATE_FIELDS", ()):
+            cleared += model.objects.filter(
+                uploaded_by_id=user_id, **{f"{field}__isnull": False}
+            ).update(**{field: None})
+    return cleared
+
+
+def clear_private_fields_on_user_delete(sender, instance, **kwargs) -> None:
+    """``pre_delete`` receiver for the user model (connected in ``apps.ready``).
+
+    Deleting a user directly (admin "delete user", ``user.delete()``, a
+    queryset ``delete()``) bypasses the GDPR providers; ``SET_NULL`` then
+    leaves the rows ownerless with their private fields intact. Runs inside
+    the delete's transaction, before Django nulls ``uploaded_by``. A raw SQL
+    delete or ``QuerySet._raw_delete`` sends no signal and is not covered.
+    """
+    from django.contrib.auth import get_user_model
+
+    if not isinstance(instance, get_user_model()._meta.concrete_model) or instance.pk is None:
+        return
+    cleared = clear_private_fields_of_owner(instance.pk)
+    if cleared:
+        logger.info(
+            "user %s deleted directly: cleared private fields on %d media row(s)",
+            instance.pk, cleared,
+        )
+
+
 def _matches(ref_key: str, entity_type: str, entity_id: str) -> bool:
     """Whether a ``<service>/<entity_type>/<entity_id>`` key names this
     entity. The service segment is deliberately not constrained: two modules
