@@ -24,7 +24,7 @@ from stapel_core.signals import media_processed
 from .conf import cdn_settings
 from .metadata import DESCRIBE_MANY_LIMIT
 from .metadata import build_render_metadata as build_render_metadata  # re-export
-from . import renditions
+from . import forksafety, renditions
 from .metadata import encode_preview, preview_budget
 from .protected import clean_rel_path
 
@@ -227,6 +227,7 @@ class ImageProcessingService:
         avatar/grid slot is never upscaled regardless of orientation.
         Uses embedded thumbnail or shrink-on-load. Returns log string.
         """
+        forksafety.ensure_usable()
         log_lines = []
         log_lines.append(
             f"[{datetime.now().isoformat()}] Starting thumbnail generation"
@@ -346,6 +347,7 @@ class ImageProcessingService:
         whose native side is already <= T is saved as-is under the tier name.
         Returns log string.
         """
+        forksafety.ensure_usable()
         log_lines = []
         log_lines.append(f"[{datetime.now().isoformat()}] Starting preview generation")
 
@@ -455,6 +457,7 @@ class ImageProcessingService:
         Process an image - extract metadata and generate all variants.
         Returns combined log string.
         """
+        forksafety.ensure_usable()
         log_lines = []
         log_lines.append(f"=== Processing {image_model.file_hash[:8]} ===")
 

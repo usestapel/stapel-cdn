@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.34.1] — unreleased
+
+Patch. No migration, no new setting, no new error key. Two 0.34.0 defects.
+
+**Operators: after upgrading, restart every Celery worker.** Tasks that hung
+under 0.34.0 never finish by themselves: restart the worker (a hung child does
+not exit on a warm shutdown, so let the stop timeout kill it), then re-queue
+what did not get its variants — `manage.py regenerate_media` for specific
+images, or let the `retry_unprocessed` beat entry pick up images still at
+`is_processed=False`.
+
+### Fixed — image tasks hung forever in Celery prefork workers
+
+- **Cause.** 0.34.0's boot check W018 decoded a HEIC in-process
+  (`geostrip.heic_decodes`). Celery's Django fixup runs the system checks in
+  the prefork parent right before it forks the pool, so the parent held idle
+  "libvips worker" threads (libvips keeps them ~15 s) when it forked. Each child
+  inherited libvips' bookkeeping for threads that do not exist there, and its
+  first threaded libvips call (`generate_thumbnails`, `generate_previews`)
+  waited on a futex forever. Reproduced with a real prefork worker on linux/arm64
+  and linux/amd64 (libvips 8.16), on 2 CPUs and on 18. Whether a child hangs
+  depends on libvips' concurrency (the CPU count) and how many idle threads it
+  inherits (they drop to 2 about 0.6 s after the last operation and to 0 after
+  about 15 s), which is why some workers started cleanly. Not present before
+  0.34.0 (import and the E004 loader probe start no threads).
+- **Fix at the choke point.** Capability probes never decode in the caller:
+  `geostrip.sanitizer_capabilities()` asks the sanitiser child (new `probe` mode
+  of `_sanitize_worker`, cached per interpreter); W018 and W019 share that one
+  child run. `run_checks()` leaves zero libvips threads and is no slower.
+- **Fork safety for hosts.** `ready()` installs `forksafety`'s
+  `os.register_at_fork` hook: a fork with live libvips threads (a host ran
+  libvips at import or in its own `ready()`, or `gunicorn --preload` loaded such
+  code) logs an ERROR and waits until libvips retires them (bounded,
+  `forksafety.FORK_WAIT_S`); if they outlive the bound, image work in the child
+  raises `forksafety.LibvipsUnusableAfterFork` instead of hanging. Linux only
+  (reads `/proc`). libvips cannot be re-initialised in a child
+  (`vips_shutdown` + `vips_init` crashes, `vips_concurrency_set(1)` still hangs),
+  so waiting is the only remedy that works.
+- `tests/test_fork_safety.py` boots like a Celery parent, forks and makes
+  variants in the child with `VIPS_CONCURRENCY=2`; red on 0.34.0 (child hung,
+  5-6 libvips threads at fork). CI installs `libheif-plugin-libde265` and sets
+  `STAPEL_TEST_REQUIRE_HEVC=1`, so the HEIC case cannot skip there.
+
+### Fixed — a missing image stack was reported as the user's bad file
+
+- With pyvips/libvips absent where the sanitiser runs, every image upload
+  answered `400 error.400.image_not_sanitizable` ("try re-exporting it"). Now
+  only a refusal by the child (exit 3) or a crash on the input (signal) blames the
+  file; no pyvips in this interpreter (checked before spawning), no pyvips in
+  `SANITIZE_PYTHON` (worker exit 4), a child that cannot start and any other exit
+  raise `geostrip.LocationStripUnavailable`, answered
+  `503 error.503.image_decoder_unavailable` with an ERROR log naming the cause
+  (`cdn.import_from_url`: code `image_decoder_unavailable`).
+- `checks.E020` (Error): `STRIP_LOCATION_METADATA` is on and the sanitiser's
+  interpreter cannot import the image stack, regardless of
+  `ENABLED_SUBMODULES`. W019 no longer returns early when this process has no
+  decoder; its text and E001's now say uploads are refused with 503.
+- A deployment without libvips sets `STRIP_LOCATION_METADATA: False`;
+  `REQUIRE_DECODER: False` alone does not turn the sanitiser off. MODULE.md
+  notes it for sibling packages' test suites.
+
 ## [0.34.0] — 2026-12-16
 
 Minor. No migration. New setting `STRIP_LOCATION_METADATA` (default `True`), a

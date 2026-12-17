@@ -600,10 +600,16 @@ class TestWorkerPlumbing:
             sanitize_image(_jpeg())
         assert time.monotonic() - started < 4
 
-    def test_non_zero_exit_refuses(self, fake_python):
+    def test_non_zero_exit_is_unavailable_not_a_bad_file(self, fake_python):
         fake_python("cat >/dev/null; exit 9")
-        with pytest.raises(LocationStripRefused, match="exit 9"):
+        with pytest.raises(geostrip.LocationStripUnavailable, match="exit 9"):
             sanitize_image(_jpeg())
+
+    def test_a_crash_on_the_input_blames_the_file(self, fake_python):
+        fake_python("cat >/dev/null; kill -SEGV $$")
+        with pytest.raises(LocationStripRefused, match="signal 11") as caught:
+            sanitize_image(_jpeg())
+        assert not isinstance(caught.value, geostrip.LocationStripUnavailable)
 
     def test_garbage_header_refuses(self, fake_python):
         fake_python("cat >/dev/null; echo not-json; echo more")
@@ -615,9 +621,9 @@ class TestWorkerPlumbing:
         with pytest.raises(LocationStripRefused, match="no image"):
             sanitize_image(_jpeg())
 
-    def test_missing_interpreter_refuses(self, settings):
+    def test_missing_interpreter_is_unavailable(self, settings):
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_PYTHON": "/nonexistent/python"}
-        with pytest.raises(LocationStripRefused, match="cannot start"):
+        with pytest.raises(geostrip.LocationStripUnavailable, match="cannot start"):
             sanitize_image(_jpeg())
 
     def test_output_over_max_image_size_is_refused(self, settings):
@@ -681,17 +687,32 @@ class TestBootCheck:
     def test_warns_when_heic_is_allowed_but_not_decodable(self, settings, monkeypatch):
         from stapel_cdn import checks
 
+        def caps(heic):
+            monkeypatch.setattr(geostrip, "sanitizer_capabilities", lambda: {"heic": heic, "libvips": "8.16.1"})
+
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ALLOWED_IMAGE_EXTENSIONS": (".jpg", ".heic")}
-        monkeypatch.setattr(geostrip, "heic_decodes", lambda: False)
+        caps(False)
         assert [f.id for f in checks.check_heic_sanitizable()] == [checks.W018_HEIC_UNSANITIZABLE]
-        monkeypatch.setattr(geostrip, "heic_decodes", lambda: True)
+        caps(True)
         assert checks.check_heic_sanitizable() == []
-        monkeypatch.setattr(geostrip, "heic_decodes", lambda: False)
+        caps(False)
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ALLOWED_IMAGE_EXTENSIONS": (".jpg",)}
         assert checks.check_heic_sanitizable() == []
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False,
                                "ALLOWED_IMAGE_EXTENSIONS": (".heic",)}
         assert checks.check_heic_sanitizable() == []
+
+    def test_heic_probe_never_decodes_in_this_process(self, monkeypatch):
+        """W018 runs in a Celery prefork parent: it must ask the child."""
+        calls = []
+        real = geostrip._run_worker
+        monkeypatch.setattr(geostrip, "_run_worker", lambda args, data: calls.append(args) or real(args, data))
+        monkeypatch.setattr(pyvips.Image, "new_from_buffer", None)  # an in-process decode would raise
+        geostrip._capabilities.clear()
+        assert isinstance(geostrip.heic_decodes(), bool)
+        assert calls == [["probe"]]
+        geostrip.heic_decodes()
+        assert calls == [["probe"]]  # cached
 
     def test_probe_matches_this_libvips(self, tiny_heic_bytes):
         assert geostrip.heic_decodes() == heic_decodes(tiny_heic_bytes)
@@ -703,6 +724,7 @@ _REFUSALS = [
     (LocationStripRefused("nope"), 400, b"image_not_sanitizable"),
     (geostrip.LocationStripBusy("busy"), 503, b"image_sanitizer_busy"),
     (geostrip.LocationStripTooLarge("big"), 413, b"file_too_large"),
+    (geostrip.LocationStripUnavailable("no stack"), 503, b"image_decoder_unavailable"),
 ]
 _ROUTES = [
     ("/cdn/api/v1/upload/avatar/", {}),
@@ -794,6 +816,7 @@ class TestImportFromUrl:
     @pytest.mark.parametrize("exc,message", [
         (LocationStripRefused("plain"), "Image refused: plain"),
         (geostrip.LocationStripBusy("busy"), "Image refused: busy"),
+        (geostrip.LocationStripUnavailable("no stack"), "Image refused: no stack"),
     ])
     def test_import_refusals(self, monkeypatch, exc, message):
         from unittest.mock import patch
@@ -804,6 +827,91 @@ class TestImportFromUrl:
             self._import(monkeypatch, jpeg_with_gps())
         assert message in str(err.value)
         assert Image.objects.count() == 0
+
+
+@pytest.mark.parametrize("exc,code", [
+    (LocationStripRefused("plain"), "image_not_sanitizable"),
+    (geostrip.LocationStripBusy("busy"), "sanitizer_busy"),
+    (geostrip.LocationStripUnavailable("no stack"), "image_decoder_unavailable"),
+])
+def test_import_from_url_refusal_codes(monkeypatch, exc, code):
+    from unittest.mock import patch
+
+    from stapel_cdn import fetch, functions
+    from stapel_cdn.fetch import ImageImportError
+
+    monkeypatch.setattr(fetch, "fetch_image_bytes", lambda url: jpeg_with_gps())
+    monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
+    payload = {"url": "https://cdn.provider.example/p.jpg", "image_type": "avatar", "caller": "c"}
+    with patch("stapel_cdn.geostrip.sanitize_upload", side_effect=exc), pytest.raises(ImageImportError) as err:
+        functions.import_from_url(payload)
+    assert err.value.code == code
+
+
+class TestSanitizerUnavailable:
+    """No image stack where the sanitiser runs is the operator's problem: 503, an
+    ERROR log and a blocking boot check, never "your file is damaged"."""
+
+    @pytest.fixture
+    def python_without_pyvips(self, fake_python):
+        import sys
+
+        # The real interpreter with pyvips made unimportable, as in an
+        # environment where it was never installed.
+        fake_python(
+            "shift 3\n"
+            f"exec {sys.executable} -I -c \"import sys, runpy; sys.modules['pyvips'] = None; "
+            "sys.argv = ['w'] + sys.argv[1:]; "
+            "runpy.run_module('stapel_cdn._sanitize_worker', run_name='__main__')\" \"$@\""
+        )
+        geostrip._capabilities.clear()
+        yield
+        geostrip._capabilities.clear()
+
+    def test_sanitize_raises_no_image_stack(self, python_without_pyvips, caplog):
+        with caplog.at_level("ERROR", logger="stapel_cdn.geostrip"):
+            with pytest.raises(geostrip.LocationStripNoImageStack, match="cannot import pyvips"):
+                sanitize_image(_jpeg())
+        assert "image sanitiser unavailable" in caplog.text
+
+    @pytest.mark.parametrize("url,extra", _ROUTES)
+    def test_upload_answers_503_not_400(self, python_without_pyvips, url, extra):
+        response = TestRouteRefusals()._post(url, extra)
+        assert response.status_code == 503, response.content
+        assert b"image_decoder_unavailable" in response.content
+        assert b"image_not_sanitizable" not in response.content
+        assert Image.objects.count() == 0
+
+    def test_boot_check_is_an_error_whatever_the_submodules(self, python_without_pyvips, settings):
+        from stapel_cdn import checks
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": True,
+                               "ENABLED_SUBMODULES": ()}
+        found = checks.check_sanitizer_runs()
+        assert [f.id for f in found] == [checks.E020_SANITIZER_NO_IMAGE_STACK]
+        assert found[0].level >= 40  # checks.ERROR: blocks `manage.py check`
+        assert "every image upload will be refused" in found[0].msg
+        assert checks.check_heic_sanitizable() == []  # E020 owns this state
+
+    def test_no_pyvips_in_this_interpreter_short_circuits(self, poisoned_pyvips, settings):
+        from stapel_cdn import checks
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SANITIZE_PYTHON": None}
+        geostrip._capabilities.clear()
+        with pytest.raises(geostrip.LocationStripNoImageStack, match="not importable"):
+            sanitize_image(_jpeg())
+        assert [f.id for f in checks.check_sanitizer_runs()] == [checks.E020_SANITIZER_NO_IMAGE_STACK]
+
+    def test_a_bad_file_is_still_a_refusal_of_the_file(self):
+        with pytest.raises(LocationStripRefused) as caught:
+            sanitize_image(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+        assert not isinstance(caught.value, geostrip.LocationStripUnavailable)
+
+    def test_setting_off_needs_no_stack(self, python_without_pyvips, settings):
+        from stapel_cdn import checks
+
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False}
+        assert checks.check_sanitizer_runs() == []
 
 
 class TestCommandEdges:

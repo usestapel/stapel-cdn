@@ -266,9 +266,12 @@ class TestImageStorageRequiresADecoder:
         assert not Image.objects.exists()
 
     @override_settings(STAPEL_CDN={"ASSET_TYPES": ("avatar", "product"),
-                                   "REQUIRE_DECODER": False})
+                                   "REQUIRE_DECODER": False,
+                                   "STRIP_LOCATION_METADATA": False})
     def test_a_host_can_opt_into_passthrough_storage(self, client, no_decoder):
-        """The documented passthrough posture stays reachable — explicitly."""
+        """The documented passthrough posture stays reachable — explicitly.
+
+        Both switches: the sanitiser re-encodes every image and needs libvips."""
         response = client.post(
             self.url,
             {"type": "product", "file": SimpleUploadedFile("photo.jpg", image_bytes(), "image/jpeg")},
