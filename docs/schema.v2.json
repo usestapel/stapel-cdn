@@ -778,6 +778,7 @@
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
               "error.400.image_not_sanitizable",
+              "error.400.image_too_many_pixels",
               "error.400.invalid_format",
               "error.400.invalid_image_type"
             ]
@@ -1355,6 +1356,7 @@
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
               "error.400.image_not_sanitizable",
+              "error.400.image_too_many_pixels",
               "error.400.invalid_format"
             ]
           },
@@ -1772,6 +1774,7 @@
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
               "error.400.image_not_sanitizable",
+              "error.400.image_too_many_pixels",
               "error.400.image_type_required",
               "error.400.invalid_format",
               "error.400.invalid_image_type"
@@ -3020,7 +3023,7 @@
           "file": {
             "type": "string",
             "format": "binary",
-            "description": "The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif. Videos: mp4, webm, mov, avi, mkv, 3gp, m4v."
+            "description": "The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif, hif. Videos: mp4, webm, mov, avi, mkv, 3gp, m4v."
           },
           "type": {
             "type": "string",

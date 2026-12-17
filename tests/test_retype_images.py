@@ -105,6 +105,21 @@ def test_a_picture_that_is_also_a_profile_avatar_keeps_the_avatar():
     assert copy.site_key == "brand"
 
 
+def test_a_copy_keeps_the_source_metadata_of_its_upload():
+    owner = _user("seller-m")
+    row = _row(owner, "green", ["profiles/profile/p2", f"{LISTING}/9"])
+    Image.objects.filter(pk=row.pk).update(
+        source_metadata={"v": 1, "derived": {"gps": {"lat": 1.0, "lon": 2.0}}},
+        reencode_report={"downscaled": False},
+    )
+
+    _run("--from", "avatar", "--to", "product", "--claimed-by", LISTING)
+
+    copy = Image.objects.get(type="product", file_hash=row.file_hash)
+    assert copy.source_metadata == {"v": 1, "derived": {"gps": {"lat": 1.0, "lon": 2.0}}}
+    assert copy.reencode_report == {"downscaled": False}
+
+
 def test_an_existing_target_row_absorbs_the_refs():
     owner = _user("seller-d")
     source = _row(owner, "gray", [f"{LISTING}/9"])

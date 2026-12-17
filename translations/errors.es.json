@@ -2,6 +2,7 @@
   "error.400.file_hash_required": "Se requiere el parámetro file_hash",
   "error.400.file_type_not_allowed": "Tipo de archivo no permitido",
   "error.400.image_not_sanitizable": "No se pudo procesar esta imagen de forma segura; intente volver a exportarla",
+  "error.400.image_too_many_pixels": "La imagen tiene demasiados píxeles ({width}x{height}; el máximo es {max})",
   "error.400.image_type_required": "El tipo de imagen es obligatorio",
   "error.400.invalid_format": "Formato de archivo no compatible",
   "error.400.invalid_hash": "Hash de archivo no válido",

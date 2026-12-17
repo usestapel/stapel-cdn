@@ -71,6 +71,7 @@ VIPS_LOADERS: dict[str, tuple[str, ...]] = {
     ".bmp": ("bmpload", "magickload"),  # libvips has no native BMP reader
     ".heic": ("heifload",),
     ".heif": ("heifload",),
+    ".hif": ("heifload",),  # Sony/Canon/Fujifilm cameras' HEIF
     ".avif": ("heifload",),
     ".tif": ("tiffload",),
     ".tiff": ("tiffload",),
@@ -107,6 +108,34 @@ _FTYP_BRANDS: dict[bytes, str] = {
 
 #: Bytes needed to decide every signature above.
 SNIFF_BYTES = 32
+
+#: Names one container goes by: a deployment that accepts any of them accepts
+#: all of them. The bytes decide the format (:func:`sniff` and the decode);
+#: the extension allowlist only ever widens here, never narrows.
+HEIF_ALIASES = frozenset({".heic", ".heif", ".hif"})
+
+
+def allowed_image_extensions() -> frozenset[str]:
+    """``ALLOWED_IMAGE_EXTENSIONS`` (lower-cased) plus the HEIF aliases when
+    any HEIF name is allowed — a camera's ``.hif`` is the same HEIF an
+    iPhone writes as ``.heic``."""
+    allowed = {e.lower() for e in cdn_settings.ALLOWED_IMAGE_EXTENSIONS}
+    if allowed & HEIF_ALIASES:
+        allowed |= HEIF_ALIASES
+    return frozenset(allowed)
+
+
+class ImageTooManyPixels(ValidationError):
+    """The image is larger than ``MAX_IMAGE_PIXELS`` (the decompression-bomb
+    cap). Its own class so the refusal answers its own error key
+    (``error.400.image_too_many_pixels``) instead of "invalid format"."""
+
+    def __init__(self, width: int, height: int, cap: int) -> None:
+        self.width, self.height, self.cap = width, height, cap
+        super().__init__(
+            f"Image is too large to process: {width}x{height} exceeds the "
+            f"{cap} pixel cap (STAPEL_CDN['MAX_IMAGE_PIXELS'])."
+        )
 
 
 class ImageDecoderUnavailable(ValidationError):
@@ -146,6 +175,43 @@ def _pyvips():
     # fixture, and a real half-installed environment) yields a successful
     # import of None rather than an ImportError.
     return pyvips or None
+
+
+def vips():
+    """The pyvips module for in-process libvips work, or ``None`` without a decoder.
+
+    The one in-process entry to libvips in this package (the sanitiser child
+    imports pyvips itself). It runs :func:`forksafety.ensure_usable` first, so
+    a process forked while its parent held live libvips threads refuses with
+    :class:`forksafety.LibvipsUnusableAfterFork` instead of hanging on its
+    first threaded call. ``tests/test_fork_safety.py`` fails when any other
+    module imports pyvips.
+    """
+    module = _pyvips()
+    if module is not None:
+        from . import forksafety
+
+        forksafety.ensure_usable()
+    return module
+
+
+class _GuardedVips:
+    """``pyvips`` for module-level use: each attribute read goes through
+    :func:`vips` (the after-fork guard). Raises ``ImportError`` without pyvips."""
+
+    def __getattr__(self, name):
+        module = vips()
+        if module is None:
+            raise ImportError("pyvips/libvips is not importable in this interpreter")
+        return getattr(module, name)
+
+    def __repr__(self):
+        return "<pyvips behind stapel_cdn.forksafety>"
+
+
+#: ``from .decoders import guarded_pyvips as pyvips`` in modules that call
+#: libvips throughout (``services``, ``watermarks``).
+guarded_pyvips = _GuardedVips()
 
 
 def available() -> bool:
@@ -272,7 +338,7 @@ def decode_dimensions(file, extension: str, verify: bool = False) -> tuple[int, 
     bytes are genuinely not a decodable image. The file is never closed — callers
     keep using it for hashing and storage — only rewound.
     """
-    pyvips = _pyvips()
+    pyvips = vips()
     if pyvips is None:
         return None
 
@@ -294,10 +360,7 @@ def decode_dimensions(file, extension: str, verify: bool = False) -> tuple[int, 
     # it after the fact via MAX_IMAGE_PIXELS.
     max_pixels = int(cdn_settings.MAX_IMAGE_PIXELS)
     if width * height > max_pixels:
-        raise ValidationError(
-            f"Image is too large to process: {width}x{height} exceeds the "
-            f"{max_pixels} pixel cap (STAPEL_CDN['MAX_IMAGE_PIXELS'])."
-        )
+        raise ImageTooManyPixels(width, height, max_pixels)
 
     if verify:
         try:
@@ -312,11 +375,16 @@ def decode_dimensions(file, extension: str, verify: bool = False) -> tuple[int, 
 
 
 __all__ = [
+    "HEIF_ALIASES",
     "ImageDecoderUnavailable",
+    "ImageTooManyPixels",
+    "allowed_image_extensions",
     "SNIFF_BYTES",
     "VIPS_LOADERS",
     "available",
     "decode_dimensions",
+    "guarded_pyvips",
+    "vips",
     "loadable_extensions",
     "sniff",
     "undecodable_allowed_extensions",

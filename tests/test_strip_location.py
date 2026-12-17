@@ -592,22 +592,69 @@ def fake_python(tmp_path, settings):
     return make
 
 
+#: Every exit code of ``_sanitize_worker`` and what it means. One number, one
+#: meaning: 0.34.1 took 4 for "no image stack" while the pixel cap was also
+#: being given 4, which would have reported a broken deployment as the
+#: user's oversized photo. A new code goes into this table or the test fails.
+EXIT_TABLE = {
+    0: ("ok", None),
+    3: ("refused", LocationStripRefused),
+    4: ("no_image_stack", geostrip.LocationStripNoImageStack),
+    5: ("too_many_pixels", geostrip.LocationStripTooManyPixels),
+}
+
+
+def test_worker_exit_codes_are_one_table():
+    from stapel_cdn import _sanitize_worker as worker
+
+    worker_codes = {
+        name: value for name, value in vars(worker).items()
+        if name.startswith("EXIT_") and isinstance(value, int)
+    }
+    assert len(set(worker_codes.values())) == len(worker_codes), worker_codes
+    assert worker.EXIT_CODES == {code: meaning for code, (meaning, _) in EXIT_TABLE.items()}
+    assert set(worker_codes.values()) == set(EXIT_TABLE)
+    parent_codes = {
+        name[1:]: value for name, value in vars(geostrip).items()
+        if name.startswith("_EXIT_") and isinstance(value, int)
+    }
+    assert parent_codes == worker_codes
+    assert geostrip.EXIT_MEANINGS == {code: cls for code, (_, cls) in EXIT_TABLE.items()}
+
+
 class TestWorkerPlumbing:
-    def test_timeout_refuses(self, fake_python):
+    @pytest.mark.parametrize("code", sorted(c for c in EXIT_TABLE if c))
+    def test_each_exit_code_raises_exactly_its_meaning(self, fake_python, code):
+        fake_python(f"cat >/dev/null; echo 'reason (3x3)' >&2; exit {code}")
+        with pytest.raises(LocationStripRefused) as caught:
+            sanitize_image(_jpeg())
+        assert type(caught.value) is EXIT_TABLE[code][1]
+
+    def test_timeout_is_capacity_not_the_file(self, fake_python, caplog):
         fake_python("cat >/dev/null; sleep 5", SANITIZE_TIMEOUT_S=0.5)
         started = time.monotonic()
-        with pytest.raises(LocationStripRefused, match="time budget"):
+        with pytest.raises(geostrip.LocationStripInterrupted, match="time budget"):
             sanitize_image(_jpeg())
         assert time.monotonic() - started < 4
+
+    def test_sigkill_is_capacity_not_the_file(self, fake_python):
+        # The kernel OOM killer sends SIGKILL.
+        fake_python("cat >/dev/null; kill -KILL $$")
+        with pytest.raises(geostrip.LocationStripInterrupted, match="signal 9"):
+            sanitize_image(_jpeg())
 
     def test_non_zero_exit_is_unavailable_not_a_bad_file(self, fake_python):
         fake_python("cat >/dev/null; exit 9")
         with pytest.raises(geostrip.LocationStripUnavailable, match="exit 9"):
             sanitize_image(_jpeg())
 
-    def test_a_crash_on_the_input_blames_the_file(self, fake_python):
-        fake_python("cat >/dev/null; kill -SEGV $$")
-        with pytest.raises(LocationStripRefused, match="signal 11") as caught:
+    @pytest.mark.parametrize("signal_name,number", [("SEGV", 11), ("ABRT", 6), ("BUS", None)])
+    def test_a_crash_on_the_input_blames_the_file(self, fake_python, signal_name, number):
+        import signal
+
+        number = number or int(getattr(signal, "SIG" + signal_name))
+        fake_python(f"cat >/dev/null; kill -{signal_name} $$")
+        with pytest.raises(LocationStripRefused, match=f"signal {number}") as caught:
             sanitize_image(_jpeg())
         assert not isinstance(caught.value, geostrip.LocationStripUnavailable)
 
@@ -725,6 +772,7 @@ _REFUSALS = [
     (geostrip.LocationStripBusy("busy"), 503, b"image_sanitizer_busy"),
     (geostrip.LocationStripTooLarge("big"), 413, b"file_too_large"),
     (geostrip.LocationStripUnavailable("no stack"), 503, b"image_decoder_unavailable"),
+    (geostrip.LocationStripInterrupted("killed"), 503, b"image_decoder_unavailable"),
 ]
 _ROUTES = [
     ("/cdn/api/v1/upload/avatar/", {}),
@@ -743,6 +791,14 @@ class TestRouteRefusals:
         client.force_authenticate(user)
         data = {"file": SimpleUploadedFile("g.jpg", jpeg_with_gps(), content_type="image/jpeg"), **extra}
         return client.post(url, data, format="multipart")
+
+    @pytest.mark.parametrize("url,extra", _ROUTES)
+    def test_upload_killed_child_answers_503_with_retry_after(self, fake_python, url, extra):
+        fake_python("cat >/dev/null; kill -KILL $$")
+        response = self._post(url, extra)
+        assert response.status_code == 503, response.content
+        assert b"image_decoder_unavailable" in response.content
+        assert response["Retry-After"] == "5"
 
     @pytest.mark.parametrize("url,extra", _ROUTES)
     @pytest.mark.parametrize("exc,status,key", _REFUSALS)
@@ -833,14 +889,18 @@ class TestImportFromUrl:
     (LocationStripRefused("plain"), "image_not_sanitizable"),
     (geostrip.LocationStripBusy("busy"), "sanitizer_busy"),
     (geostrip.LocationStripUnavailable("no stack"), "image_decoder_unavailable"),
+    (geostrip.LocationStripInterrupted("killed"), "image_decoder_unavailable"),
+    (geostrip.LocationStripTooManyPixels("cap (9x9)"), "image_too_many_pixels"),
+    (geostrip.LocationStripTooLarge("big"), "image_too_large"),
 ])
 def test_import_from_url_refusal_codes(monkeypatch, exc, code):
     from unittest.mock import patch
 
     from stapel_cdn import fetch, functions
-    from stapel_cdn.fetch import ImageImportError
+    from stapel_cdn.fetch import FetchedImage, ImageImportError
 
-    monkeypatch.setattr(fetch, "fetch_image_bytes", lambda url: jpeg_with_gps())
+    fetched = FetchedImage(jpeg_with_gps(), "image/jpeg", "cdn.provider.example", "cdn.provider.example", 0)
+    monkeypatch.setattr(fetch, "fetch_image", lambda url, deadline=None: fetched)
     monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
     payload = {"url": "https://cdn.provider.example/p.jpg", "image_type": "avatar", "caller": "c"}
     with patch("stapel_cdn.geostrip.sanitize_upload", side_effect=exc), pytest.raises(ImageImportError) as err:

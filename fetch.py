@@ -36,8 +36,8 @@ Every network step is guarded, and each guard has a dedicated test:
   a ``Content-Length``-lying server alike).
 * **timeout** on connect and read.
 * **content verification** — the declared ``Content-Type`` must be
-  ``image/*`` and the bytes must decode as a real image whose detected
-  format maps to an allowed extension (magic-byte signature plus a real
+  ``image/*`` or a generic "some bytes" type (``GENERIC_CONTENT_TYPES``),
+  and the bytes must decode as a real image whose detected format maps to an allowed extension (magic-byte signature plus a real
   libvips decode, routed through the same ``decoders`` module —
   ``ALLOWED_IMAGE_EXTENSIONS`` and one decoder — that the upload endpoints
   use). The URL's own extension is never trusted.
@@ -54,11 +54,12 @@ import logging
 import socket
 import ssl
 import time
+from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
 from django.core.files.base import ContentFile
 
-from . import decoders
+from . import decoders, forksafety
 from .conf import cdn_settings
 
 logger = logging.getLogger(__name__)
@@ -229,6 +230,32 @@ def _open(host: str, ip: ipaddress._BaseAddress, port: int, path: str) -> http.c
 # --------------------------------------------------------------------------- #
 # Redirect-driving fetch loop
 # --------------------------------------------------------------------------- #
+#: Content types a server sends when it does not say what the bytes are.
+#: Accepted like ``image/*``: the format is decided by the magic bytes and a
+#: full decode (:func:`detect_image_extension`), never by this header, and
+#: provider avatar hosts do answer with them.
+GENERIC_CONTENT_TYPES = frozenset({"", "application/octet-stream", "binary/octet-stream"})
+
+
+@dataclass(frozen=True)
+class FetchedImage:
+    data: bytes
+    content_type: str
+    #: Host of the URL asked for, and of the one that answered 200.
+    host: str
+    final_host: str
+    redirects: int
+
+    def provenance(self) -> dict:
+        """Recorded in ``Image.source_metadata["import"]`` — hosts, never URLs."""
+        return {
+            "host": self.host,
+            "final_host": self.final_host,
+            "content_type": self.content_type or "(none)",
+            "redirects": self.redirects,
+        }
+
+
 def fetch_image_bytes(url: str) -> bytes:
     """Fetch *url* as raw image bytes under the full SSRF hardening.
 
@@ -237,11 +264,28 @@ def fetch_image_bytes(url: str) -> bytes:
     pinned to a validated IP. The body is streamed with a hard size cap.
     Returns the raw bytes; content/format validation is the caller's job.
     """
+    return fetch_image(url).data
+
+
+def fetch_image(url: str, *, deadline: float | None = None) -> FetchedImage:
+    """:func:`fetch_image_bytes` plus what the fetch saw (content type, hosts).
+
+    ``deadline`` is a ``time.monotonic()`` instant: past it, before a hop or
+    between body reads, the fetch fails with code ``deadline_exceeded``. Each
+    network read is still bounded by ``IMPORT_FROM_URL_TIMEOUT``, so the
+    overrun is at most one read.
+    """
     current = url
     hops = 0
     cap = _max_bytes()
+    first_host = urlsplit(url).hostname or ""
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise ImageImportError("deadline_exceeded", "the import ran out of its time budget")
 
     while True:
+        check_deadline()
         parsed = urlsplit(current)
         if parsed.scheme != "https":
             raise ImageImportError(
@@ -280,7 +324,7 @@ def fetch_image_bytes(url: str) -> bytes:
                 raise ImageImportError("bad_status", f"upstream returned HTTP {status}")
 
             content_type = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
-            if not content_type.startswith("image/"):
+            if not content_type.startswith("image/") and content_type not in GENERIC_CONTENT_TYPES:
                 raise ImageImportError(
                     "not_image_content_type", f"Content-Type {content_type!r} is not image/*"
                 )
@@ -288,6 +332,7 @@ def fetch_image_bytes(url: str) -> bytes:
             chunks: list[bytes] = []
             total = 0
             while True:
+                check_deadline()
                 chunk = resp.read(_CHUNK)
                 if not chunk:
                     break
@@ -298,7 +343,7 @@ def fetch_image_bytes(url: str) -> bytes:
                         "too_large", f"body exceeds {cap} byte cap"
                     )
                 chunks.append(chunk)
-            return b"".join(chunks)
+            return FetchedImage(b"".join(chunks), content_type[:128], first_host, host, hops)
         finally:
             resp.close()
 
@@ -330,8 +375,7 @@ def detect_image_extension(data: bytes) -> str:
             "not_an_image", "payload carries no known image signature"
         )
 
-    allowed = {e.lower() for e in cdn_settings.ALLOWED_IMAGE_EXTENSIONS}
-    if ext not in allowed:
+    if ext not in decoders.allowed_image_extensions():
         raise ImageImportError(
             "unsupported_image_format", f"detected format {ext!r} is not allowed"
         )
@@ -347,6 +391,11 @@ def detect_image_extension(data: bytes) -> str:
         raise ImageImportError(
             "unsupported_image_format", str(exc)
         ) from exc
+    except decoders.ImageTooManyPixels as exc:
+        raise ImageImportError("image_too_many_pixels", exc.messages[0]) from exc
+    except forksafety.LibvipsUnusableAfterFork as exc:
+        # This process cannot run libvips; the payload was never judged.
+        raise ImageImportError("image_decoder_unavailable", str(exc)) from exc
     except Exception as exc:
         raise ImageImportError(
             "not_an_image", f"payload is not a decodable image: {exc}"

@@ -182,7 +182,10 @@ class TestServicePoolIsolation:
         a_image = Image.objects.get(uploaded_by=tenant_a, type="avatar")
 
         monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
-        monkeypatch.setattr(fetch, "fetch_image_bytes", lambda url: content)
+        monkeypatch.setattr(
+            fetch, "fetch_image",
+            lambda url, **kw: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
+        )
 
         result = functions.import_from_url(
             {"url": "https://example.invalid/x.jpg", "image_type": "avatar",
@@ -202,7 +205,10 @@ class TestServicePoolIsolation:
 
         content = make_image_bytes(color="yellow")
         monkeypatch.setattr(fetch, "enforce_rate_limit", lambda caller: None)
-        monkeypatch.setattr(fetch, "fetch_image_bytes", lambda url: content)
+        monkeypatch.setattr(
+            fetch, "fetch_image",
+            lambda url, **kw: fetch.FetchedImage(content, "image/png", "example.invalid", "example.invalid", 0),
+        )
 
         payload = {"url": "https://example.invalid/y.jpg", "image_type": "avatar",
                    "caller": "some-service"}

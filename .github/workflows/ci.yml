@@ -120,8 +120,8 @@ jobs:
       - name: Install
         run: pip install -e ".[all]" pytest pytest-django "psycopg[binary]" && pip install -e ".[test]"
 
-      - name: Sweep/upload race on Postgres
-        run: pytest tests/test_sweep_race_postgres.py -v -rs
+      - name: Sweep/upload race and source-metadata JSONB on Postgres
+        run: pytest tests/test_sweep_race_postgres.py tests/test_source_metadata_postgres.py -v -rs
         env:
           STAPEL_TEST_PG_HOST: localhost
           STAPEL_TEST_STRICT_SIBLINGS: "1"

@@ -170,6 +170,18 @@
     "owner": "stapel_cdn"
   },
   {
+    "code": "error.400.image_too_many_pixels",
+    "status": 400,
+    "params": [
+      "width",
+      "height",
+      "max"
+    ],
+    "remediation": "fix_input",
+    "en": "This image has too many pixels ({width}x{height}; the maximum is {max} pixels)",
+    "owner": "stapel_cdn"
+  },
+  {
     "code": "error.400.image_type_required",
     "status": 400,
     "params": [],

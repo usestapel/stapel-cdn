@@ -1,5 +1,232 @@
 # Changelog
 
+## [Unreleased] — target 0.35.0
+
+**Behaviour change: stored originals are downscaled to 24 MP by default.** An
+upload larger than `MAX_STORED_PIXELS` (default `24_000_000`, i.e. 6000x4000)
+is stored downscaled, and the row's `original_width` / `original_height` /
+`original_size` report the stored, smaller file — a 48 MP phone photo is kept
+at about 24 MP. The bytes of the upload are not kept anywhere. Set
+`MAX_STORED_PIXELS=0` (env or `STAPEL_CDN`) to keep full resolution;
+`MAX_STORED_IMAGE_SIZE` (default `MAX_IMAGE_SIZE`) can still shrink an image
+that does not fit it (see *Changed*). Already stored originals are not
+touched by the upgrade, and `cdn_strip_location_metadata` keeps their
+resolution unless asked otherwise.
+
+Minor. **Migration `0012_image_source_metadata`** (expand-only: two nullable
+JSON columns and one Meta permission; an INSERT from 0.34 omits the columns
+and gets NULL, so it is safe for a rolling deploy). New dependency `pydantic>=2.6,<3`
+(the boundary for attacker-written metadata). New settings
+`PRESERVE_SOURCE_METADATA`, `SOURCE_METADATA_RETENTION_DAYS`,
+`SOURCE_METADATA_PURGE_SCHEDULE`, `MAX_STORED_PIXELS`, `MAX_STORED_IMAGE_SIZE`,
+`IMPORT_SANITIZE_QUEUE_WAIT_S`, `IMPORT_DEADLINE_S`; new command
+`cdn_purge_source_metadata`, task `tasks.purge_source_metadata`, check
+`tasks.W021` (W020 is not used: 0.34.1 shipped `images.E020`); new error key `error.400.image_too_many_pixels`
+(`docs/errors.json`, `docs/schema.v2.json`); `docs/schema.json` changes only in
+the upload field's description (`hif`). Pre-1.0 minor: behaviour changes, see
+*Changed*.
+
+### Added — the original metadata of an upload, for operators only
+
+- **`Image.source_metadata`.** Since 0.34 the re-encode drops every metadata
+  byte from the stored file; the same sanitiser child now also reads what the
+  upload carried — every EXIF (incl. GPS), XMP and IPTC field libvips exposes
+  — into JSON bounded to 64 KiB, with binary values (MakerNote, embedded
+  thumbnails, the raw EXIF block) replaced by `{"omitted": "<n> bytes"}`,
+  strings made valid UTF-8 without NUL, control characters, bidi overrides /
+  isolates or line separators (PostgreSQL JSONB takes them, the admin shows
+  them as they read), and derived keys when present: `derived.gps` (decimal
+  `lat`/`lon`/`alt`, from EXIF or XMP), `derived.captured_at` (only a real
+  calendar date; an impossible one is dropped), `derived.camera`. A failure to
+  read the metadata never refuses the image: the row then has none, with a
+  WARNING. The parent validates it with pydantic
+  (`stapel_cdn.source_metadata.SourceMetadata`, `extra="forbid"`, bounded
+  depth and sizes); a document that does not validate is dropped with a
+  WARNING and the upload proceeds. EXIF is never parsed in the web process.
+  Written once at upload, never copied into variants. `{"v": 1}` means
+  captured and empty; NULL means not captured.
+- **Never served.** Not in any serializer, describe snapshot, comm Function,
+  contract document or stored file. `Image.PRIVATE_FIELDS` names it, and
+  `tests/test_source_metadata.py` walks every serializer class of the package,
+  every URL (GET and POST, as owner and as superuser), every `cdn.*` comm
+  Function and every stored file for a sentinel planted in a real upload's
+  EXIF/XMP/IPTC (with an inversion test proving the walker catches a leak).
+- **Admin, behind a permission.** The image change page renders it read-only
+  and escaped, only for holders of the new permission
+  `cdn.view_image_source_metadata` (superusers implicitly; plain staff do not
+  see it). A "location in source metadata" list filter appears for the same
+  users; the field is not searchable. Each view goes to stapel-core's existing
+  access-audit seam (`STAPEL_ACCESS["AUDIT_SINK"]`, stream `AUDIT_STREAM`,
+  then `NOTIFY`) as `cdn.source_metadata_viewed` `{user_id, image_id,
+  file_hash, has_location}`, each use of the filter as
+  `cdn.source_metadata_filtered` `{user_id, filter, value}`, best-effort like
+  core's own access events, plus an INFO log line.
+- **No other admin path reads it.** Every cdn `ModelAdmin` refuses (400) any
+  changelist lookup, `_to_field`, ordering, sort column, search field and list
+  filter that names a `PRIVATE_FIELDS` column — for every user, superusers
+  included (`admin.PrivateFieldsAdminMixin`). Before this, a staff user with
+  only `cdn.view_image` could filter the list by
+  `?source_metadata__exif__ifd3-GPSLatitude__startswith=…` and read the value
+  out one character at a time, unaudited. `tests/test_admin_private_fields.py`
+  walks every model with `PRIVATE_FIELDS` as plain staff, as a permission
+  holder and as a superuser, and requires that no such parameter changes the
+  rows (with an inversion proving the walk finds the oracle).
+- **Who holds it.** Only a row with an owner (`uploaded_by`) keeps what the
+  file carried — the owner's erasure is what clears it. A row without one (a
+  service-pool object, an imported avatar, a row whose owner was erased)
+  keeps at most the `import` provenance block (`source_metadata.for_row`, in
+  `Image.save`).
+- **Deleting a user directly clears it first.** `Image.uploaded_by` is
+  `SET_NULL`, and deleting a user outside the GDPR protocol (admin "delete
+  user", `user.delete()`, a queryset `delete()`) bypasses the providers: the
+  row survived ownerless with its full EXIF/GPS, out of reach of any later
+  erasure. A `pre_delete` receiver on the user model and its proxies
+  (`erasure.clear_private_fields_on_user_delete`, connected per class so other
+  models keep fast deletes) clears every `PRIVATE_FIELDS` column on that
+  user's media rows (all four media models are walked) inside the delete's
+  transaction. Not covered: raw SQL and `QuerySet._raw_delete()`, which send
+  no signal; call `erasure.clear_private_fields_of_owner(user_id)` first.
+- **Retention / GDPR.** Kept while the image exists by default;
+  `SOURCE_METADATA_RETENTION_DAYS` (default `None`) clears it on rows older
+  than that many days — `tasks.purge_source_metadata` (a beat entry from
+  `get_cdn_beat_schedule()` once the setting is set, cadence
+  `SOURCE_METADATA_PURGE_SCHEDULE`, default daily 03:17; `checks.W021` warns
+  when this process runs beat without it) or `manage.py
+  cdn_purge_source_metadata [--dry-run]`. Deleted with the row (image
+  deletion, `file` and entity erasure, the unclaimed sweep). Account erasure
+  clears it on the rows that are kept because other content still references
+  them. The subject's own GDPR export (`CDNGDPRProvider.export` /
+  `export_to_staging`) includes it.
+- **`Image.reencode_report`**: what the sanitiser did — source and stored
+  format/size/bytes, the quality used, whether it downscaled, every attempt.
+  Not personal data; shown to every admin user.
+- **`cdn_strip_location_metadata` captures before it strips.** For each dirty
+  original it first writes the metadata into rows that have none, in its own
+  committed transaction, so a failure later in the group cannot lose it; a
+  row that already holds metadata is never overwritten; re-runs are
+  idempotent. Only rows with an owner and inside the retention window are
+  captured. `--dry-run` reports how many rows would be captured. The
+  rewritten originals keep their resolution (one encode, JPEG q95 / lossless,
+  no byte budget); `--apply-stored-size-policy` applies `MAX_STORED_PIXELS` /
+  `MAX_STORED_IMAGE_SIZE` to them as to new uploads.
+- **Provider avatars record where they came from, and nothing else.**
+  `cdn.import_from_url` stores `{"v": 1, "import": {host, final_host,
+  content_type, redirects}}` (hosts, never the URL: provider URLs carry signed
+  query strings). The avatar's own EXIF/XMP/IPTC is not read: the row belongs
+  to no account, so no erasure could reach it.
+
+### Changed — behaviour notes
+
+- **`PRESERVE_SOURCE_METADATA` defaults to `True`** (env
+  `PRESERVE_SOURCE_METADATA=false` turns it off): from this release every new
+  owned image row holds the location its upload carried, readable by
+  superusers and by holders of `cdn.view_image_source_metadata`, for as long
+  as the image exists unless `SOURCE_METADATA_RETENTION_DAYS` is set. Turn it
+  off where operators must not hold it. Effective only with
+  `STRIP_LOCATION_METADATA` on.
+- **A valid image that passed the input cap is no longer refused for the size
+  of the re-encode.** 0.34.0 held the re-encoded original to `MAX_IMAGE_SIZE`;
+  a 48 MP phone photo became an 11-13 MB JPEG and was refused with 413.
+  Now `MAX_IMAGE_SIZE` applies to the uploaded bytes only. Originals over
+  `MAX_STORED_PIXELS` (default 24 MP, i.e. 6000x4000; env override; `0`/`none`
+  disables) are downscaled in the child (EXIF orientation applied first,
+  lanczos3, shrink-on-load for JPEG). Over `MAX_STORED_IMAGE_SIZE` (default
+  `None` = `MAX_IMAGE_SIZE`): lossy stills (JPEG, HEIC/AVIF -> JPEG, lossy
+  WebP) step quality 95 -> 90 -> 85 -> 80, lossless stills (PNG, lossless
+  WebP) are re-encoded at maximum compression (zlib 9 with every PNG row
+  filter / WebP effort 6), a lossless WebP then steps down the lossy ladder
+  (see below); then a still is downscaled in at most 3 steps.
+  Animated images are never resized: an animated lossy WebP steps through the
+  quality ladder, an animated lossless WebP gets the maximum-compression
+  encode and then the ladder, an animated GIF one encode. The loop stops at 60 % of
+  `SANITIZE_TIMEOUT_S`. `413 error.413.file_too_large` is answered for what is
+  still over the budget after that — an animated GIF or WebP too large for it
+  even at quality 80 / maximum compression, a still that three downscale
+  steps (each at least x0.5 per side) do not bring under it, or a still the
+  time budget cut short — logged at WARNING with dimensions and every attempt. Lossless WebP
+  is now recognised from its chunks (every frame `VP8L`), not from the first
+  64 bytes: an extended (`VP8X`) lossless still and an all-lossless animation
+  stay lossless.
+- **Pixel cap has its own answer.** An image over `MAX_IMAGE_PIXELS` (the
+  decompression-bomb cap, unchanged, still read from the header before any
+  decode) answers `400 error.400.image_too_many_pixels` with `width`, `height`,
+  `max`, instead of a silent `error.400.invalid_format`; the same key when the
+  child hits the cap. Every image upload refusal (size, extension, format,
+  pixel cap, sanitiser) now logs one WARNING with its reason.
+- **`.hif` / `.heif` are accepted wherever `.heic` is**
+  (`decoders.allowed_image_extensions()`): a camera's `.hif` HEIF was refused
+  with `error.400.file_type_not_allowed`. The bytes decide the format; the
+  allowlist only widens.
+- **`cdn.import_from_url`** (provider avatars at sign-in): accepts a generic or
+  missing `Content-Type` (`application/octet-stream`, `binary/octet-stream`,
+  none) — the magic bytes and a full decode decide, as before; waits
+  `IMPORT_SANITIZE_QUEUE_WAIT_S` (default 1 s) for a sanitiser slot instead of
+  `SANITIZE_QUEUE_WAIT_S` (10 s), then fails with code `sanitizer_busy`; maps
+  refusals to `image_too_many_pixels` / `image_too_large` /
+  `image_not_sanitizable`; logs every refusal once at WARNING. The whole
+  import (fetch + sanitise) runs under `IMPORT_DEADLINE_S` (default 5 s), so
+  a slow provider or a slow decode cannot hold a sign-in for the full
+  `SANITIZE_TIMEOUT_S`: the deadline is checked between network reads (each
+  still bounded by `IMPORT_FROM_URL_TIMEOUT`, so the overrun is at most one
+  read), and what is left of it is the sanitiser's timeout and queue wait;
+  past it the code is `deadline_exceeded`. New `fetch.fetch_image()` returns
+  the bytes with content type and hosts (`fetch_image_bytes` unchanged) and
+  takes an optional `deadline`.
+- **Lossless WebP falls back to the quality ladder.** A lossless WebP (still
+  or every frame of an animation) is re-encoded lossless, then at maximum
+  compression, and when both are over `MAX_STORED_IMAGE_SIZE` it steps down
+  the lossy ladder (95 -> 90 -> 85 -> 80) before a still is downscaled or an
+  animation is refused. Without this, a near-cap animated lossless WebP that
+  0.34 stored as lossy quality 95 would have answered 413.
+- **An already-optimised PNG at the cap is downscaled, not refused.** libvips
+  re-encodes it larger (a palette PNG becomes RGB, an external optimiser's
+  gains are lost), at default and at maximum compression, so the stored
+  original is a downscaled PNG (`reencode_report.downscaled`). It answers
+  `413` only when the time budget (60 % of `SANITIZE_TIMEOUT_S`) runs out
+  before a downscale fits; that case is kept and logged with every attempt.
+- **A sanitiser stopped by the time budget or killed by SIGKILL answers 503,
+  not 400.** 0.34.1 answered `400 error.400.image_not_sanitizable` ("re-export
+  the file") for a child that hit `SANITIZE_TIMEOUT_S` or was killed by the
+  kernel OOM killer; both are capacity, not the file. They now raise
+  `geostrip.LocationStripInterrupted` (a `LocationStripUnavailable`), logged
+  at WARNING, answered `503 error.503.image_decoder_unavailable` with
+  `Retry-After: 5` (`cdn.import_from_url`: `image_decoder_unavailable`, or
+  `deadline_exceeded` past the import deadline). SIGSEGV, SIGABRT and SIGBUS
+  still blame the file (libvips failing on damaged input).
+- **Worker exit codes are one table.** `_sanitize_worker.EXIT_CODES` /
+  `geostrip.EXIT_MEANINGS`: 0 ok, 3 refused, 4 no image stack (0.34.1's
+  meaning, unchanged), 5 over the pixel cap (`LocationStripTooManyPixels`).
+  `tests/test_strip_location.py` pins the table and the uniqueness of every
+  `EXIT_*` constant, so a new code cannot reuse a number.
+- **Every in-process libvips call passes the after-fork guard.** 0.34.1 guarded
+  the variant pipelines only; the video poster (`_write_poster`), the inline
+  preview encode, the import-from-URL decode, `decode_dimensions` (upload
+  validation, `Image.save`) and the header read in `process_image_async` ran
+  libvips unguarded and could still hang in a child forked with live libvips
+  threads. One entry now: `decoders.vips()` / `decoders.guarded_pyvips` run
+  `forksafety.ensure_usable()` before libvips is touched;
+  `tests/test_libvips_entry_points.py` enumerates the package source and
+  fails when any other module imports pyvips. In such a child an upload
+  answers `503 error.503.image_decoder_unavailable`, `cdn.import_from_url`
+  `image_decoder_unavailable`, `Image.save` and `process_image_async` raise
+  (no 1x1 placeholder, no queued variants).
+- **Fork-hook messages.** The ERROR no longer assumes host code ran libvips at
+  import: a process that legitimately runs libvips and forks (`os.fork`, a
+  `multiprocessing` pool with the `fork` start method) waits up to
+  `forksafety.FORK_WAIT_S` per fork and is told to use `spawn`/`forkserver`.
+  Thread detection (the `libvips worker` name in `/proc/self/task/*/comm`) is
+  stated as verified on libvips 8.14, 8.16 and 8.18
+  (`forksafety.VERIFIED_LIBVIPS`); on Linux with `/proc` unreadable,
+  `install()` logs one WARNING that the hook is blind instead of doing nothing.
+- The ERROR logged when an image cannot be queued named a
+  `manage.py retry_unprocessed` command that does not exist; it now names the
+  `tasks.retry_unprocessed` beat entry and `manage.py regenerate_media --ids <id>`.
+- A malformed answer from the sanitiser child (missing or bad `ext`/`w`/`h`)
+  is a refusal (`error.400.image_not_sanitizable`), not a 500.
+- The admin's change form and changelist are rendered while the viewing
+  request is known (`ViewerAdminMixin`), so request-aware display columns see
+  the viewer.
+
 ## [0.34.1] - 2026-12-17
 
 Patch. No migration, no new setting, no new HTTP error key

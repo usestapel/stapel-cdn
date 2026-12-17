@@ -61,15 +61,61 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   bytes. `manage.py cdn_strip_location_metadata [--dry-run]` does the same for stored
   originals and variants (idempotent, under the sibling-group lock). Bounds:
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
-  uWSGI/mod_wsgi), `MAX_IMAGE_SIZE` on the re-encoded output; the child sees a minimal
-  environment (no application secrets). Residual: `validate_image_file` still reads
+  uWSGI/mod_wsgi); the child sees a minimal environment (no application secrets).
+  **Stored size** (0.35): `MAX_IMAGE_SIZE` is checked on the uploaded bytes only; the
+  child downscales anything over `MAX_STORED_PIXELS` (default 24 MP, orientation first;
+  `0` keeps full resolution) and, while over `MAX_STORED_IMAGE_SIZE` (default
+  `MAX_IMAGE_SIZE`), steps lossy quality 95 -> 90 -> 85 -> 80, re-encodes a lossless
+  PNG at maximum compression, tries a lossless WebP at maximum compression and then
+  down the lossy ladder, then downscales a still (at most 3 steps); animated images
+  are never resized, so an animated image still over the budget is the 413 that
+  remains (and so is a PNG already at maximum compression that a downscale cannot
+  bring under it within the time budget). What it did is `Image.reencode_report`. `cdn_strip_location_metadata` keeps
+  the resolution of old originals unless `--apply-stored-size-policy`.
+  **Source metadata** (0.35, `stapel_cdn.source_metadata`): the same child reads every
+  EXIF/GPS/XMP/IPTC field libvips exposes into bounded JSON (64 KiB, blobs as
+  `{"omitted": "<n> bytes"}`, derived `gps`/`captured_at`/`camera`), validated by
+  pydantic in the parent and stored on `Image.source_metadata`. `Image.PRIVATE_FIELDS`
+  names it; `tests/test_source_metadata.py` walks every serializer, URL, comm Function,
+  contract document and stored file for it, `tests/test_admin_private_fields.py` every
+  admin changelist lookup. Never add it to a serializer seam. Deleting a user directly
+  (admin "delete user", `user.delete()`, a queryset `delete()`) bypasses the GDPR
+  providers and `uploaded_by` is `SET_NULL`, so a `pre_delete` receiver on the user
+  model and its proxies (`erasure.clear_private_fields_on_user_delete`) first clears
+  every `PRIVATE_FIELDS` column on that user's media rows, inside the delete's
+  transaction. Not covered: a raw SQL `DELETE`, `QuerySet._raw_delete()` or anything
+  else that sends no `pre_delete`; run `erasure.clear_private_fields_of_owner(user_id)`
+  before such a delete.
+
+  *Privacy posture, plainly.* With the defaults (`PRESERVE_SOURCE_METADATA` on,
+  `SOURCE_METADATA_RETENTION_DAYS` unset) this library **keeps the place and time every
+  owned photo was taken, and the camera, for as long as the image exists**, so that
+  operators can answer for content. The served file never carries it. Readers: holders
+  of `cdn.view_image_source_metadata` (superusers implicitly) on the image change page
+  and through the "location in source metadata" list filter — both audited to
+  `STAPEL_ACCESS["AUDIT_SINK"]` (`cdn.source_metadata_viewed`,
+  `cdn.source_metadata_filtered`); no other admin lookup, ordering, search or filter
+  may touch it, for anyone (`admin.PrivateFieldsAdminMixin`, 400) — and the subject's
+  own GDPR export. Only rows with an owner hold it (the owner's account erasure clears
+  it on kept rows and deletes the rest); ownerless rows — `cdn.import_from_url`
+  avatars, service uploads, rows whose owner was erased — keep at most the `import`
+  provenance (hosts, content type, redirect count), never the file's EXIF. To hold
+  less: `SOURCE_METADATA_RETENTION_DAYS=<n>` clears it on rows older than n days
+  (`tasks.purge_source_metadata` via `get_cdn_beat_schedule()`, or
+  `manage.py cdn_purge_source_metadata` from cron; `checks.W021`), and
+  `PRESERVE_SOURCE_METADATA=false` keeps none. Residual: `validate_image_file` still reads
   image headers (dimensions, pixel cap) in the web process before the child runs;
   that read is header-only and was there before 0.34. `checks.W018` warns when HEIC is
   allowed but this libvips cannot decode HEVC (iPhone uploads would be refused).
-  Refusals blame the file only when the child judged it (exit 3) or crashed on it
-  (signal); a sanitiser that cannot run (no pyvips/libvips in `SANITIZE_PYTHON`,
-  cannot start, any other exit) answers `503 error.503.image_decoder_unavailable`
-  with an ERROR log (`geostrip.LocationStripUnavailable`), and `checks.E020`
+  Refusals blame the file only when the child judged it (exit 3, exit 5 for the pixel
+  cap) or crashed on it (SIGSEGV, SIGABRT, SIGBUS); a sanitiser that cannot run (no
+  pyvips/libvips in `SANITIZE_PYTHON`: exit 4; cannot start; any other exit) answers
+  `503 error.503.image_decoder_unavailable` with an ERROR log
+  (`geostrip.LocationStripUnavailable`), and so does a child stopped by the timeout or
+  killed by SIGKILL (the OOM killer; `geostrip.LocationStripInterrupted`, WARNING,
+  `Retry-After: 5`). Worker exit codes are one table (`_sanitize_worker.EXIT_CODES`,
+  `geostrip.EXIT_MEANINGS`, pinned by `tests/test_strip_location.py`): a new code takes
+  a new number. `checks.E020`
   (Error, independent of `ENABLED_SUBMODULES`) / `W019` say so at boot. A
   deployment without libvips turns the sanitiser off explicitly
   (`STRIP_LOCATION_METADATA: False`); `REQUIRE_DECODER: False` alone does not.
@@ -86,8 +132,19 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   `os.register_at_fork` hook: on Linux it logs an ERROR naming the pid and holds the
   fork until libvips retires those threads (up to `forksafety.FORK_WAIT_S`, 30 s);
   if they outlive that, libvips work in the child raises
-  `forksafety.LibvipsUnusableAfterFork` instead of hanging. Hosts: never run libvips
-  at import time or in `AppConfig.ready()`.
+  `forksafety.LibvipsUnusableAfterFork` instead of hanging (uploads answer 503,
+  `cdn.import_from_url` `image_decoder_unavailable`, tasks fail). Hosts: never run
+  libvips at import time or in `AppConfig.ready()` of a pool parent. A process that
+  legitimately runs libvips and also forks (`os.fork`, a `multiprocessing` pool with
+  the `fork` start method) waits up to `FORK_WAIT_S` on each fork within ~15 s of its
+  last libvips call, with the same ERROR; use the `spawn`/`forkserver` start method
+  there. Detection reads `/proc/self/task` and the `libvips worker` thread name
+  (verified on libvips 8.14, 8.16, 8.18: `forksafety.VERIFIED_LIBVIPS`); on Linux
+  with `/proc` unreadable, `install()` logs one WARNING that the hook is blind.
+  **One in-process entry**: every libvips call in this package outside the sanitiser
+  child goes through `decoders.vips()` / `decoders.guarded_pyvips`, which run the
+  after-fork guard; `tests/test_libvips_entry_points.py` fails when a module imports
+  pyvips directly.
   `manage.py cdn_backfill_media_meta` stamps render metadata on objects stored
   before the metadata pipeline existed (idempotent, resumable — see
   **Backfilling render metadata** below).
@@ -438,7 +495,7 @@ to it matches.
 | `file` | a media ref, `<prefix>/<hash>` | **the bytes**: every row over that content (identical bytes held by two principals are two rows over one blob) and the blob itself. References still attached are counted as `refs_stranded` and logged — the host is expected to have released its own first; leaving the bytes because a stale reference exists would be the wrong failure | `objects_removed`, `blobs_unlinked`, `renditions_removed`, `refs_stranded` |
 | `recording` | the recording id | **the entity's reference**: dropped from every object carrying `*/recording/<id>`; an object left with no references at all is destroyed with its blob, an object another entity still uses keeps serving | `refs_removed`, `objects_removed`, `blobs_unlinked`, `renditions_removed`, `objects_kept_referenced` |
 | `workspace` | the workspace id | the same, for `*/workspace/<id>`. Media attached to *entities inside* the workspace is erased through those entities' own subjects — each owner library requests its own | same as `recording` |
-| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): the user's unreferenced media is destroyed (rows + bytes), media other content still references keeps serving with `uploaded_by` nulled | `objects_removed`, `objects_anonymized` |
+| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): the user's unreferenced media is destroyed (rows + bytes), media other content still references keeps serving with `uploaded_by` nulled and its `PRIVATE_FIELDS` (`Image.source_metadata`: where the photo was taken) cleared | `objects_removed`, `objects_anonymized` |
 
 Rules the subscriber keeps:
 
@@ -600,6 +657,11 @@ zero decorators added.
 - **Importing `stapel_cdn` from another Stapel module.** Cross-module calls go through
   `stapel_core.comm.call("cdn.media_exists", ...)` / `call("cdn.refs_sync", ...)` or the
   bus (`sync_cdn_refs` in stapel-core). Modules never import each other.
+- **Serving `Image.source_metadata`** (a serializer seam field, a describe key, a host
+  endpoint that dumps the row). It holds where the photo was taken; the admin
+  (permission-gated, audited) and the subject's GDPR export are its only readers.
+  Parsing EXIF/XMP in the web process is the same mistake from the other side: the
+  bytes are attacker-written, which is why the sanitiser child reads them.
 - **Mutating `refs` JSONField directly.** Ref bookkeeping is transactional
   (`select_for_update` in `services.apply_ref_sync`); go through `cdn.refs_sync`,
   `RefSyncView`, or the `cdn.ref.sync` bus event. Direct writes race with concurrent syncs

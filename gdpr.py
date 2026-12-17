@@ -30,9 +30,13 @@ class CDNGDPRProvider(GDPRProvider):
     def export(self, user_id: int) -> dict:
         from .models import File, Image, Video
 
+        # source_metadata is the subject's own data (what their file carried,
+        # GPS included): it belongs in their export (Art. 15) even though it
+        # is never served anywhere else.
         images = list(Image.objects.filter(uploaded_by_id=user_id).values(
             'original_filename', 'file_extension', 'type',
             'original_width', 'original_height', 'original_size', 'created_at',
+            'source_metadata',
         ))
         videos = list(Video.objects.filter(uploaded_by_id=user_id).values(
             'original_filename', 'file_extension',
@@ -69,11 +73,14 @@ class CDNGDPRProvider(GDPRProvider):
                         dest = staging_dir / obj.original_filename
                         shutil.copy2(obj.original.path, dest)
                         written.append(dest)
-                        metadata[key].append({
+                        entry = {
                             'filename': obj.original_filename,
                             'size':     obj.original_size,
                             'created_at': obj.created_at.isoformat(),
-                        })
+                        }
+                        if getattr(obj, 'source_metadata', None) is not None:
+                            entry['source_metadata'] = obj.source_metadata
+                        metadata[key].append(entry)
                 except (FileNotFoundError, ValueError):
                     pass
 
@@ -154,10 +161,15 @@ class CDNGDPRProvider(GDPRProvider):
         removed = self.purge_unreferenced(user_id)
         anonymized = 0
         for model in media_models():
-            # Files still referenced by other content — anonymise ownership only
+            # Files still referenced by other content — anonymise ownership,
+            # and drop what the upload carried about its owner (an image's
+            # source metadata holds the place it was taken).
+            private = [f for f in getattr(model, 'PRIVATE_FIELDS', ())]
             for obj in model.objects.filter(uploaded_by_id=user_id):
                 obj.uploaded_by = None
-                obj.save(update_fields=['uploaded_by'])
+                for field in private:
+                    setattr(obj, field, None)
+                obj.save(update_fields=['uploaded_by', *private])
                 anonymized += 1
         return {'objects_removed': removed, 'objects_anonymized': anonymized}
 

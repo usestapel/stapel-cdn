@@ -48,6 +48,10 @@ dependencies = [
     # `CDN_EXEMPT_FIELDS` and `cdn_claims_audit`, which `stapel_cdn.testing`
     # and this module's own exemptions read.
     "stapel-core>=0.105.0,<1.0",
+    # The boundary for attacker-written structured text: the EXIF/XMP/IPTC an
+    # upload carries arrives from the sanitiser child as JSON and is validated
+    # by stapel_cdn.source_metadata before it reaches a JSONB column.
+    "pydantic>=2.6,<3",
 ]
 
 [project.urls]

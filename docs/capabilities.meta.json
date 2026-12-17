@@ -47,6 +47,14 @@
         "urllib.request.urlopen(url)"
       ]
     },
+    "fetch_image": {
+      "kind": "gate_function",
+      "intent": "fetch_image_bytes plus what the fetch saw: a FetchedImage with the bytes, the declared Content-Type, the host asked for, the host that answered after redirects and the redirect count. Same SSRF hardening. Reach for it when the caller records provenance (cdn.import_from_url records provenance() for operators, admin-only — hosts, never the URL, whose query may be signed).",
+      "instead_of": [
+        "requests.get(url)",
+        "re-parsing the URL after fetch_image_bytes"
+      ]
+    },
     "detect_image_extension": {
       "kind": "gate_function",
       "intent": "Magic-byte content check for fetched or uploaded image bytes: reads the DETECTED format from the file signature — never the URL suffix or the Content-Type header — and confirms it with a real libvips decode, raising ImageImportError otherwise. Pair with fetch_image_bytes for any external-image intake: trusting a URL's own extension is how a '.jpg' that is actually an HTML/script payload reaches storage.",

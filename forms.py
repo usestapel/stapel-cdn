@@ -19,10 +19,13 @@ class ImageAdminForm(forms.ModelForm):
     class Meta:
         model = Image
         fields = "__all__"
+        # Admin-only rendering, never a form field (personal data, written
+        # once at upload).
+        exclude = ("source_metadata", "reencode_report")
         widgets = {
             "original": forms.FileInput(
                 attrs={
-                    "accept": "image/jpeg,image/png,image/gif,image/webp,image/avif,image/heic,image/heif,.avif,.heic,.heif"
+                    "accept": "image/jpeg,image/png,image/gif,image/webp,image/avif,image/heic,image/heif,.avif,.heic,.heif,.hif"
                 }
             )
         }

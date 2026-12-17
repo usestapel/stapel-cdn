@@ -602,7 +602,7 @@ class FileUploadSerializer(serializers.Serializer):
     """
 
     file = serializers.FileField(
-        help_text="The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif. Videos: mp4, webm, mov, avi, mkv, 3gp, m4v."
+        help_text="The file to upload. Images: jpg, jpeg, png, gif, webp, avif, heic, heif, hif. Videos: mp4, webm, mov, avi, mkv, 3gp, m4v."
     )
 
     def validate_file(self, value):
@@ -613,11 +613,18 @@ class FileUploadSerializer(serializers.Serializer):
         file_extension = value.name.split(".")[-1].lower()
 
         # Check if it's an allowed extension
-        allowed_extensions = list(cdn_settings.ALLOWED_IMAGE_EXTENSIONS) + list(
+        from .decoders import allowed_image_extensions
+
+        allowed_extensions = list(allowed_image_extensions()) + list(
             cdn_settings.ALLOWED_VIDEO_EXTENSIONS
         )
 
         if f".{file_extension}" not in allowed_extensions:
+            import logging
+
+            logging.getLogger("stapel_cdn.views").warning(
+                "upload refused: file type %r is not allowed", "." + file_extension[:16]
+            )
             raise StapelValidationError(ERR_400_FILE_TYPE_NOT_ALLOWED)
 
         return value

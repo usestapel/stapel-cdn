@@ -73,7 +73,9 @@ of at ``manage.py check`` / boot-smoke time.
   that says otherwise. Same shape as stapel-agent's W017: a beat schedule
   that runs *something* looks exactly like one that runs *this*. Silent
   when no schedule exists at all — a host may sweep from cron via
-  ``manage.py cdn_sweep_unclaimed`` and never touch beat.
+  ``manage.py cdn_sweep_unclaimed`` and never touch beat. ``W021`` is the
+  same for ``purge_source_metadata`` once ``SOURCE_METADATA_RETENTION_DAYS``
+  is set.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -106,6 +108,7 @@ W017_PRIVATE_URL_AUDIENCE = "stapel_cdn.private.W017"
 W018_HEIC_UNSANITIZABLE = "stapel_cdn.images.W018"
 W019_SANITIZER_NOT_RUNNABLE = "stapel_cdn.images.W019"
 E020_SANITIZER_NO_IMAGE_STACK = "stapel_cdn.images.E020"
+W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED = "stapel_cdn.tasks.W021"
 
 
 @checks.register("stapel_cdn")
@@ -445,6 +448,48 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
                 "from cron on a host that schedules outside beat."
             ),
             id=W013_SWEEP_NOT_SCHEDULED,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_source_metadata_purge_schedule(app_configs=None, **kwargs):
+    """W021 — a retention is set, this process runs beat, nothing purges.
+
+    ``SOURCE_METADATA_RETENTION_DAYS`` promises that what uploads carried
+    (GPS included) is cleared after N days; only
+    ``tasks.purge_source_metadata`` keeps that promise. Same shape and the
+    same blind spot as W013: silent without any beat schedule (a host may
+    run ``manage.py cdn_purge_source_metadata`` from cron, which this check
+    cannot see).
+    """
+    from django.conf import settings
+
+    from .source_metadata import retention_days
+    from .tasks import PURGE_SOURCE_METADATA_TASK_NAME
+
+    try:
+        days = retention_days()
+    except (TypeError, ValueError):
+        days = 0
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
+    if days is None or not schedule:
+        return []
+    for entry in schedule.values():
+        if isinstance(entry, dict) and entry.get("task") == PURGE_SOURCE_METADATA_TASK_NAME:
+            return []
+    return [
+        checks.Warning(
+            f"STAPEL_CDN['SOURCE_METADATA_RETENTION_DAYS'] is set but "
+            f"CELERY_BEAT_SCHEDULE has no entry for {PURGE_SOURCE_METADATA_TASK_NAME}: "
+            "image source metadata (GPS included) is kept past the retention "
+            "the setting promises.",
+            hint=(
+                "CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...} "
+                "(stapel_cdn.tasks) — or run `manage.py cdn_purge_source_metadata` "
+                "from cron on a host that schedules outside beat."
+            ),
+            id=W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED,
         )
     ]
 
