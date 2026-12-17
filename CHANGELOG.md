@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] — target 0.35.0
+## [0.35.0] - 2026-12-17
 
 **Behaviour change: stored originals are downscaled to 24 MP by default.** An
 upload larger than `MAX_STORED_PIXELS` (default `24_000_000`, i.e. 6000x4000)
@@ -181,9 +181,9 @@ the upload field's description (`hif`). Pre-1.0 minor: behaviour changes, see
 - **An already-optimised PNG at the cap is downscaled, not refused.** libvips
   re-encodes it larger (a palette PNG becomes RGB, an external optimiser's
   gains are lost), at default and at maximum compression, so the stored
-  original is a downscaled PNG (`reencode_report.downscaled`). It answers
-  `413` only when the time budget (60 % of `SANITIZE_TIMEOUT_S`) runs out
-  before a downscale fits; that case is kept and logged with every attempt.
+  original is a downscaled PNG (`reencode_report.downscaled`). A still that
+  three downscale steps (each at least x0.5 per side) do not bring under the
+  budget is refused with `413`, logged with every attempt.
 - **A sanitiser stopped by the time budget or killed by SIGKILL answers 503,
   not 400.** 0.34.1 answered `400 error.400.image_not_sanitizable` ("re-export
   the file") for a child that hit `SANITIZE_TIMEOUT_S` or was killed by the
