@@ -105,6 +105,7 @@ from .geostrip import (
     LocationStripBusy,
     LocationStripRefused,
     LocationStripTooLarge,
+    LocationStripUnavailable,
     sanitize_upload,
 )
 from .ownership import create_media
@@ -203,6 +204,13 @@ def _validate_image_upload(uploaded_file):
 
 def _sanitize_refusal(exc):
     """The HTTP answer for an image the location-privacy pass refused."""
+    if isinstance(exc, LocationStripUnavailable):
+        # Not the uploader's file: geostrip logged the cause at ERROR.
+        return StapelErrorResponse(
+            503,
+            ERR_503_IMAGE_DECODER_UNAVAILABLE,
+            {"extension": getattr(exc, "extension", "") or "image"},
+        )
     logger.warning("image upload refused: %s", exc.reason)
     if isinstance(exc, LocationStripBusy):
         response = StapelErrorResponse(503, ERR_503_IMAGE_SANITIZER_BUSY)

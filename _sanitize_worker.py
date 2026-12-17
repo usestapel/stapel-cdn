@@ -5,19 +5,34 @@ timeout set by the parent, so a native crash (fuzzing found libvips aborting
 the interpreter on damaged input), a hang or a memory blow-up costs one
 disposable process and the upload is refused.
 
-Protocol: ``python -I -m stapel_cdn._sanitize_worker sanitize <kind> <max_pixels>`` or
-``... inspect``; the image bytes arrive on stdin. Success writes one JSON line
-and then, for ``sanitize``, the re-encoded bytes; exit 0. A refusal writes its
-reason to stderr and exits 3. Anything else (signal, abort) is the parent's
-"worker crashed" refusal.
+Protocol: ``python -I -m stapel_cdn._sanitize_worker sanitize <kind> <max_pixels>``,
+``... inspect`` or ``... probe``; the image bytes arrive on stdin. Success
+writes one JSON line and then, for ``sanitize``, the re-encoded bytes; exit 0.
+A refusal of the input writes its reason to stderr and exits 3. No image stack
+in this interpreter exits 4. A signal (libvips abort on damaged input) is the
+parent's "worker crashed" refusal; any other exit is an infrastructure failure.
+
+``probe`` is the capability check the boot checks need (can this libvips
+decode the HEIC on stdin?). It runs here, never in the caller: a libvips
+decode starts libvips worker threads, and a process that later forks (a
+Celery prefork parent, ``gunicorn --preload``) hands its children a thread
+pool whose threads do not exist there; the first threaded libvips call in the
+child then waits forever.
 """
 import json
 import os
 import sys
 
+EXIT_REFUSED = 3
+EXIT_NO_IMAGE_STACK = 4
+
 os.environ.setdefault("VIPS_WARNING", "0")
 
-import pyvips  # noqa: E402
+try:
+    import pyvips
+except Exception as exc:  # ImportError, or OSError when libvips itself is missing
+    sys.stderr.write("image stack unavailable: cannot import pyvips (%s)\n" % exc)
+    sys.exit(EXIT_NO_IMAGE_STACK)
 
 JPEG_QUALITY = 95
 FORBIDDEN_FIELDS = {"exif-data", "xmp-data", "iptc-data", "photoshop-data", "other-data"}
@@ -27,7 +42,17 @@ MARKERS = (b"Exif\x00\x00", b"<x:xmpmeta", b"<?xpacket", b"Photoshop 3.0\x00", b
 
 def refuse(reason):
     sys.stderr.write(reason + "\n")
-    sys.exit(3)
+    sys.exit(EXIT_REFUSED)
+
+
+def probe(data):
+    try:
+        pyvips.Image.new_from_buffer(data, "").write_to_buffer(".png")
+        heic = True
+    except Exception:
+        heic = False
+    version = "%d.%d.%d" % tuple(pyvips.version(i) for i in range(3))
+    sys.stdout.buffer.write(json.dumps({"heic": heic, "libvips": version}).encode() + b"\n")
 
 
 def leftovers(data):
@@ -88,6 +113,8 @@ def main():
     try:
         if sys.argv[1] == "inspect":
             sys.stdout.buffer.write(json.dumps({"fields": leftovers(data)}).encode() + b"\n")
+        elif sys.argv[1] == "probe":
+            probe(data)
         else:
             sanitize(data, sys.argv[2], int(sys.argv[3]))
     except SystemExit:

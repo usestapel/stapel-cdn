@@ -66,6 +66,28 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   image headers (dimensions, pixel cap) in the web process before the child runs;
   that read is header-only and was there before 0.34. `checks.W018` warns when HEIC is
   allowed but this libvips cannot decode HEVC (iPhone uploads would be refused).
+  Refusals blame the file only when the child judged it (exit 3) or crashed on it
+  (signal); a sanitiser that cannot run (no pyvips/libvips in `SANITIZE_PYTHON`,
+  cannot start, any other exit) answers `503 error.503.image_decoder_unavailable`
+  with an ERROR log (`geostrip.LocationStripUnavailable`), and `checks.E020`
+  (Error, independent of `ENABLED_SUBMODULES`) / `W019` say so at boot. A
+  deployment without libvips turns the sanitiser off explicitly
+  (`STRIP_LOCATION_METADATA: False`); `REQUIRE_DECODER: False` alone does not.
+  **Sibling packages' test suites** that store images through this app: install
+  `stapel-cdn[images]` plus the system libvips, or set
+  `STAPEL_CDN["STRIP_LOCATION_METADATA"] = False` in the test settings.
+- **Fork safety** (`stapel_cdn.forksafety`): nothing in this library runs a libvips
+  pipeline in a process that may fork (boot checks ask the sanitiser child via
+  `geostrip.sanitizer_capabilities()`; `ready()` and module imports only load the
+  library). A libvips pipeline leaves idle "libvips worker" threads for ~15 s; a
+  Celery prefork parent or a `gunicorn --preload` master that forks in that window
+  hands its children a pool without threads, and their first threaded libvips call
+  can hang forever (always on a 2-CPU host). `ready()` installs an
+  `os.register_at_fork` hook: on Linux it logs an ERROR naming the pid and holds the
+  fork until libvips retires those threads (up to `forksafety.FORK_WAIT_S`, 30 s);
+  if they outlive that, libvips work in the child raises
+  `forksafety.LibvipsUnusableAfterFork` instead of hanging. Hosts: never run libvips
+  at import time or in `AppConfig.ready()`.
   `manage.py cdn_backfill_media_meta` stamps render metadata on objects stored
   before the metadata pipeline existed (idempotent, resumable — see
   **Backfilling render metadata** below).
