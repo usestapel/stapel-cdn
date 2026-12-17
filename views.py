@@ -104,9 +104,11 @@ from .dto import (
 from .metadata import DESCRIBE_MANY_LIMIT
 from .geostrip import (
     LocationStripBusy,
+    LocationStripInterrupted,
     LocationStripRefused,
     LocationStripTooLarge,
     LocationStripTooManyPixels,
+    LocationStripUnavailable,
     sanitize_upload,
 )
 from .ownership import create_media
@@ -220,6 +222,16 @@ def _too_many_pixels(width, height, cap):
 
 def _sanitize_refusal(exc):
     """The HTTP answer for an image the location-privacy pass refused."""
+    if isinstance(exc, LocationStripUnavailable):
+        # Not the uploader's file: geostrip logged the cause.
+        response = StapelErrorResponse(
+            503,
+            ERR_503_IMAGE_DECODER_UNAVAILABLE,
+            {"extension": getattr(exc, "extension", "") or "image"},
+        )
+        if isinstance(exc, LocationStripInterrupted):
+            response["Retry-After"] = "5"  # timeout / OOM kill: capacity, may pass on retry
+        return response
     logger.warning("image upload refused: %s", exc.reason)
     if isinstance(exc, LocationStripTooManyPixels):
         return _too_many_pixels(exc.width, exc.height, int(cdn_settings.MAX_IMAGE_PIXELS))

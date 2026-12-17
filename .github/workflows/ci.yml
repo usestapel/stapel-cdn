@@ -21,7 +21,9 @@ jobs:
           cache: pip
 
       - name: Install libvips (pyvips runtime dependency)
-        run: sudo apt-get update && sudo apt-get install -y libvips-dev
+        # libde265: the HEVC decoder plugin, so HEIC really decodes and the
+        # fork-safety and HEIC tests run instead of skipping.
+        run: sudo apt-get update && sudo apt-get install -y libvips-dev libheif-plugin-libde265
 
       - name: Install
         run: pip install -e ".[all]" || pip install -e .
@@ -70,6 +72,8 @@ jobs:
           # Sibling imports must resolve from what pyproject.toml declares, not
           # from whatever happens to be on the box (library-standard, SIB001).
           STAPEL_TEST_STRICT_SIBLINGS: "1"
+          # tests/test_fork_safety.py fails instead of skipping without HEVC.
+          STAPEL_TEST_REQUIRE_HEVC: "1"
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -109,7 +113,9 @@ jobs:
           cache: pip
 
       - name: Install libvips (pyvips runtime dependency)
-        run: sudo apt-get update && sudo apt-get install -y libvips-dev
+        # libde265: the HEVC decoder plugin, so HEIC really decodes and the
+        # fork-safety and HEIC tests run instead of skipping.
+        run: sudo apt-get update && sudo apt-get install -y libvips-dev libheif-plugin-libde265
 
       - name: Install
         run: pip install -e ".[all]" pytest pytest-django "psycopg[binary]" && pip install -e ".[test]"
@@ -136,7 +142,9 @@ jobs:
           cache: pip
 
       - name: Install libvips (pyvips runtime dependency)
-        run: sudo apt-get update && sudo apt-get install -y libvips-dev
+        # libde265: the HEVC decoder plugin, so HEIC really decodes and the
+        # fork-safety and HEIC tests run instead of skipping.
+        run: sudo apt-get update && sudo apt-get install -y libvips-dev libheif-plugin-libde265
 
       - name: Install stapel-core
         run: pip install git+https://github.com/usestapel/stapel-core.git
@@ -184,6 +192,8 @@ jobs:
           # Sibling imports must resolve from what pyproject.toml declares, not
           # from whatever happens to be on the box (library-standard, SIB001).
           STAPEL_TEST_STRICT_SIBLINGS: "1"
+          # tests/test_fork_safety.py fails instead of skipping without HEVC.
+          STAPEL_TEST_REQUIRE_HEVC: "1"
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

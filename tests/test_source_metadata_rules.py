@@ -5,7 +5,7 @@
   owner was already erased keeps at most the import provenance; the strip
   command never captures into such rows.
 * ``SOURCE_METADATA_RETENTION_DAYS`` (default ``None`` = keep while the image
-  exists) clears it on older rows: task, beat entry, command, W020.
+  exists) clears it on older rows: task, beat entry, command, W021.
 * The child never refuses an image because its metadata could not be read;
   it bounds the document in linear time; dates are real dates; text carries
   no bidi overrides or line separators; ``VALUE_CAP`` holds.
@@ -197,7 +197,7 @@ class TestRetention:
 
     def test_w020_when_beat_runs_without_the_purge(self, settings):
         from stapel_cdn.checks import (
-            W020_SOURCE_METADATA_PURGE_NOT_SCHEDULED,
+            W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED,
             check_source_metadata_purge_schedule,
         )
         from stapel_cdn.tasks import PURGE_SOURCE_METADATA_TASK_NAME
@@ -206,7 +206,7 @@ class TestRetention:
         with override_settings(CELERY_BEAT_SCHEDULE=other):
             assert check_source_metadata_purge_schedule() == []  # no retention: nothing promised
             settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SOURCE_METADATA_RETENTION_DAYS": 30}
-            assert [f.id for f in check_source_metadata_purge_schedule()] == [W020_SOURCE_METADATA_PURGE_NOT_SCHEDULED]
+            assert [f.id for f in check_source_metadata_purge_schedule()] == [W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED]
         with override_settings(CELERY_BEAT_SCHEDULE={**other, "p": {"task": PURGE_SOURCE_METADATA_TASK_NAME}}):
             assert check_source_metadata_purge_schedule() == []
         with override_settings(CELERY_BEAT_SCHEDULE={}):

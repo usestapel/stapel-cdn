@@ -10,12 +10,21 @@ Protocol::
     python -I -m stapel_cdn._sanitize_worker sanitize <kind> <max_pixels> \
         <max_stored_pixels> <budget_bytes> <deadline_s> <want_meta 0|1>
     python -I -m stapel_cdn._sanitize_worker inspect
+    python -I -m stapel_cdn._sanitize_worker probe
 
 The image bytes arrive on stdin. Success writes one JSON header line, then
 ``meta_bytes`` bytes of source-metadata JSON (``sanitize`` only), then the
-re-encoded image; exit 0. A refusal writes its reason to stderr and exits 3
-(4 for the pixel cap). Anything else (signal, abort) is the parent's "worker
-crashed" refusal.
+re-encoded image; exit 0. Exit codes (:data:`EXIT_CODES`): a refusal of the
+input writes its reason to stderr and exits 3 (5 for the pixel cap); no image
+stack in this interpreter exits 4. A signal is classified by the parent
+(``geostrip``); any other exit is an infrastructure failure.
+
+``probe`` is the capability check the boot checks need (can this libvips
+decode the HEIC on stdin?). It runs here, never in the caller: a libvips
+decode starts libvips worker threads, and a process that later forks (a
+Celery prefork parent, ``gunicorn --preload``) hands its children a thread
+pool whose threads do not exist there; the first threaded libvips call in the
+child then waits forever.
 
 Source metadata is read from the same decode, here, and never in the web
 process: the EXIF/XMP/IPTC of an upload is attacker-written text. What
@@ -32,9 +41,27 @@ import struct
 import sys
 import time
 
+#: Worker exit codes. Every code has exactly one meaning; the parent maps
+#: them in ``geostrip._run_worker`` and ``tests/test_strip_location.py``
+#: pins the table, so a new code cannot reuse a taken number.
+EXIT_OK = 0
+EXIT_REFUSED = 3
+EXIT_NO_IMAGE_STACK = 4
+EXIT_TOO_MANY_PIXELS = 5
+EXIT_CODES = {
+    EXIT_OK: "ok",
+    EXIT_REFUSED: "refused",
+    EXIT_NO_IMAGE_STACK: "no_image_stack",
+    EXIT_TOO_MANY_PIXELS: "too_many_pixels",
+}
+
 os.environ.setdefault("VIPS_WARNING", "0")
 
-import pyvips  # noqa: E402
+try:
+    import pyvips
+except Exception as exc:  # ImportError, or OSError when libvips itself is missing
+    sys.stderr.write("image stack unavailable: cannot import pyvips (%s)\n" % exc)
+    sys.exit(EXIT_NO_IMAGE_STACK)
 
 #: Encoder quality ladder for lossy outputs, tried in order until the result
 #: fits the stored-size budget; then the image is downscaled (at most
@@ -60,9 +87,6 @@ BINARY_FORMATS = ("Undefined", "Byte", "SByte")
 MAX_ENTRIES = 1024
 KEY_CAP = 96
 
-EXIT_REFUSED = 3
-EXIT_TOO_MANY_PIXELS = 4
-
 #: IPTC-IIM record 2 datasets worth naming (others keep their number).
 IPTC_NAMES = {
     5: "ObjectName", 25: "Keywords", 55: "DateCreated", 60: "TimeCreated",
@@ -80,6 +104,16 @@ _EXIF_TAIL = re.compile(r", ([A-Za-z]+), (\d+) components, (\d+) bytes\)$")
 def refuse(reason, code=EXIT_REFUSED):
     sys.stderr.write(reason + "\n")
     sys.exit(code)
+
+
+def probe(data):
+    try:
+        pyvips.Image.new_from_buffer(data, "").write_to_buffer(".png")
+        heic = True
+    except Exception:
+        heic = False
+    version = "%d.%d.%d" % tuple(pyvips.version(i) for i in range(3))
+    sys.stdout.buffer.write(json.dumps({"heic": heic, "libvips": version}).encode() + b"\n")
 
 
 def leftovers(data):
@@ -504,6 +538,8 @@ def main():
     try:
         if sys.argv[1] == "inspect":
             sys.stdout.buffer.write(json.dumps({"fields": leftovers(data)}).encode() + b"\n")
+        elif sys.argv[1] == "probe":
+            probe(data)
         else:
             args = sys.argv[2:]
             sanitize(

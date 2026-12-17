@@ -24,6 +24,12 @@ of at ``manage.py check`` / boot-smoke time.
   unreadable). This is the defect class E004 exists for: a setting the library
   offers but the deployment cannot honour (same family as CFG006), detectable
   statically at boot rather than as a 503 on somebody's avatar.
+* **images** (``E020``) — ``STRIP_LOCATION_METADATA`` is on and the
+  sanitiser's interpreter (``SANITIZE_PYTHON``, default this one) cannot import
+  pyvips/libvips: every image upload is refused with 503. Independent of
+  ``ENABLED_SUBMODULES``. ``W019`` is the same outcome for a child that cannot
+  start at all. Both ask the sanitiser child; no check decodes an image in this
+  process, because Celery runs the checks in its prefork parent (forksafety.py).
 * **video** (``E002``) — VPS/prod-only submodule (cdn-modularity.md §3:
   never installed in the stapel-studio devcontainer). Only checked once a
   host project opts in via ``"video"`` in ``STAPEL_CDN["ENABLED_SUBMODULES"]``.
@@ -67,7 +73,7 @@ of at ``manage.py check`` / boot-smoke time.
   that says otherwise. Same shape as stapel-agent's W017: a beat schedule
   that runs *something* looks exactly like one that runs *this*. Silent
   when no schedule exists at all — a host may sweep from cron via
-  ``manage.py cdn_sweep_unclaimed`` and never touch beat. ``W020`` is the
+  ``manage.py cdn_sweep_unclaimed`` and never touch beat. ``W021`` is the
   same for ``purge_source_metadata`` once ``SOURCE_METADATA_RETENTION_DAYS``
   is set.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
@@ -101,7 +107,8 @@ W016_PRIVATE_MEDIA_PUBLIC = "stapel_cdn.private.W016"
 W017_PRIVATE_URL_AUDIENCE = "stapel_cdn.private.W017"
 W018_HEIC_UNSANITIZABLE = "stapel_cdn.images.W018"
 W019_SANITIZER_NOT_RUNNABLE = "stapel_cdn.images.W019"
-W020_SOURCE_METADATA_PURGE_NOT_SCHEDULED = "stapel_cdn.tasks.W020"
+E020_SANITIZER_NO_IMAGE_STACK = "stapel_cdn.images.E020"
+W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED = "stapel_cdn.tasks.W021"
 
 
 @checks.register("stapel_cdn")
@@ -123,7 +130,10 @@ def check_submodule_binaries(app_configs=None, **kwargs):
                 "is not importable — libvips is the only image decoder this "
                 "library has. Upload validation cannot verify that a file is "
                 "an image, Image.save() falls back to 1x1 placeholder "
-                "dimensions, and variant generation cannot run at all.",
+                "dimensions, and variant generation cannot run at all. With "
+                "STAPEL_CDN['STRIP_LOCATION_METADATA'] on (the default) every "
+                "image upload is refused with 503 "
+                "error.503.image_decoder_unavailable (see E020).",
                 hint="Install the system libvips library (apt: "
                      "libvips-dev) and `pip install stapel-cdn[images]`, or "
                      "remove 'images' from ENABLED_SUBMODULES to run this "
@@ -444,7 +454,7 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
 
 @checks.register("stapel_cdn")
 def check_source_metadata_purge_schedule(app_configs=None, **kwargs):
-    """W020 — a retention is set, this process runs beat, nothing purges.
+    """W021 — a retention is set, this process runs beat, nothing purges.
 
     ``SOURCE_METADATA_RETENTION_DAYS`` promises that what uploads carried
     (GPS included) is cleared after N days; only
@@ -479,7 +489,7 @@ def check_source_metadata_purge_schedule(app_configs=None, **kwargs):
                 "(stapel_cdn.tasks) — or run `manage.py cdn_purge_source_metadata` "
                 "from cron on a host that schedules outside beat."
             ),
-            id=W020_SOURCE_METADATA_PURGE_NOT_SCHEDULED,
+            id=W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED,
         )
     ]
 
@@ -917,16 +927,23 @@ def check_private_url_audience(app_configs=None, **kwargs):
 
 @checks.register("stapel_cdn")
 def check_heic_sanitizable(app_configs=None, **kwargs):
-    """W018: HEIC/HEIF is allowed and location stripping is on, but this libvips
-    cannot decode HEVC, so every iPhone upload would be refused."""
-    from . import decoders, geostrip
+    """W018: HEIC/HEIF is allowed and location stripping is on, but the
+    sanitiser's libvips cannot decode HEVC, so every iPhone upload would be
+    refused. Asked of the sanitiser child: never decode in this process (see
+    :func:`geostrip.sanitizer_capabilities`)."""
+    from . import geostrip
     from .conf import cdn_settings
 
-    if not cdn_settings.STRIP_LOCATION_METADATA or not decoders.available():
+    if not cdn_settings.STRIP_LOCATION_METADATA:
         return []
     allowed = {e.lower() for e in cdn_settings.ALLOWED_IMAGE_EXTENSIONS}
-    if not allowed & {".heic", ".heif"} or geostrip.heic_decodes():
+    if not allowed & {".heic", ".heif"}:
         return []
+    try:
+        if geostrip.sanitizer_capabilities()["heic"]:
+            return []
+    except geostrip.LocationStripRefused:
+        return []  # the sanitiser cannot run at all: E020/W019 say so
     return [
         checks.Warning(
             "STAPEL_CDN['STRIP_LOCATION_METADATA'] is on and .heic/.heif uploads "
@@ -941,29 +958,44 @@ def check_heic_sanitizable(app_configs=None, **kwargs):
     ]
 
 
-#: A 1x1 PNG for the sanitiser smoke test.
-_SMOKE_PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082"
-)
-
-
 @checks.register("stapel_cdn")
 def check_sanitizer_runs(app_configs=None, **kwargs):
-    """W019: the sanitising child cannot run (wrong interpreter, package not importable)."""
-    from . import decoders, geostrip
+    """E020: no image stack where the sanitiser runs; W019: the child cannot run.
+
+    Either way every image upload is refused (503 image_decoder_unavailable).
+    Independent of ENABLED_SUBMODULES: the sanitiser runs whenever
+    STRIP_LOCATION_METADATA is on.
+    """
+    from . import geostrip
     from .conf import cdn_settings
 
-    if not cdn_settings.STRIP_LOCATION_METADATA or not decoders.available():
+    if not cdn_settings.STRIP_LOCATION_METADATA:
         return []
     try:
-        geostrip.sanitize_image(_SMOKE_PNG)
-    except Exception as exc:
+        geostrip.sanitizer_capabilities()
+    except geostrip.LocationStripRefused as exc:
+        reason = getattr(exc, "reason", str(exc))
+        if isinstance(exc, geostrip.LocationStripNoImageStack):
+            return [
+                checks.Error(
+                    "STAPEL_CDN['STRIP_LOCATION_METADATA'] is on but pyvips/libvips "
+                    f"is not importable by the image sanitiser ({reason}): every "
+                    "image upload will be refused with "
+                    "503 error.503.image_decoder_unavailable.",
+                    hint="Install the image stack (`pip install stapel-cdn[images]` "
+                         "and the system libvips, apt: libvips-dev) into the "
+                         "interpreter the sanitiser runs (STAPEL_CDN['SANITIZE_PYTHON'], "
+                         "default: this one), or set "
+                         "STAPEL_CDN['STRIP_LOCATION_METADATA'] = False on a "
+                         "deployment that stores no images.",
+                    id=E020_SANITIZER_NO_IMAGE_STACK,
+                )
+            ]
         return [
             checks.Warning(
                 "STAPEL_CDN['STRIP_LOCATION_METADATA'] is on but the image "
-                f"sanitiser child cannot run ({exc}); every image upload will be "
-                "refused (error.400.image_not_sanitizable).",
+                f"sanitiser child cannot run ({reason}); every image upload will be "
+                "refused (503 error.503.image_decoder_unavailable).",
                 hint="Set STAPEL_CDN['SANITIZE_PYTHON'] to the interpreter of the "
                      "environment stapel_cdn is installed in (under uWSGI/mod_wsgi "
                      "sys.executable is the server); the child runs "

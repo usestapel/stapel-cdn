@@ -24,9 +24,10 @@ compression (lossless), then bounded downscales (``_sanitize_worker``;
 to drop (``stapel_cdn.source_metadata``), so EXIF is never parsed here.
 
 The result is read back and refused when any metadata field or marker is
-still there. Anything that cannot be decoded, exceeds the pixel cap or the
-time budget raises :class:`LocationStripRefused`; the caller must not store
-the input.
+still there. Anything that cannot be decoded or exceeds the pixel cap raises
+:class:`LocationStripRefused`; a sanitiser that cannot run, runs out of time
+or is killed by the OOM killer raises :class:`LocationStripUnavailable` (503).
+Either way the caller must not store the input.
 """
 from __future__ import annotations
 
@@ -59,7 +60,7 @@ _slots: threading.BoundedSemaphore | None = None
 
 
 #: A real 16x16 HEIC (HEVC) for the boot check: can this libvips decode what an
-#: iPhone uploads? Trusted bytes, decoded in-process.
+#: iPhone uploads? Decoded by the sanitiser child (:func:`sanitizer_capabilities`).
 HEIC_PROBE = base64.b64decode(
     "AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAABw21ldGEAAAAAAAAAIWhkbHIA"
     "AAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAA"
@@ -104,6 +105,44 @@ class LocationStripTooManyPixels(LocationStripRefused):
 
         found = re.search(r"\((\d+)x(\d+)\)", reason)
         self.width, self.height = (int(found[1]), int(found[2])) if found else (None, None)
+
+
+class LocationStripUnavailable(LocationStripRefused):
+    """The sanitiser cannot run in this deployment; the file was never judged.
+
+    No image stack in the sanitiser's interpreter, the child cannot be started,
+    or it failed before reading the image. An operator's problem: callers
+    answer ``503 error.503.image_decoder_unavailable``, never "bad file".
+    """
+
+
+class LocationStripNoImageStack(LocationStripUnavailable):
+    """pyvips/libvips is not importable where the sanitiser runs."""
+
+
+class LocationStripInterrupted(LocationStripUnavailable):
+    """The child was stopped before it judged the file: the time budget
+    (``SANITIZE_TIMEOUT_S`` or an import's remaining deadline) ran out, or it
+    was killed by SIGKILL (in practice the kernel OOM killer). Capacity, not
+    the file: 503, and the client may retry."""
+
+
+#: Exit codes of ``_sanitize_worker`` (kept in step with the worker's
+#: ``EXIT_CODES``; ``tests/test_strip_location.py`` pins both tables).
+_EXIT_OK = 0
+_EXIT_REFUSED = 3
+_EXIT_NO_IMAGE_STACK = 4
+_EXIT_TOO_MANY_PIXELS = 5
+#: What each exit means to the caller: the exception class it raises.
+EXIT_MEANINGS = {
+    _EXIT_OK: None,
+    _EXIT_REFUSED: LocationStripRefused,
+    _EXIT_NO_IMAGE_STACK: LocationStripNoImageStack,
+    _EXIT_TOO_MANY_PIXELS: LocationStripTooManyPixels,
+}
+#: Signals that stop the child for reasons outside the file. SIGSEGV, SIGABRT
+#: and SIGBUS stay with the file (libvips failing on damaged input).
+_INFRASTRUCTURE_SIGNALS = frozenset({9})  # SIGKILL
 
 
 @dataclass(frozen=True)
@@ -152,12 +191,40 @@ def _acquire_slot(queue_wait: float | None = None) -> threading.BoundedSemaphore
     return slots
 
 
+def _unavailable(reason: str, cls=None) -> LocationStripUnavailable:
+    cls = cls or LocationStripUnavailable
+    logger.error(
+        "image sanitiser unavailable, uploads are refused with 503 until an "
+        "operator fixes it: %s (interpreter %s)", reason, _interpreter(),
+    )
+    return cls(reason)
+
+
+def _interrupted(reason: str) -> LocationStripInterrupted:
+    logger.warning(
+        "image sanitiser interrupted, the upload is refused with 503 and may be "
+        "retried: %s (SANITIZE_TIMEOUT_S, the host's memory limit)", reason,
+    )
+    return LocationStripInterrupted(reason)
+
+
 def _run_worker(
     mode_args: list[str], data: bytes, queue_wait: float | None = None, timeout: float | None = None
 ) -> bytes:
-    """Run the child decoder; return its stdout or raise a refusal."""
+    """Run the child decoder; return its stdout or raise a refusal.
+
+    Only exit 3/5 (the worker judged the input) and a crash signal (SIGSEGV,
+    SIGABRT, SIGBUS: libvips failing on damaged input) blame the file. A child
+    stopped by the timeout or killed by SIGKILL (the kernel OOM killer) raises
+    :class:`LocationStripInterrupted`; everything else means the sanitiser
+    could not run and raises :class:`LocationStripUnavailable`. Both are 503.
+    """
     import subprocess
 
+    from . import decoders
+
+    if not cdn_settings.SANITIZE_PYTHON and not decoders.available():
+        raise _unavailable("pyvips is not importable in this interpreter", LocationStripNoImageStack)
     timeout = float(cdn_settings.SANITIZE_TIMEOUT_S if timeout is None else timeout)
     slots = _acquire_slot(queue_wait)
     try:
@@ -167,18 +234,33 @@ def _run_worker(
                 input=data, capture_output=True, timeout=timeout, env=_child_env(),
             )
         except subprocess.TimeoutExpired as exc:
-            raise LocationStripRefused(f"time budget of {timeout}s exceeded") from exc
+            raise _interrupted(f"time budget of {timeout}s exceeded") from exc
         except OSError as exc:
-            raise LocationStripRefused(f"cannot start the image decoder: {exc}") from exc
+            raise _unavailable(f"cannot start the image decoder: {exc}") from exc
     finally:
         slots.release()
-    if done.returncode == 3:
-        raise LocationStripRefused(done.stderr.decode("utf-8", "replace").strip()[:300])
-    if done.returncode == 4:
-        raise LocationStripTooManyPixels(done.stderr.decode("utf-8", "replace").strip()[:300])
-    if done.returncode != 0:
-        raise LocationStripRefused(f"image decoder failed (exit {done.returncode})")
-    return done.stdout
+    return _classify_exit(done.returncode, done.stdout, done.stderr)
+
+
+def _classify_exit(returncode: int, stdout: bytes, stderr_bytes: bytes) -> bytes:
+    """Map a worker exit to its stdout or the refusal it means (see :data:`EXIT_MEANINGS`)."""
+    if returncode == _EXIT_OK:
+        return stdout
+    stderr = stderr_bytes.decode("utf-8", "replace").strip()
+    if returncode == _EXIT_REFUSED:
+        raise LocationStripRefused(stderr[:300])
+    if returncode == _EXIT_TOO_MANY_PIXELS:
+        raise LocationStripTooManyPixels(stderr[:300])
+    if returncode == _EXIT_NO_IMAGE_STACK:
+        raise _unavailable(
+            stderr[:300] or "no image stack in the sanitiser's interpreter",
+            LocationStripNoImageStack,
+        )
+    if returncode < 0:
+        if -returncode in _INFRASTRUCTURE_SIGNALS:
+            raise _interrupted(f"image decoder killed (signal {-returncode})")
+        raise LocationStripRefused(f"image decoder crashed (signal {-returncode})")
+    raise _unavailable(f"image decoder failed (exit {returncode}): {stderr[-300:]}")
 
 
 def metadata_fields(data: bytes) -> list[str]:
@@ -361,16 +443,20 @@ def sanitize_upload(
     uploaded.seek(0)
     raw = uploaded.read()
     uploaded.seek(0)
-    if provenance is None:
-        clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout)
-    else:
-        from dataclasses import replace
+    try:
+        if provenance is None:
+            clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout)
+        else:
+            from dataclasses import replace
 
-        from .source_metadata import import_provenance_only
+            from .source_metadata import import_provenance_only
 
-        clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout, want_metadata=False)
-        if preserve_source_metadata():
-            clean = replace(clean, source_metadata=import_provenance_only(provenance))
+            clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout, want_metadata=False)
+            if preserve_source_metadata():
+                clean = replace(clean, source_metadata=import_provenance_only(provenance))
+    except LocationStripUnavailable as exc:
+        exc.extension = os.path.splitext(uploaded.name or "")[1].lower()
+        raise
     stem = os.path.splitext(os.path.basename(uploaded.name))[0]
     out = ContentFile(clean.data, name=stem + clean.extension)
     out._stapel_sanitized = True
@@ -379,12 +465,29 @@ def sanitize_upload(
     return out
 
 
-def heic_decodes() -> bool:
-    """Whether this libvips decodes HEVC HEIC (heifload plus a HEVC plugin)."""
-    try:
-        import pyvips
+_capabilities: dict[str, dict] = {}
 
-        pyvips.Image.new_from_buffer(HEIC_PROBE, "").write_to_buffer(".png")
-    except Exception:
+
+def sanitizer_capabilities() -> dict:
+    """What the sanitiser's libvips can do: ``{"heic": bool, "libvips": "x.y.z"}``.
+
+    Asked of the sanitiser child, never decoded here: this runs from the boot
+    checks, and Celery runs those in the prefork parent right before it forks
+    the pool. A libvips decode in that parent leaves a worker-thread pool the
+    children inherit without its threads, and their first threaded libvips call
+    hangs forever. Cached per interpreter; raises :class:`LocationStripRefused`
+    (usually :class:`LocationStripUnavailable`) when the child cannot answer.
+    """
+    key = _interpreter()
+    if key not in _capabilities:
+        out = _run_worker(["probe"], HEIC_PROBE)
+        _capabilities[key] = json.loads(out.split(b"\n", 1)[0])
+    return _capabilities[key]
+
+
+def heic_decodes() -> bool:
+    """Whether the sanitiser's libvips decodes HEVC HEIC (heifload plus a HEVC plugin)."""
+    try:
+        return bool(sanitizer_capabilities()["heic"])
+    except LocationStripRefused:
         return False
-    return True

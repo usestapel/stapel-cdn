@@ -42,6 +42,13 @@ class CdnConfig(AppConfig):
         """
         register_gdpr_provider()
 
+        # A process that ran libvips and then forks (Celery prefork, gunicorn
+        # --preload) can hand its children a dead libvips thread pool; the
+        # hook makes such a fork wait and say so (forksafety.py).
+        from . import forksafety
+
+        forksafety.install()
+
         # Action subscriptions (in-process in a monolith, bus consumer in
         # microservices — same code, transport chosen by STAPEL_COMM).
         from . import actions  # noqa: F401

@@ -354,6 +354,7 @@ def _import_from_url(payload: dict) -> dict:
         LocationStripRefused,
         LocationStripTooLarge,
         LocationStripTooManyPixels,
+        LocationStripUnavailable,
         sanitize_upload,
     )
     from .models import Image
@@ -432,6 +433,8 @@ def _import_from_url(payload: dict) -> dict:
             code = "deadline_exceeded"
         elif isinstance(exc, LocationStripBusy):
             code = "sanitizer_busy"
+        elif isinstance(exc, LocationStripUnavailable):
+            code = "image_decoder_unavailable"
         elif isinstance(exc, LocationStripTooManyPixels):
             code = "image_too_many_pixels"
         elif isinstance(exc, LocationStripTooLarge):
