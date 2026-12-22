@@ -1,5 +1,42 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **New uploads no longer wait behind repeated renders of finished images.**
+  `retry_unprocessed` cannot tell a lost message from one still queued, so
+  once a backlog was older than 5 minutes every run re-queued all of it, and
+  `generate_thumbnails` / `generate_previews` rendered the full ladder again
+  for images already done. An image of any type uploaded meanwhile stayed
+  `is_processed=False` with its variant URLs answering 404. Both tasks now
+  return without rendering when their result exists: previews when
+  `is_processed` is set, thumbnails when it is set and `variants_meta` holds
+  every configured tier.
+- On PostgreSQL, two workers holding duplicate messages for one image render
+  it once (a transaction-scoped advisory try-lock per image and pass).
+- Thumbnail and preview passes running at the same time no longer overwrite
+  each other's `variants_meta` entries and `processing_log` lines.
+
+### Added
+
+- **New system check W022** (`stapel_cdn.tasks.W022`, a Warning): this process
+  runs a `CELERY_BEAT_SCHEDULE` with no `retry_unprocessed` entry. It fails
+  `manage.py check --fail-level WARNING`. Fix it by adding the entry
+  `"cdn-retry-unprocessed-images": {"task": "stapel_cdn.tasks.retry_unprocessed",
+  "schedule": crontab(minute="*/5")}` to `CELERY_BEAT_SCHEDULE`, or, if the
+  retry runs outside beat, silence it with
+  `SILENCED_SYSTEM_CHECKS = ["stapel_cdn.tasks.W022"]`. W013 (the
+  unclaimed-media sweep) is unchanged.
+
+### Changed
+
+- **Calling `generate_thumbnails` or `generate_previews` directly on a finished
+  image is a no-op**; it used to render again. To force a re-render, run
+  `manage.py regenerate_media`, use the admin action, or reset `is_processed`
+  (and drop the `branch: null` entries of `variants_meta` for thumbnails)
+  before sending the tasks.
+
 ## [0.35.0] - 2026-12-17
 
 **Behaviour change: stored originals are downscaled to 24 MP by default.** An

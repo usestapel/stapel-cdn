@@ -41,9 +41,18 @@ images with ``is_processed=False``, videos whose ffprobe/poster pass never
 measured anything, recordings with no waveform and no reason recorded. It
 is the safety net for exactly the class above (and for "ffmpeg was installed
 a week after the upload"), and it only runs if somebody schedules it: wire ``get_cdn_beat_schedule()`` into ``CELERY_BEAT_SCHEDULE``,
-on the cadence in ``STAPEL_CDN["RETRY_UNPROCESSED_SCHEDULE"]``.
+on the cadence in ``STAPEL_CDN["RETRY_UNPROCESSED_SCHEDULE"]``
+(``checks.W022`` warns when beat runs without it).
+
+It cannot tell a lost message from one still waiting in a queue, so it sends
+duplicates whenever the backlog is older than its cutoff. The variant tasks
+are therefore idempotent: a message for work already done returns without
+rendering. Otherwise every sweep adds a full render per waiting image, and
+new uploads of any type wait behind work that is already finished.
 """
+import hashlib
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from stapel_core.background import InlineTask, background_task
@@ -133,17 +142,67 @@ def get_cdn_beat_schedule() -> dict:
 
 
 def _append_log(image, log_text: str):
-    """Append log text to image's processing_log field."""
-    if image.processing_log:
-        image.processing_log += '\n' + log_text
-    else:
-        image.processing_log = log_text
-    image.save(update_fields=['processing_log'])
+    """Append log text to image's processing_log field.
+
+    Appends to the stored log under a row lock, not to the caller's copy: the
+    two variant tasks run concurrently and each loaded the row before
+    rendering.
+    """
+    from django.db import transaction
+
+    with transaction.atomic():
+        stored = (
+            type(image).objects.select_for_update()
+            .filter(pk=image.pk)
+            .values_list("processing_log", flat=True)
+            .first()
+        )
+        image.processing_log = f"{stored}\n{log_text}" if stored else log_text
+        image.save(update_fields=['processing_log'])
+
+
+@contextmanager
+def _only_worker(pass_name: str, image_id: int):
+    """Yield whether this worker is the only one rendering this pass.
+
+    A transaction-scoped advisory lock (Postgres), so a duplicate message
+    picked up by a second worker returns instead of rendering in parallel,
+    and nothing else that uses the row waits for a render. It is a try-lock,
+    taken before any row lock, so it cannot be part of a deadlock. A holder
+    that fails leaves the row unprocessed for ``retry_unprocessed``. Other
+    databases get no lock: a parallel duplicate there renders twice.
+    """
+    from django.db import connection, transaction
+
+    with transaction.atomic():
+        if connection.vendor != "postgresql":
+            yield True
+            return
+        digest = hashlib.sha256(f"stapel_cdn:{pass_name}:{image_id}".encode()).digest()
+        key = int.from_bytes(digest[:8], "big", signed=True)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [key])
+            acquired = cursor.fetchone()[0]
+        yield acquired
+
+
+def _thumbnails_done(image) -> bool:
+    """Whether every configured thumbnail tier of a processed image exists.
+
+    ``is_processed`` is stamped by the previews task alone, and with separate
+    queues that one may finish first, so the thumbnail pass is judged by the
+    ``variants_meta`` entries only it writes.
+    """
+    from .services import ImageProcessingService
+
+    done = {e.get("tier") for e in image.variants_meta or [] if e.get("branch") is None}
+    wanted = {size for _name, size in ImageProcessingService.get_thumbnail_sizes()}
+    return image.is_processed and wanted <= done
 
 
 @background_task(name=THUMBNAILS_TASK_NAME)
 def generate_thumbnails(image_id: int):
-    """Generate thumbnails (16, 32, 64, 120px).
+    """Generate thumbnails (16, 32, 64, 120px); a no-op once they exist.
 
     Carries no ``queue`` option of its own — routing is resolved per send
     from ``STAPEL_CDN["THUMBNAILS_QUEUE"]`` (see the module docstring).
@@ -152,9 +211,13 @@ def generate_thumbnails(image_id: int):
     from .services import ImageProcessingService
 
     try:
-        image = Image.objects.get(id=image_id)
-        log = ImageProcessingService.generate_thumbnails_only(image)
-        _append_log(image, log)
+        with _only_worker("thumbnails", image_id) as alone:
+            image = Image.objects.get(id=image_id)
+            if not alone or _thumbnails_done(image):
+                logger.debug("Thumbnails of image %s exist or are being rendered", image_id)
+                return
+            log = ImageProcessingService.generate_thumbnails_only(image)
+            _append_log(image, log)
         logger.info(f"Thumbnails generated for {image.file_hash}")
     except Image.DoesNotExist:
         logger.error(f"Image {image_id} not found")
@@ -171,7 +234,10 @@ def generate_thumbnails(image_id: int):
 
 @background_task(name=PREVIEWS_TASK_NAME)
 def generate_previews(image_id: int, watermark: bool = True):
-    """Generate previews (160-1080px).
+    """Generate previews (160-1080px); a no-op on a processed image.
+
+    To render them again, reset ``is_processed`` first (the admin action
+    does) or run ``manage.py regenerate_media``.
 
     Carries no ``queue`` option of its own — routing is resolved per send
     from ``STAPEL_CDN["PREVIEWS_QUEUE"]`` (see the module docstring).
@@ -188,12 +254,16 @@ def generate_previews(image_id: int, watermark: bool = True):
     from .services import ImageProcessingService
 
     try:
-        image = Image.objects.get(id=image_id)
-        log = ImageProcessingService.generate_previews_only(image, watermark)
-        _append_log(image, log)
-        image.is_processed = True
-        image.variants_ready_at = timezone.now()
-        image.save(update_fields=['is_processed', 'variants_ready_at'])
+        with _only_worker("previews", image_id) as alone:
+            image = Image.objects.get(id=image_id)
+            if not alone or image.is_processed:
+                logger.debug("Previews of image %s exist or are being rendered", image_id)
+                return
+            log = ImageProcessingService.generate_previews_only(image, watermark)
+            _append_log(image, log)
+            image.is_processed = True
+            image.variants_ready_at = timezone.now()
+            image.save(update_fields=['is_processed', 'variants_ready_at'])
         logger.info(f"Previews generated for {image.file_hash}")
     except Image.DoesNotExist:
         logger.error(f"Image {image_id} not found")

@@ -75,7 +75,8 @@ of at ``manage.py check`` / boot-smoke time.
   when no schedule exists at all — a host may sweep from cron via
   ``manage.py cdn_sweep_unclaimed`` and never touch beat. ``W021`` is the
   same for ``purge_source_metadata`` once ``SOURCE_METADATA_RETENTION_DAYS``
-  is set.
+  is set, and ``W022`` for ``retry_unprocessed``, without which an image
+  whose processing message was lost never gets its variants.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -109,6 +110,7 @@ W018_HEIC_UNSANITIZABLE = "stapel_cdn.images.W018"
 W019_SANITIZER_NOT_RUNNABLE = "stapel_cdn.images.W019"
 E020_SANITIZER_NO_IMAGE_STACK = "stapel_cdn.images.E020"
 W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED = "stapel_cdn.tasks.W021"
+W022_RETRY_NOT_SCHEDULED = "stapel_cdn.tasks.W022"
 
 
 @checks.register("stapel_cdn")
@@ -453,6 +455,42 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
 
 
 @checks.register("stapel_cdn")
+def check_retry_beat_schedule(app_configs=None, **kwargs):
+    """W022 — this process runs beat and nothing retries unprocessed media.
+
+    ``tasks.retry_unprocessed`` is the only thing that picks up an upload
+    whose processing message was lost. Same shape and the same blind spot as
+    W013: silent without any beat schedule (a host may call the task from a
+    timer, which this check cannot see).
+    """
+    from django.conf import settings
+
+    from .tasks import RETRY_TASK_NAME
+
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
+    if not schedule:
+        return []
+    for entry in schedule.values():
+        if isinstance(entry, dict) and entry.get("task") == RETRY_TASK_NAME:
+            return []
+    return [
+        checks.Warning(
+            f"CELERY_BEAT_SCHEDULE has no entry for {RETRY_TASK_NAME}: this "
+            "process runs beat for other work, but an upload whose processing "
+            "message was lost is never retried, so its variant URLs 404 "
+            "forever.",
+            hint=(
+                "Add this entry to CELERY_BEAT_SCHEDULE: "
+                f"'cdn-retry-unprocessed-images': {{'task': '{RETRY_TASK_NAME}', "
+                "'schedule': crontab(minute='*/5')}. If the retry runs outside "
+                "beat, silence this check instead."
+            ),
+            id=W022_RETRY_NOT_SCHEDULED,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
 def check_source_metadata_purge_schedule(app_configs=None, **kwargs):
     """W021 — a retention is set, this process runs beat, nothing purges.
 
@@ -702,12 +740,14 @@ __all__ = [
     "W012_DESCRIBE_GUARD_EMPTY",
     "W013_SWEEP_NOT_SCHEDULED",
     "W014_UPLOAD_TYPE_NOT_CONFIGURED",
+    "W022_RETRY_NOT_SCHEDULED",
     "check_describe_seam",
     "check_dedup_scope",
     "check_media_kinds",
     "check_media_tools",
     "check_owner_quotas",
     "check_preview_budget",
+    "check_retry_beat_schedule",
     "check_submodule_binaries",
     "check_sweep_beat_schedule",
     "check_variant_queues",
