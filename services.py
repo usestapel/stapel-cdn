@@ -156,18 +156,25 @@ class ImageProcessingService:
         the thumbnail pass uses it for ``preview_b64``/``meta_reason``, so
         the geometry and the placeholder it was derived from can never be
         half-committed.
+
+        The other pass's slice is read from the stored row under a lock: the
+        two passes run concurrently, and ``image_model`` was loaded before
+        this one started rendering.
         """
-        kept = [
-            e
-            for e in (image_model.variants_meta or [])
-            if e.get("branch") not in branches
-        ]
-        image_model.variants_meta = kept + entries
-        update_fields = ["variants_meta", "updated_at"]
-        for name, value in (extra_fields or {}).items():
-            setattr(image_model, name, value)
-            update_fields.append(name)
-        image_model.save(update_fields=update_fields)
+        with transaction.atomic():
+            stored = (
+                type(image_model).objects.select_for_update()
+                .filter(pk=image_model.pk)
+                .values_list("variants_meta", flat=True)
+                .first()
+            )
+            kept = [e for e in stored or [] if e.get("branch") not in branches]
+            image_model.variants_meta = kept + entries
+            update_fields = ["variants_meta", "updated_at"]
+            for name, value in (extra_fields or {}).items():
+                setattr(image_model, name, value)
+                update_fields.append(name)
+            image_model.save(update_fields=update_fields)
 
     @classmethod
     def _extract_embedded_thumbnail(cls, file_path: str) -> pyvips.Image | None:

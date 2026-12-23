@@ -41,7 +41,20 @@ images with ``is_processed=False``, videos whose ffprobe/poster pass never
 measured anything, recordings with no waveform and no reason recorded. It
 is the safety net for exactly the class above (and for "ffmpeg was installed
 a week after the upload"), and it only runs if somebody schedules it: wire ``get_cdn_beat_schedule()`` into ``CELERY_BEAT_SCHEDULE``,
-on the cadence in ``STAPEL_CDN["RETRY_UNPROCESSED_SCHEDULE"]``.
+on the cadence in ``STAPEL_CDN["RETRY_UNPROCESSED_SCHEDULE"]``
+(``checks.W022`` warns when ``CELERY_BEAT_SCHEDULE`` has entries but none for
+``retry_unprocessed``).
+
+``retry_unprocessed`` cannot tell a lost message from one still waiting in a
+queue, so it sends duplicates whenever the backlog is older than its cutoff.
+A variant task whose result already exists therefore returns without
+rendering; otherwise every retry adds a full render per waiting image, and
+new uploads of any type wait behind work that is already finished.
+
+Nothing is claimed or locked while a task renders. Two workers holding
+duplicates at the same moment both render, and a worker that dies takes only
+its own message with it: a duplicate never returns because another worker
+merely *started*.
 """
 import logging
 from datetime import datetime, timedelta
@@ -133,17 +146,42 @@ def get_cdn_beat_schedule() -> dict:
 
 
 def _append_log(image, log_text: str):
-    """Append log text to image's processing_log field."""
-    if image.processing_log:
-        image.processing_log += '\n' + log_text
-    else:
-        image.processing_log = log_text
-    image.save(update_fields=['processing_log'])
+    """Append log text to image's processing_log field.
+
+    Appends to the stored log under a row lock, not to the caller's copy: the
+    two variant tasks run concurrently and each loaded the row before
+    rendering.
+    """
+    from django.db import transaction
+
+    with transaction.atomic():
+        stored = (
+            type(image).objects.select_for_update()
+            .filter(pk=image.pk)
+            .values_list("processing_log", flat=True)
+            .first()
+        )
+        image.processing_log = f"{stored}\n{log_text}" if stored else log_text
+        image.save(update_fields=['processing_log'])
+
+
+def _thumbnails_done(image) -> bool:
+    """Whether every configured thumbnail tier has been written.
+
+    Judged by the ``variants_meta`` entries only the thumbnail pass writes:
+    ``is_processed`` is stamped by the previews task, which with separate
+    queues may finish long before or after this one.
+    """
+    from .services import ImageProcessingService
+
+    done = {e.get("tier") for e in image.variants_meta or [] if e.get("branch") is None}
+    wanted = {size for _name, size in ImageProcessingService.get_thumbnail_sizes()}
+    return wanted <= done
 
 
 @background_task(name=THUMBNAILS_TASK_NAME)
 def generate_thumbnails(image_id: int):
-    """Generate thumbnails (16, 32, 64, 120px).
+    """Generate thumbnails (16, 32, 64, 120px); a no-op once they exist.
 
     Carries no ``queue`` option of its own — routing is resolved per send
     from ``STAPEL_CDN["THUMBNAILS_QUEUE"]`` (see the module docstring).
@@ -153,6 +191,9 @@ def generate_thumbnails(image_id: int):
 
     try:
         image = Image.objects.get(id=image_id)
+        if _thumbnails_done(image):
+            logger.debug("Thumbnails of image %s already exist", image_id)
+            return
         log = ImageProcessingService.generate_thumbnails_only(image)
         _append_log(image, log)
         logger.info(f"Thumbnails generated for {image.file_hash}")
@@ -171,7 +212,10 @@ def generate_thumbnails(image_id: int):
 
 @background_task(name=PREVIEWS_TASK_NAME)
 def generate_previews(image_id: int, watermark: bool = True):
-    """Generate previews (160-1080px).
+    """Generate previews (160-1080px); a no-op on a processed image.
+
+    To render them again, reset ``is_processed`` first (the admin action
+    does) or run ``manage.py regenerate_media``.
 
     Carries no ``queue`` option of its own — routing is resolved per send
     from ``STAPEL_CDN["PREVIEWS_QUEUE"]`` (see the module docstring).
@@ -189,6 +233,9 @@ def generate_previews(image_id: int, watermark: bool = True):
 
     try:
         image = Image.objects.get(id=image_id)
+        if image.is_processed:
+            logger.debug("Previews of image %s already exist", image_id)
+            return
         log = ImageProcessingService.generate_previews_only(image, watermark)
         _append_log(image, log)
         image.is_processed = True

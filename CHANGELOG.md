@@ -1,5 +1,56 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **New uploads no longer wait behind repeated renders of finished images.**
+  `retry_unprocessed` cannot tell a lost message from one still queued, so
+  once a backlog was older than 5 minutes every run re-queued all of it, and
+  `generate_thumbnails` / `generate_previews` rendered the full ladder again
+  for images already done. An image of any type uploaded meanwhile stayed
+  `is_processed=False` with its variant URLs answering 404. Both tasks now
+  return without rendering when their result exists: previews when
+  `is_processed` is set, thumbnails when `variants_meta` holds every
+  configured tier.
+- Thumbnail and preview passes running at the same time no longer overwrite
+  each other's `variants_meta` entries and `processing_log` lines.
+
+### Behaviour changes
+
+- **Calling `generate_thumbnails` or `generate_previews` directly on a finished
+  image is a no-op**; it used to render again. To force a re-render, run
+  `manage.py regenerate_media`, use the admin action, or before sending the
+  tasks reset `is_processed` (previews) and drop the `branch: null` entries of
+  `variants_meta` (thumbnails).
+
+### Added
+
+- **New system check W022** (`stapel_cdn.tasks.W022`, a Warning):
+  `CELERY_BEAT_SCHEDULE` has entries but none for `retry_unprocessed`. It
+  fails `manage.py check --fail-level WARNING`. Fix it by adding the entry
+  `"cdn-retry-unprocessed-images": {"task": "stapel_cdn.tasks.retry_unprocessed",
+  "schedule": crontab(minute="*/5")}`, or, if the retry is scheduled outside
+  `CELERY_BEAT_SCHEDULE`, silence it with
+  `SILENCED_SYSTEM_CHECKS = ["stapel_cdn.tasks.W022"]`. It stays silent with
+  django-celery-beat, whose schedule it cannot read; a scheduler given only on
+  the beat command line is not detected, so silence the check there. W013 (the
+  unclaimed-media sweep) is unchanged.
+
+### Known limits
+
+- Two workers that hold duplicate messages for one image at the same moment
+  still both render it, as before. Only duplicates that arrive after the
+  result exists are skipped; idempotency under parallel workers arrives with a
+  lease in 0.37.0.
+- If only the thumbnail message is lost and previews succeed,
+  `retry_unprocessed` does not notice: it selects by `is_processed`, which the
+  previews task sets. `manage.py regenerate_media --ids <id>` repairs the row.
+- The admin "Regenerate variants" action can be lost when a render of the same
+  image is already running: that render finishes, marks the image done, and
+  the queued regeneration returns as a no-op: `processing_log` shows no new
+  render after the action. Run the action again.
+
 ## [0.35.0] - 2026-12-17
 
 **Behaviour change: stored originals are downscaled to 24 MP by default.** An
