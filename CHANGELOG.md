@@ -95,8 +95,9 @@ the command with `--all` after such a change.
   the next run. Rolling back needs no reverse migration.
 - **The first run is a full pass.** No existing row has a mark. A group costs
   one decoder process per stored file, up to 17 for an image with the default
-  tiers: a host measured about 9 seconds per image with nothing to strip, so
-  1000 images take about 2.5 hours. A stored document costs one read. Later
+  tiers: 3 to 4 seconds per image on a workstation, about 9 measured on a
+  small host, clean or not, so 1000 images take one to 2.5 hours. A stored
+  document costs one read. Later
   runs visit only what is new and unjudged, normally nothing.
 - **Dirty originals are replaced in place and the received bytes are not
   kept.** This now includes images stored as generic files. Run `--dry-run`
