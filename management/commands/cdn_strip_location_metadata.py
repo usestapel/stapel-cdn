@@ -22,7 +22,9 @@ run has nothing to do. ``--all`` visits every group, longest unvisited first.
 One group, step by step. Decoding, re-encoding and rendering happen with no
 transaction open and no lock held:
 
-1. stamp ``location_strip_attempted_at`` (a claim: a second run skips the group);
+1. claim it: stamp ``location_strip_attempted_at``. Every other run skips a
+   claimed group, whenever that run started, until this one is done with it or
+   ``CLAIM_SECONDS`` have passed;
 2. inspect every stored original, rendition and unreferenced image file of the
    group; re-encode the dirty originals and inspect the result;
 3. short transaction under the group lock: copy what a dirty original carries
@@ -31,18 +33,26 @@ transaction open and no lock held:
    False when renditions have to be rendered again;
 4. short transaction under the group lock: check that the originals are still
    the bytes that were inspected, replace each file atomically, update the rows;
-5. delete the group's unreferenced files that carry metadata (what an
-   interrupted run or a changed extension leaves behind);
+5. delete the previous file of an original whose extension changed and, only
+   in the group's own directory (``<type>/<hash>/`` and its protected and
+   private forms), temporary files and images with metadata that no media row
+   points at. In a directory of any other shape nothing else is deleted;
 6. render the renditions when one is dirty, unreadable or missing, over the
    old files, so their URLs keep answering; then drop stale ones and inspect;
 7. short transaction under the group lock: mark the rows whose file is still
    the one that was judged.
 
-Stopped anywhere, the group is unmarked and the next normal run finishes it:
-nothing is deleted before its replacement is in place, and every step repeats
-harmlessly. The group lock is ``SELECT ... FOR UPDATE`` on the group's own
-rows, held for the file copy of steps 3, 4 and 7. It delays an upload of the
-same bytes, a reference sync or a delete of those rows, and nothing else.
+Stopped anywhere, the group is unmarked and a normal run finishes it once the
+claim has expired: nothing is deleted before its replacement is in place, and
+every step repeats harmlessly. (Stopped between 4 and 5 in a shared directory,
+the previous file of a converted original stays: no row names it any more.) A
+group that fails is released when the run ends. The group lock is ``SELECT ...
+FOR UPDATE`` on the group's own rows, held for the stamp of step 1 and the file
+work of steps 3 to 7. It delays an upload of the same bytes, a reference sync
+or a delete of those rows, and nothing else.
+
+A converted original (HEIC to JPEG) is never written over another row's file:
+when the new name is taken, the group fails and nothing changes.
 
 Resolution is kept: a privacy sweep does not shrink old photos.
 ``--apply-stored-size-policy`` applies ``MAX_STORED_PIXELS`` /
@@ -66,6 +76,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
@@ -73,6 +84,12 @@ from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+#: How long a started group is left to the run that started it. Above the worst
+#: single group: about 40 child processes, each bounded by SANITIZE_QUEUE_WAIT_S
+#: + SANITIZE_TIMEOUT_S (30 s by default), plus the render. A run that outlives
+#: its claim is still safe: the lock and the digest check decide every write.
+CLAIM_SECONDS = 3600
 
 #: Groups fetched per query; none of them is locked by it.
 BATCH = 100
@@ -165,7 +182,6 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        from stapel_cdn.geostrip import LocationStripNoImageStack
         from stapel_cdn.models import File, Image
 
         dry = options["dry_run"]
@@ -181,39 +197,52 @@ class Command(BaseCommand):
             ("groups", "stripped", "clean", "repaired", "missing", "gone", "failed",
              "rows_updated", "captured"), 0,
         )
+        self._unfinished = []
         started = timezone.now()
+        try:
+            stopped = self._sweep(models, started, dry, limit, budget, report)
+        finally:
+            self._release()
+        self._summary(report, models, dry, stopped)
+        if report["failed"] and options.get("fail_on_error"):
+            raise CommandError(f"{report['failed']} group(s) failed")
+
+    def _sweep(self, models, started, dry, limit, budget, report) -> str:
+        """Visit the queue; returns why it stopped early, or ``""``."""
+        from stapel_cdn.geostrip import LocationStripNoImageStack
+
         clock = time.monotonic()
-        stopped = ""
         for model, key in self._queue(models, started, dry):
             if limit is not None and report["groups"] >= limit:
-                stopped = "limit"
-                break
+                return "limit"
             if budget is not None and time.monotonic() - clock >= budget:
-                stopped = "time budget"
-                break
-            if not dry and not self._claim(model, key, started):
-                continue  # another run has it
+                return "time budget"
+            if not dry:
+                stamp = self._claim(model, key, started)
+                if stamp is None:
+                    continue  # another run has it
+                self._claimed = (model, key, stamp)
             report["groups"] += 1
             label = self._label(model, key)
             try:
                 outcome = self._group(model, key, dry, report)
             except Exception as exc:  # one bad group must not stop the sweep
                 report["failed"] += 1
+                if not dry:
+                    self._unfinished.append(self._claimed)
                 self.stderr.write(f"  FAILED {label}: {self._describe(exc)}")
                 logger.debug("cdn_strip_location_metadata: %s failed", label, exc_info=True)
                 if isinstance(exc, LocationStripNoImageStack):
-                    stopped = "no image stack"
-                    break
+                    return "no image stack"
                 continue
             report[outcome] += 1
             if outcome == "missing":
+                if not dry:
+                    self._unfinished.append(self._claimed)
                 self.stderr.write(f"  missing {label}: no stored original")
             elif outcome in ("stripped", "repaired"):
                 self.stdout.write(f"  {'would be ' if dry else ''}{outcome} {label}")
-
-        self._summary(report, models, dry, stopped)
-        if report["failed"] and options.get("fail_on_error"):
-            raise CommandError(f"{report['failed']} group(s) failed")
+        return ""
 
     def _summary(self, report, models, dry, stopped):
         remaining = sum(
@@ -286,6 +315,7 @@ class Command(BaseCommand):
             batch = list(
                 self._candidates(model)
                 .filter(self._unclaimed(started))
+                .exclude(Exists(self._held_rows(model, fields)))
                 .order_by(F("location_strip_attempted_at").asc(nulls_first=True), "pk")
                 .values(*fields)[:BATCH]
             )
@@ -318,12 +348,42 @@ class Command(BaseCommand):
     def _unclaimed(started):
         return Q(location_strip_attempted_at__isnull=True) | Q(location_strip_attempted_at__lt=started)
 
-    def _claim(self, model, key, started) -> bool:
-        return bool(
-            self._candidates(model)
-            .filter(self._unclaimed(started), **key)
-            .update(location_strip_attempted_at=max(timezone.now(), started))
+    @staticmethod
+    def _held():
+        """Rows a run started on less than ``CLAIM_SECONDS`` ago and has not finished."""
+        return Q(location_strip_attempted_at__gt=timezone.now() - timedelta(seconds=CLAIM_SECONDS)) & (
+            Q(location_stripped_at__isnull=True)
+            | Q(location_stripped_at__lt=F("location_strip_attempted_at"))
         )
+
+    def _held_rows(self, model, fields):
+        return model.objects.filter(self._held(), **{f: OuterRef(f) for f in fields})
+
+    def _claim(self, model, key, started):
+        """Take the group for this run; the stamp written, or None when another
+        run has it. Decided under the group lock, so two runs cannot both."""
+        from stapel_cdn.ownership import lock_sibling_group
+
+        with transaction.atomic():
+            lock_sibling_group(model, key["file_hash"], key.get("type"))
+            rows = model.objects.filter(**key)
+            if (
+                rows.filter(self._held()).exists()
+                or not self._candidates(model).filter(self._unclaimed(started), **key).exists()
+            ):
+                return None
+            stamp = max(timezone.now(), started)
+            rows.update(location_strip_attempted_at=stamp)
+        return stamp
+
+    def _release(self):
+        """Give up the claims on groups that still have an unmarked row, so
+        the next run need not wait for them to expire. At the end of the run:
+        until then the stamp keeps this run from taking them twice."""
+        for model, key, stamp in self._unfinished:
+            model.objects.filter(location_strip_attempted_at=stamp, **key).update(
+                location_strip_attempted_at=stamp - timedelta(seconds=CLAIM_SECONDS)
+            )
 
     # -- one group ---------------------------------------------------------
 
@@ -422,15 +482,16 @@ class Command(BaseCommand):
         return plan
 
     def _inspect_leftovers(self, rows, plan):
-        """Files next to the originals that no row and no rendition accounts for."""
+        """Files in the group's own directories that no row and no rendition
+        accounts for. A directory other groups may share is not looked at."""
         from stapel_cdn.geostrip import LocationStripRefused, LocationStripUnavailable, metadata_fields
-        from stapel_cdn.stripping import TEMP_SUFFIX
+        from stapel_cdn.stripping import TEMP_SUFFIX, is_group_directory, names_in_use
 
         storage = rows[0].original.storage
         known = {storage.path(r.original.name) for r in rows if r.original.name}
         known.update(self._variant_paths(rows[0]))
         for directory in sorted({os.path.dirname(storage.path(r.original.name)) for r in rows if r.original.name}):
-            if not os.path.isdir(directory):
+            if not is_group_directory(directory, rows[0].file_hash) or not os.path.isdir(directory):
                 continue
             for entry in sorted(os.listdir(directory)):
                 path = os.path.join(directory, entry)
@@ -448,7 +509,8 @@ class Command(BaseCommand):
                             f"  unreferenced file next to {rows[0].file_hash[:12]} cannot be decoded; left alone"
                         )
                         continue
-                    if dirty:
+                    name = os.path.relpath(path, storage.location).replace(os.sep, "/")
+                    if dirty and not names_in_use([name]):
                         plan.leftovers.append(path)
                         plan.leftover_metadata = True
 
@@ -475,7 +537,7 @@ class Command(BaseCommand):
     def _replace(self, model, key, plan, report):
         from stapel_cdn.decoders import decode_dimensions
         from stapel_cdn.models import Image
-        from stapel_cdn.stripping import replace_original
+        from stapel_cdn.stripping import replace_original, unlink_unused
 
         if not plan.dirty and not plan.stale_facts:
             return
@@ -513,33 +575,33 @@ class Command(BaseCommand):
         except Exception:
             # The rows roll back to the old names: keep their files, drop the
             # new ones this attempt created.
-            for name in created:
-                storage.delete(name)
+            unlink_unused(model, key, storage, [storage.path(name) for name in created])
             raise
 
     def _drop_leftovers(self, model, key, plan):
-        """Delete the unreferenced files, once the new state is committed."""
+        """Delete the files no row points at, once the new state is committed."""
+        from stapel_cdn.stripping import unlink_unused
+
         if not plan.leftovers:
             return
         with transaction.atomic():
             rows = self._lock(model, key)
             if not rows:
                 return
-            storage = rows[0].original.storage
-            in_use = {storage.path(r.original.name) for r in rows if r.original.name}
-            for path in plan.leftovers:
-                if path not in in_use and os.path.exists(path):
-                    os.unlink(path)
+            unlink_unused(model, key, rows[0].original.storage, plan.leftovers)
 
     @staticmethod
     def _rerender(image, service):
         """Render over the old files, then drop the ones this pass did not write."""
+        from stapel_cdn.stripping import unlink_unused
+
         service.process_image(image)
         image.refresh_from_db()
         written = {str(e.get("url", "")).rsplit("/", 1)[-1] for e in image.variants_meta or []}
-        for path in Command._renditions([image]):
-            if os.path.basename(path) not in written:
-                os.unlink(path)
+        unlink_unused(
+            type(image), {"type": image.type, "file_hash": image.file_hash}, image.original.storage,
+            [p for p in Command._renditions([image]) if os.path.basename(p) not in written],
+        )
 
     @staticmethod
     def _share_renditions(lead, key):
@@ -562,11 +624,12 @@ class Command(BaseCommand):
 
     def _forget_deleted(self, model, key, lead) -> bool:
         """An image erased while it was rendered must not get its files back."""
+        from stapel_cdn.stripping import unlink_unused
+
         with transaction.atomic():
             if self._lock(model, key):
                 return False
-            for path in self._variant_paths(lead):
-                os.unlink(path)
+            unlink_unused(model, key, lead.original.storage, self._variant_paths(lead))
         return True
 
     def _mark(self, model, key, plan) -> bool:
@@ -581,9 +644,10 @@ class Command(BaseCommand):
                 if name in plan.judged and storage.exists(name)
                 and self._digest(storage.path(name)) == plan.judged[name]
             }
-            model.objects.filter(
-                pk__in=[r.pk for r in rows if r.original.name in clean]
-            ).update(location_stripped_at=timezone.now())
+            judged = [r.pk for r in rows if r.original.name in clean]
+            model.objects.filter(pk__in=judged).update(location_stripped_at=timezone.now())
+            if len(judged) < len(rows):
+                self._unfinished.append(self._claimed)
         return True
 
     # -- files -------------------------------------------------------------

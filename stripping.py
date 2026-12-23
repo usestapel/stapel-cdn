@@ -24,7 +24,7 @@ from django.utils import timezone
 
 from . import bounds
 from .conf import cdn_settings
-from .geostrip import carries_strippable_image
+from .geostrip import OriginalNameTaken, carries_strippable_image
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +70,66 @@ def mark_for(instance, *, clean: bool):
     None unless this file is clean AND no row of the group is unmarked: the
     group shares its directory and renditions, so while an unmarked sibling
     exists the command still has to visit the group, whatever happens to the
-    sibling's row in the meantime.
+    sibling's row in the meantime. A file that is not clean may overwrite the
+    one a marked sibling is served from, so it takes the siblings' marks away.
     """
-    if not clean:
-        return None
     model = type(instance)
+    if not clean:
+        unmark_group(model, instance.file_hash, getattr(instance, "type", None))
+        return None
     siblings = model.objects.filter(
         **group_filter(model, instance.file_hash, getattr(instance, "type", None))
     )
     return None if siblings.filter(location_stripped_at__isnull=True).exists() else timezone.now()
+
+
+def unmark_group(model, file_hash: str, type: str | None = None) -> None:
+    """Queue a group for the command again: call it before writing bytes
+    nobody has cleaned to the group's directory. A group the command started on
+    within the last hour is taken up again when that hour is over."""
+    model.objects.filter(
+        location_stripped_at__isnull=False, **group_filter(model, file_hash, type)
+    ).update(location_stripped_at=None)
+
+
+def names_in_use(names, *, besides=()) -> set:
+    """Those of ``names`` that any media row points at, whatever its model or
+    group; ``besides`` are rows (of one model) not to count.
+
+    A stored name is usually ``<type>/<hash>/<file>``, but a host may have rows
+    over paths of its own, several groups to a directory. ``original`` has no
+    index, so this scans; ask only before an unlink or a rename.
+    """
+    from .models import Audio, File, Image, Video
+
+    names, used = list(names), set()
+    for model in (Image, File, Video, Audio) if names else ():
+        rows = model.objects.filter(original__in=names)
+        skip = [r.pk for r in besides if type(r) is model]
+        used.update(rows.exclude(pk__in=skip).values_list("original", flat=True))
+    return used
+
+
+def is_group_directory(directory: str, file_hash: str) -> bool:
+    """Whether ``directory`` belongs to one group alone: ``<type>/<hash>`` and
+    its protected and private forms. Any other directory is shared."""
+    return os.path.basename(os.path.normpath(directory)) == file_hash
+
+
+def unlink_unused(model, key: dict, storage, paths) -> None:
+    """Delete those of ``paths`` that no media row points at, deciding under
+    the lock of the group ``key``."""
+    from .ownership import lock_sibling_group
+
+    named = {os.path.relpath(p, storage.location).replace(os.sep, "/"): p for p in paths}
+    if not named:
+        return
+    with transaction.atomic():
+        lock_sibling_group(model, key["file_hash"], key.get("type"))
+        used = names_in_use(named)
+        for name, path in named.items():
+            if name not in used and os.path.exists(path):
+                os.unlink(path)
 
 
 def needs_strip(row, upload) -> bool:
@@ -108,7 +159,8 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
     Must run inside a transaction that holds the group lock. Returns the new
     stored name and whether this call created that file; when the name changed
     the old file is still there, and removing it is up to the caller, after
-    the commit.
+    the commit. Raises ``OriginalNameTaken``, with nothing written, when the
+    new name is another group's file or, in a shared directory, any other file.
     """
     from .models import Image
 
@@ -116,6 +168,8 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
     storage = group[0].original.storage
     new_name = os.path.splitext(name)[0] + clean.extension
     rows = [r for r in group if r.original.name in (name, new_name)]
+    if new_name != name and _is_taken(group, storage, new_name, clean.data):
+        raise OriginalNameTaken()
     created = new_name != name and not storage.exists(new_name)
     try:
         write_atomic(storage, new_name, clean.data)
@@ -142,10 +196,24 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
                     **values,
                 )
     except Exception:
+        # Only the file written a moment ago, at a name that was free.
         if created and storage.exists(new_name):
             storage.delete(new_name)
         raise
     return new_name, created
+
+
+def _is_taken(group: list, storage, name: str, data: bytes) -> bool:
+    if names_in_use([name], besides=group):
+        return True
+    if (
+        not storage.exists(name)
+        or name in {r.original.name for r in group}
+        or is_group_directory(os.path.dirname(name), group[0].file_hash)
+    ):
+        return False
+    with storage.open(name, "rb") as handle:  # an interrupted run's own output?
+        return handle.read() != data
 
 
 def capture_source_metadata(rows, meta: dict | None) -> int:
@@ -187,6 +255,7 @@ def bind_upload(existing, upload):
     are rendered again in the background, overwritten in place. The row stays
     unmarked, because only the command judges the whole group. Returns the
     refreshed row, or None when it was deleted meanwhile (store a new one).
+    Raises ``OriginalNameTaken`` (a refusal) like :func:`replace_original`.
     """
     from .models import Image, enqueue_image_processing
     from .ownership import lock_sibling_group
@@ -212,18 +281,13 @@ def bind_upload(existing, upload):
                 )
                 transaction.on_commit(lambda: enqueue_image_processing(row.pk))
             if new_name != name:
-                transaction.on_commit(lambda: remove_unreferenced(model, name))
+                key = group_filter(model, row.file_hash, getattr(row, "type", None))
+                storage = row.original.storage
+                transaction.on_commit(
+                    lambda: unlink_unused(model, key, storage, [storage.path(name)])
+                )
         row.refresh_from_db()
         return row
-
-
-def remove_unreferenced(model, name: str) -> bool:
-    """Delete a stored file no row points at."""
-    storage = model._meta.get_field("original").storage
-    if model.objects.filter(original=name).exists() or not storage.exists(name):
-        return False
-    storage.delete(name)
-    return True
 
 
 __all__ = [
@@ -232,11 +296,14 @@ __all__ = [
     "capturable",
     "capture_source_metadata",
     "group_filter",
+    "is_group_directory",
     "mark_for",
+    "names_in_use",
     "needs_strip",
-    "remove_unreferenced",
     "replace_original",
     "stored_filename",
     "stored_mime",
+    "unlink_unused",
+    "unmark_group",
     "write_atomic",
 ]

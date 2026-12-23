@@ -16,9 +16,18 @@ not judged yet, and it is a background command, not a bootstrap step.
   converted original (HEIC to JPEG) when stopped right after the commit, and
   the old size and dimensions on the row when stopped right before it. Now
   renditions are written over the old ones, so their URLs keep answering;
-  missing or half-written renditions, unreferenced files that carry metadata
-  and rows that do not describe their file are all work for the next run; and
-  a re-encoded original is inspected before it replaces anything.
+  missing or half-written renditions, files with metadata that no row points
+  at in the group's own directory, and rows that do not describe their file
+  are all work for the next run; and a re-encoded original is inspected before
+  it replaces anything.
+- **The command deletes only what is the group's.** Before any delete it checks
+  that no media row of any group points at the file. Temporary files and images
+  with metadata that no row points at are deleted only in the group's own
+  directory (`<type>/<hash>/` and its protected and private forms); in any
+  other directory they are left alone. A converted original (`x.heic` to
+  `x.jpg`) is not written over another stored file: the group fails, is counted
+  and stays as it was. An upload that would do so is refused with
+  `error.400.image_not_sanitizable`.
 - **Images uploaded as generic files are re-encoded without metadata.**
   `POST /upload/file/` and `File.save()` stored them as received. The bytes
   decide, not the name or the declared type: JPEG, PNG, WebP, GIF and
@@ -32,6 +41,9 @@ not judged yet, and it is a background command, not a bootstrap step.
   original with the sanitised one and queues its renditions, on all image
   routes, `/upload/file/` and `cdn.import_from_url`. The answer is unchanged
   (200, the same row).
+- Writing an original with `STRIP_LOCATION_METADATA` off clears the marks of the
+  other rows over the same bytes, because they share the file; so does
+  `retype_images` when it moves an unjudged original.
 - A new file saved over an existing `Image` or `File` row (the admin change
   form) is sanitised like a first upload; it was stored as sent.
 
@@ -40,7 +52,9 @@ not judged yet, and it is a background command, not a bootstrap step.
 - `Image.location_stripped_at` / `File.location_stripped_at`: when the stored
   original was known to carry no metadata, NULL while nobody has judged it. New
   uploads are stored with it set. `location_strip_attempted_at`: when the
-  command last started on the row. Neither is in any API answer.
+  command last started on the row. It is also a claim: for one hour every other
+  run skips a group that was started and not finished. Neither is in any API
+  answer.
 - `cdn_strip_location_metadata` options: `--all` (every group, longest
   unvisited first), `--limit N`, `--time-budget SECONDS`, `--only
   images|files`, `--fail-on-error` (non-zero exit when a group failed; without
@@ -55,9 +69,11 @@ not judged yet, and it is a background command, not a bootstrap step.
 
 - The command decodes, re-encodes and renders with no transaction open and no
   lock held. It takes `SELECT ... FOR UPDATE` on the rows of one group (one
-  stored blob) for the moment it copies files and updates them; that delays an
-  upload of the same bytes, a reference sync or a delete of those rows, and
-  nothing else. Two runs at the same time share the work.
+  stored blob) for the moment it claims the group, copies or deletes files and
+  updates the rows; that delays an upload of the same bytes, a reference sync
+  or a delete of those rows, and nothing else. Two runs at the same time share
+  the work. A group whose run was killed is taken up again an hour later; one
+  that failed, by the next run.
 - While an image's renditions are rendered again its rows report
   `variants_status: "pending"`; the files stay in place. The command renders
   only when a rendition is dirty, unreadable or missing, or the image was
@@ -102,18 +118,39 @@ the command with `--all` after such a change.
 - **Dirty originals are replaced in place and the received bytes are not
   kept.** This now includes images stored as generic files. Run `--dry-run`
   first, take a backup if you need those bytes, or start with `--only images`.
+- **By default the command keeps a copy of what it removes.** Before an original
+  is stripped, its metadata, coordinates included, is written to
+  `Image.source_metadata` for image rows that have an owner, are within
+  `SOURCE_METADATA_RETENTION_DAYS` (unset by default: no limit) and hold none
+  yet. `File` rows keep none. To keep no copy, set
+  `PRESERVE_SOURCE_METADATA=False` **before** the run. That setting only stops
+  new copies: the ones already stored stay until the image is deleted, its
+  owner is erased or the retention period ends. To clear them, set
+  `SOURCE_METADATA_RETENTION_DAYS` and run `manage.py cdn_purge_source_metadata`
+  (rows older than that many days), or clear every row with
+  `Image.objects.filter(source_metadata__isnull=False).update(source_metadata=None)`,
+  which also drops the source address recorded for imported images.
+- **An animated PNG is stored as its first frame only**, when it is uploaded as a
+  generic file (image routes already did this) and when the command cleans a
+  stored one that carries metadata; the other frames cannot be restored. A
+  stored animated PNG without metadata is not touched. Animated GIF and WebP
+  keep their frames (GIF where libvips can write GIF, otherwise the first one).
+- **`remaining` may not reach 0 by itself.** A stored image that cannot be
+  decoded, one whose converted name is taken, and a row whose file is missing
+  stay in it until the file is repaired or the row is deleted.
 
 ### What a host has to do
 
 1. Run the migrations.
 2. Take `cdn_strip_location_metadata` out of any step the web process waits for
    (entrypoint, bootstrap, release phase).
-3. Run it as a one-off after the deploy, or on a schedule until it reports
-   `remaining=0`, for example
+3. Decide on `PRESERVE_SOURCE_METADATA` before the first run (see *Upgrade*).
+4. Run it as a one-off after the deploy, or on a schedule until `remaining` is 0
+   or holds only groups that fail or are skipped every time, for example
    `manage.py cdn_strip_location_metadata --time-budget 1500 --fail-on-error`
    every 30 minutes. It needs the media volume and libvips. A group that keeps
    failing is retried after all others and stays in `remaining`.
-4. If a script parses the output, read the `summary:` line.
+5. If a script parses the output, read the `summary:` line.
 
 ## [0.35.1] - 2026-12-23
 

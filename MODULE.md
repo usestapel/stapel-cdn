@@ -68,8 +68,11 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   (`stapel_cdn.stripping`). An upload that matches a NULL row replaces that row's
   original with the sanitised one instead of reusing it (`stripping.bind_upload`).
   `manage.py cdn_strip_location_metadata` judges and repairs the NULL rows, their
-  renditions and the files next to them, then marks them, so a second run has nothing
-  to do. It is a **background or one-off deploy command, never a bootstrap step**: the
+  renditions, then marks them, so a second run has nothing to do. It deletes a file
+  only when no media row of any group points at it, and files that never had a row
+  (temporary ones, images with metadata) only in the group's own directory
+  (`<type>/<hash>/`, protected and private forms included); a converted original never
+  takes another file's name (the group fails instead). It is a **background or one-off deploy command, never a bootstrap step**: the
   first run after the upgrade is a full pass at seconds per image. `--limit N` and
   `--time-budget SECONDS` bound a run, `--all` revisits everything, `--only
   images|files`, `--dry-run` counts and writes nothing, `--fail-on-error` sets the exit
@@ -77,9 +80,14 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   remaining=...`) is stable and carries counts only. It is safe next to live traffic:
   decoding and rendering hold no lock, files are replaced atomically, renditions are
   overwritten in place, and the only lock is the sibling-group row lock for the moment
-  of a file copy. Stopped anywhere, the next run finishes the group. It replaces
-  originals irreversibly. Code that writes `original` with `QuerySet.update()` must
-  set `location_stripped_at=None` in the same update. Bounds:
+  of a file copy. A started group is
+  claimed for an hour (`CLAIM_SECONDS`): other runs skip it. Stopped anywhere, a run
+  after that finishes the group; a failed group is released when its run ends. It
+  replaces originals irreversibly, an animated PNG by its first frame, and by default
+  copies what it removes to `Image.source_metadata` first
+  (`PRESERVE_SOURCE_METADATA`). Code that writes `original` with `QuerySet.update()` must
+  set `location_stripped_at=None` in the same update; code that writes an unjudged file
+  into a group's directory calls `stripping.unmark_group` first. Bounds:
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
   uWSGI/mod_wsgi); the child sees a minimal environment (no application secrets).
   **Stored size** (0.35): `MAX_IMAGE_SIZE` is checked on the uploaded bytes only; the

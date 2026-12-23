@@ -10,6 +10,7 @@
 import inspect
 import os
 import re
+from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
 
@@ -23,7 +24,7 @@ from PIL import Image as PILImage
 
 from stapel_cdn import geostrip, stripping
 from stapel_cdn.geostrip import metadata_fields
-from stapel_cdn.management.commands.cdn_strip_location_metadata import Command
+from stapel_cdn.management.commands.cdn_strip_location_metadata import CLAIM_SECONDS, Command
 from stapel_cdn.models import File, Image
 from stapel_cdn.services import ImageProcessingService
 from stapel_cdn.tests.test_strip_location import (  # noqa: F401 -- fixture
@@ -90,6 +91,24 @@ def legacy_file(data, name, owner=None):
         )
     assert content(row) == data and row.location_stripped_at is None
     return row
+
+
+def expire_claims():
+    """What an hour does to the claim of a run that was stopped."""
+    past = timezone.now() - timedelta(seconds=CLAIM_SECONDS + 1)
+    for model in (Image, File):
+        model.objects.filter(location_strip_attempted_at__isnull=False).update(
+            location_strip_attempted_at=past
+        )
+
+
+def move(row, name):
+    """Point the row at a path of the host's choosing."""
+    target = row.original.storage.path(name)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    os.replace(row.original.path, target)
+    type(row).objects.filter(pk=row.pk).update(original=name)
+    row.refresh_from_db()
 
 
 def user(username="u"):
@@ -205,6 +224,8 @@ class TestInterruption:
             stop = staticmethod(stop)
         with patch.object(target, name, stop), pytest.raises(Killed):
             run(*args)
+        assert counts(*args)["groups"] == 0  # still claimed
+        expire_claims()
 
     @pytest.mark.parametrize("label,step,how", STEPS, ids=[s[0] for s in STEPS])
     def test_original_and_renditions(self, settings, label, step, how):
@@ -263,6 +284,7 @@ class TestInterruption:
         image.refresh_from_db()
         directory = os.path.dirname(image.original.path)
         Image.objects.update(location_stripped_at=None)
+        expire_claims()
         os.unlink(os.path.join(directory, "720w.webp"))
         assert counts("--dry-run")["repaired"] == 1
         result = counts()
@@ -407,6 +429,42 @@ class TestIncremental:
         with patch.object(Command, "_claimable", taken):
             assert counts()["groups"] == 0
         assert metadata_fields(content(image))
+
+    def test_a_run_started_later_leaves_a_group_in_work_alone(self, settings):
+        image = legacy(settings, jpeg_with_gps(**SMALL))
+        marked = _make(jpeg_with_gps(size=(40, 30)), "m.jpg")
+        inner = []
+        real = ImageProcessingService.process_image
+
+        def meanwhile(row):
+            inner.append([counts(), counts("--all")])
+            return real(row)
+
+        with patch.object(ImageProcessingService, "process_image", side_effect=meanwhile):
+            assert counts("--only=images")["stripped"] == 1
+        normal, full = inner[-1]  # the first render's; the full run renders too
+        assert (normal["groups"], normal["remaining"]) == (0, 1)
+        assert full["groups"] == 1  # the other image, not the one in work
+        assert_settled(image)
+        assert marked.pk
+
+    def test_a_claim_expires_and_a_failure_releases_it(self, settings):
+        image = legacy(settings, jpeg_with_gps(**SMALL))
+        held = timezone.now() - timedelta(seconds=CLAIM_SECONDS - 60)
+        Image.objects.update(location_strip_attempted_at=held)
+        assert counts()["groups"] == counts("--all")["groups"] == 0
+        expire_claims()
+        with patch.object(Command, "_replace", side_effect=OSError(5, "x")):
+            assert counts()["failed"] == 1
+        assert counts()["stripped"] == 1
+        assert_settled(image)
+
+    def test_a_new_sibling_of_a_group_in_work_does_not_free_it(self, settings):
+        image = legacy(settings, jpeg_with_gps(**SMALL))
+        Image.objects.update(location_strip_attempted_at=timezone.now())
+        post("upload/avatar/", jpeg_with_gps(**SMALL), who="other")
+        assert Image.objects.filter(file_hash=image.file_hash).count() == 2
+        assert counts()["groups"] == 0
 
     def test_only(self, settings):
         legacy(settings, jpeg_with_gps(**SMALL))
@@ -712,3 +770,148 @@ def test_every_original_the_library_writes_is_sanitised_or_unmarked(settings):
     image.save()
     image.refresh_from_db()
     assert image.location_stripped_at is None and metadata_fields(content(image))
+
+
+class TestMarksOfSiblings:
+    def test_with_the_setting_off_a_second_owner_takes_the_mark_away(self, settings):
+        data = jpeg_with_gps(**SMALL)
+        first = _make(data, "p.jpg")
+        other = _make(jpeg_with_gps(size=(40, 30)), "p.jpg")
+        assert first.location_stripped_at is not None
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False}
+        with patch("stapel_cdn.tasks.process_image_async"):
+            second = Image.objects.create(
+                original=ContentFile(data, name="p.jpg"), type=first.type,
+                original_filename="p.jpg", original_size=len(data), uploaded_by=user("second"),
+            )
+        assert second.original.name == first.original.name
+        second.delete()
+        first.refresh_from_db()
+        other.refresh_from_db()
+        assert first.location_stripped_at is None and other.location_stripped_at is not None
+        assert counts()["stripped"] == 1
+        assert_no_location(content(first))
+
+    def test_the_same_for_a_file(self, settings):
+        data = jpeg_with_gps(size=(40, 30))
+        first = File.objects.create(original=ContentFile(data, name="p.jpg"), original_size=len(data))
+        assert first.location_stripped_at is not None
+        legacy_file(data, "p.jpg", owner=user())
+        first.refresh_from_db()
+        assert first.location_stripped_at is None
+
+    def test_a_retyped_unjudged_image_takes_the_marks_of_its_new_group(self, settings):
+        data = jpeg_with_gps(**SMALL)
+        moving = legacy(settings, data)
+        with patch("stapel_cdn.tasks.process_image_async"):
+            there = Image.objects.create(
+                original=ContentFile(data, name="p.jpg"), type="product", original_filename="p.jpg",
+                original_size=len(data), uploaded_by=user("another"),
+            )
+        Image.objects.filter(pk=moving.pk).update(refs=["shop/1"])
+        assert there.location_stripped_at is not None
+        call_command(
+            "retype_images", "--from", moving.type, "--to", "product", "--claimed-by", "shop",
+            stdout=StringIO(),
+        )
+        there.refresh_from_db()
+        moving.refresh_from_db()
+        assert moving.type == "product"
+        assert there.location_stripped_at is None
+
+
+class TestSharedDirectories:
+    """Rows over paths a host chose, several groups to a directory."""
+
+    @pytest.mark.parametrize("model", [Image, File])
+    def test_neighbours_are_kept_until_their_own_turn(self, settings, model):
+        rows = []
+        for n, letter in enumerate("abc"):
+            data = jpeg_with_gps(size=(40 + n, 30))
+            row = legacy(settings, data) if model is Image else legacy_file(data, "p.jpg")
+            move(row, f"legacy/{letter}.jpg")
+            rows.append(row)
+        for left in (2, 1, 0):
+            result = counts("--limit", "1")
+            assert (result["stripped"], result["failed"], result["remaining"]) == (1, 0, left)
+            assert all(os.path.exists(r.original.path) for r in rows)
+        for n, row in enumerate(rows):
+            row.refresh_from_db()
+            assert_no_location(content(row))
+            with PILImage.open(row.original.path) as opened:
+                assert opened.size == (30, 40 + n)  # upright, and its own picture
+
+    def test_files_no_row_owns_are_kept(self, settings):
+        row = legacy_file(jpeg_with_gps(size=(40, 30)), "p.jpg")
+        move(row, "legacy/a.jpg")
+        others = [os.path.join(os.path.dirname(row.original.path), n) for n in ("banner.jpg", "x.geostrip")]
+        for path in others:
+            with open(path, "wb") as handle:
+                handle.write(jpeg_with_gps(size=(50, 30)))
+        assert counts()["stripped"] == 1
+        assert all(os.path.exists(p) for p in others)
+
+    def test_another_groups_file_in_the_groups_own_directory_is_kept(self, settings):
+        image = legacy(settings, jpeg_with_gps(**SMALL))
+        guest = legacy_file(jpeg_with_gps(size=(40, 30)), "g.jpg")
+        move(guest, f"{image.type}/{image.file_hash}/g.jpg")
+        assert counts("--only", "images")["stripped"] == 1
+        assert os.path.exists(guest.original.path)
+        assert counts()["stripped"] == 1
+
+    @pytest.mark.parametrize("owned", [True, False])
+    def test_a_conversion_never_writes_over_another_file(self, settings, tiny_heic_bytes, owned):
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        image = legacy(settings, tiny_heic_bytes, "a.heic")
+        move(image, "legacy/a.heic")
+        taken = jpeg_with_gps(size=(80, 30))
+        if owned:
+            move(legacy_file(taken, "a.jpg"), "legacy/a.jpg")
+        else:
+            with open(image.original.storage.path("legacy/a.jpg"), "wb") as handle:
+                handle.write(taken)
+        result = counts("--only", "images")
+        assert (result["failed"], result["stripped"], result["remaining"]) == (1, 0, 1)
+        image.refresh_from_db()
+        assert image.original.name == "legacy/a.heic" and content(image) == tiny_heic_bytes
+        with open(image.original.storage.path("legacy/a.jpg"), "rb") as handle:
+            assert handle.read() == taken
+
+    def test_an_upload_does_not_either(self, settings, tiny_heic_bytes):
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        row = legacy_file(tiny_heic_bytes, "a.heic", owner=user())
+        move(row, "legacy/a.heic")
+        taken = legacy_file(jpeg_with_gps(size=(80, 30)), "a.jpg")
+        move(taken, "legacy/a.jpg")
+        before = content(taken)
+        response = post("upload/file/", tiny_heic_bytes, "a.pdf", "application/pdf")
+        assert response.status_code == 400
+        assert content(taken) == before and content(row) == tiny_heic_bytes
+
+    def test_a_conversion_removes_its_own_previous_file(self, settings, tiny_heic_bytes):
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        image = legacy(settings, tiny_heic_bytes, "a.heic")
+        move(image, "legacy/a.heic")
+        real = os.replace
+        with patch("stapel_cdn.stripping.os.replace", _after(real)), pytest.raises(Killed):
+            run()
+        expire_claims()  # legacy/a.jpg is there, and no row names it
+        assert counts()["stripped"] == 1
+        image.refresh_from_db()
+        assert image.original.name == "legacy/a.jpg"
+        assert os.listdir(os.path.dirname(image.original.path)) == ["a.jpg"]
+
+    def test_a_previous_file_another_row_names_is_kept(self, settings, tiny_heic_bytes):
+        if not heic_decodes(tiny_heic_bytes):
+            pytest.skip("this libvips build cannot decode HEVC")
+        image = legacy(settings, tiny_heic_bytes, "a.heic")
+        move(image, "legacy/a.heic")
+        File.objects.bulk_create([File(
+            file_hash="0" * 64, original="legacy/a.heic", original_filename="a.heic",
+            file_extension=".heic", original_size=1,
+        )])
+        assert counts("--only", "images")["stripped"] == 1
+        assert os.path.exists(image.original.storage.path("legacy/a.heic"))

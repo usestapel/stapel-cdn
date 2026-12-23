@@ -131,6 +131,7 @@ class Command(BaseCommand):
 
     def _apply(self, image, mode, src, dst, prefix, site_key):
         from stapel_cdn.services import ImageProcessingService
+        from stapel_cdn.stripping import unmark_group
 
         claimed = [ref for ref in image.refs if str(ref).startswith(prefix)]
         kept = [ref for ref in image.refs if not str(ref).startswith(prefix)]
@@ -176,6 +177,8 @@ class Command(BaseCommand):
             target.type = dst
             if not target.site_key and site_key:
                 target.site_key = site_key
+            if target.location_stripped_at is None:
+                unmark_group(type(target), target.file_hash, dst)
             with open(source_path, "rb") as handle:
                 # upload_to reads the new type (and its watermark) for the path.
                 target.original.save(basename, DjangoFile(handle), save=False)

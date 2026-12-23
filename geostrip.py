@@ -108,6 +108,13 @@ class LocationStripTooManyPixels(LocationStripRefused):
         self.width, self.height = (int(found[1]), int(found[2])) if found else (None, None)
 
 
+class OriginalNameTaken(LocationStripRefused):
+    """The converted original's name belongs to another stored file."""
+
+    def __init__(self):
+        super().__init__("the converted original's name belongs to another stored file")
+
+
 class LocationStripUnavailable(LocationStripRefused):
     """The sanitiser cannot run in this deployment; the file was never judged.
 

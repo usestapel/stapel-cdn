@@ -438,12 +438,12 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
 
         try:
             uploaded_file = sanitize_upload(uploaded_file)
+            # The caller's earlier copy of these bytes was never judged clean:
+            # it takes the sanitised original instead of being reused as it is.
+            bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
 
-        # The caller's earlier copy of these bytes was never judged clean:
-        # it takes the sanitised original instead of being reused as it is.
-        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         if bound:
             return StapelResponse(
                 response_serializer_class(
@@ -1011,12 +1011,12 @@ Enforced before the body is hashed; over it the answer is 413.
 
         try:
             uploaded_file = sanitize_upload(uploaded_file)
+            # The caller's earlier copy of these bytes was never judged clean:
+            # it takes the sanitised original instead of being reused as it is.
+            bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
 
-        # The caller's earlier copy of these bytes was never judged clean:
-        # it takes the sanitised original instead of being reused as it is.
-        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         if bound:
             return StapelResponse(
                 response_serializer_class(
@@ -1146,12 +1146,12 @@ Enforced before the body is hashed; over it the answer is 413.
 
         try:
             uploaded_file = sanitize_upload(uploaded_file)
+            # The caller's earlier copy of these bytes was never judged clean:
+            # it takes the sanitised original instead of being reused as it is.
+            bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
 
-        # The caller's earlier copy of these bytes was never judged clean:
-        # it takes the sanitised original instead of being reused as it is.
-        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
         if bound:
             return StapelResponse(
                 response_serializer_class(
@@ -1480,10 +1480,10 @@ class GenericFileUploadView(SerializerSeamMixin, APIView):
         client_name = uploaded_file.name
         try:
             uploaded_file = sanitize_file_upload(uploaded_file)
+            bound = bind_upload(existing, uploaded_file) if existing else None
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
 
-        bound = bind_upload(existing, uploaded_file) if existing else None
         if bound:
             return StapelResponse(
                 response_serializer_class(
