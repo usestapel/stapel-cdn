@@ -33,8 +33,9 @@
   "schedule": crontab(minute="*/5")}`, or, if the retry is scheduled outside
   `CELERY_BEAT_SCHEDULE`, silence it with
   `SILENCED_SYSTEM_CHECKS = ["stapel_cdn.tasks.W022"]`. It stays silent with
-  django-celery-beat, whose schedule it cannot read. W013 (the unclaimed-media
-  sweep) is unchanged.
+  django-celery-beat, whose schedule it cannot read; a scheduler given only on
+  the beat command line is not detected, so silence the check there. W013 (the
+  unclaimed-media sweep) is unchanged.
 
 ### Known limits
 
@@ -47,7 +48,8 @@
   previews task sets. `manage.py regenerate_media --ids <id>` repairs the row.
 - The admin "Regenerate variants" action can be lost when a render of the same
   image is already running: that render finishes, marks the image done, and
-  the queued regeneration returns as a no-op. Run the action again.
+  the queued regeneration returns as a no-op: `processing_log` shows no new
+  render after the action. Run the action again.
 
 ## [0.35.0] - 2026-12-17
 

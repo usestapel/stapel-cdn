@@ -294,6 +294,22 @@ class TestRetryScheduleCheck:
         assert "get_cdn_beat_schedule" not in finding.hint
         assert "sweep" not in finding.hint
 
+    def test_the_entry_in_the_hint_can_be_pasted(self):
+        """An operator copies it into settings, so it has to parse as printed."""
+        from stapel_cdn.checks import check_retry_beat_schedule
+
+        with override_settings(CELERY_BEAT_SCHEDULE={"other": {"task": "x"}}):
+            [finding] = check_retry_beat_schedule()
+        printed = finding.hint.split("CELERY_BEAT_SCHEDULE: ", 1)[1].split(". If ", 1)[0]
+        schedule = eval(f"{{{printed}}}", {"crontab": lambda **kwargs: kwargs})
+        assert schedule == {
+            "cdn-retry-unprocessed-images": {
+                "task": tasks.RETRY_TASK_NAME, "schedule": {"minute": "*/5"},
+            }
+        }
+        with override_settings(CELERY_BEAT_SCHEDULE=schedule):
+            assert self._ids() == []
+
     def test_warns_when_only_the_sweep_is_scheduled(self):
         schedule = {"sweep": {"task": tasks.SWEEP_TASK_NAME, "schedule": 3600}}
         with override_settings(CELERY_BEAT_SCHEDULE=schedule):

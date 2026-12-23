@@ -486,7 +486,7 @@ def check_retry_beat_schedule(app_configs=None, **kwargs):
             hint=(
                 "Add this entry to CELERY_BEAT_SCHEDULE: "
                 f"'cdn-retry-unprocessed-images': {{'task': '{RETRY_TASK_NAME}', "
-                "'schedule': crontab(minute='*/5')}}. If the retry is scheduled "
+                "'schedule': crontab(minute='*/5')}. If the retry is scheduled "
                 "outside `CELERY_BEAT_SCHEDULE`, silence this check instead."
             ),
             id=W022_RETRY_NOT_SCHEDULED,
