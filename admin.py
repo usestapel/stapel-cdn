@@ -491,8 +491,9 @@ class ImageAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
                 # Reset processed flag to allow reprocessing
                 image.is_processed = False
                 image.processing_log = ""
-                # The thumbnail task skips tiers recorded here; previews may
-                # finish first and set is_processed again.
+                # The thumbnail task skips tiers recorded here. A render of
+                # this image already in flight writes them back, and the queued
+                # one is then a no-op (known limit, CHANGELOG).
                 image.variants_meta = [
                     e for e in image.variants_meta or [] if e.get("branch") is not None
                 ]

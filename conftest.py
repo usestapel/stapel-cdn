@@ -88,6 +88,22 @@ def tiny_heic():
     return SimpleUploadedFile("a.heic", TINY_HEIC, content_type="image/heic")
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """A skip is a failure when ``STAPEL_TEST_FAIL_ON_SKIP=1`` (the Postgres job)."""
+    import os
+
+    outcome = yield
+    report = outcome.get_result()
+    if (
+        report.skipped
+        and not hasattr(report, "wasxfail")
+        and os.environ.get("STAPEL_TEST_FAIL_ON_SKIP") == "1"
+    ):
+        report.outcome = "failed"
+        report.longrepr = f"skipped, but this run requires it: {report.longrepr}"
+
+
 def _test_database() -> dict:
     """SQLite in memory; Postgres when ``STAPEL_TEST_PG_HOST`` is set.
 

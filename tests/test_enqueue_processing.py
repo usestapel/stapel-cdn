@@ -158,6 +158,57 @@ def test_thumbnails_still_run_when_previews_finished_first(broker):
     assert {e["branch"] for e in image.variants_meta} == {None, "w", "h"}
 
 
+def test_retries_do_not_render_thumbnails_again_while_previews_wait(broker):
+    """Separate queues: the previews worker is behind, thumbnails are done."""
+    image = _upload(1, "avatar")
+    _age(image)
+    render = ImageProcessingService.generate_thumbnails_only
+    with patch.object(
+        ImageProcessingService, "generate_thumbnails_only", side_effect=render
+    ) as thumbs:
+        tasks.generate_thumbnails(image.pk)
+        for _ in range(3):
+            assert tasks.retry_unprocessed() == 1
+        for task, args, kwargs in broker.messages:
+            if task is tasks.generate_thumbnails:
+                task(*args, **kwargs)
+    image.refresh_from_db()
+    assert image.is_processed is False
+    assert thumbs.call_count == 1
+
+
+def test_a_worker_that_dies_does_not_take_the_duplicate_with_it(broker):
+    """Nothing is claimed at the start, so the next message does the work."""
+    image = _upload(1, "avatar")
+    with patch.object(
+        ImageProcessingService, "generate_thumbnails_only", side_effect=SystemExit
+    ), pytest.raises(SystemExit):
+        tasks.generate_thumbnails(image.pk)
+    tasks.generate_previews(image.pk)  # is_processed is now True
+    tasks.generate_thumbnails(image.pk)
+    image.refresh_from_db()
+    assert {e["branch"] for e in image.variants_meta} == {None, "w", "h"}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_no_transaction_is_open_while_a_task_renders(broker):
+    from django.db import connection
+
+    image = _upload(1, "avatar")
+    broker.messages.clear()
+    seen = []
+
+    def render(*args, **kwargs):
+        seen.append(connection.in_atomic_block)
+        return "log"
+
+    with patch.object(ImageProcessingService, "generate_thumbnails_only", render), \
+            patch.object(ImageProcessingService, "generate_previews_only", render):
+        tasks.generate_thumbnails(image.pk)
+        tasks.generate_previews(image.pk)
+    assert seen == [False, False]
+
+
 def test_thumbnails_run_again_for_a_newly_configured_tier(broker):
     image = _upload(1, "avatar")
     tasks.generate_thumbnails(image.pk)
@@ -207,7 +258,7 @@ def test_admin_regenerate_renders_both_passes_in_either_order(broker, admin_user
 
 
 def test_resetting_the_flag_alone_can_skip_thumbnails(broker):
-    """Why the admin action also clears the thumbnail entries."""
+    """Why the admin action also clears the thumbnail entries (inversion)."""
     image = _upload(1, "avatar")
     tasks.generate_thumbnails(image.pk)
     tasks.generate_previews(image.pk)
@@ -247,6 +298,18 @@ class TestRetryScheduleCheck:
         schedule = {"sweep": {"task": tasks.SWEEP_TASK_NAME, "schedule": 3600}}
         with override_settings(CELERY_BEAT_SCHEDULE=schedule):
             assert self._ids() == ["stapel_cdn.tasks.W022"]
+
+    def test_silent_when_the_schedule_lives_in_the_database(self):
+        schedule = {"other": {"task": "x"}}
+        with override_settings(
+            CELERY_BEAT_SCHEDULE=schedule,
+            CELERY_BEAT_SCHEDULER="django_celery_beat.schedulers:DatabaseScheduler",
+        ):
+            assert self._ids() == []
+        with override_settings(CELERY_BEAT_SCHEDULE=schedule), patch(
+            "django.apps.apps.is_installed", lambda name: name == "django_celery_beat"
+        ):
+            assert self._ids() == []
 
     def test_silent_with_the_entry_the_hint_names(self):
         schedule = {"retry": {"task": tasks.RETRY_TASK_NAME, "schedule": 300}}

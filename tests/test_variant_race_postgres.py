@@ -1,4 +1,4 @@
-"""Concurrent variant tasks on one image (Postgres only: real locks).
+"""Parallel variant writes on one image lose nothing (Postgres only: real row locks).
 
 Run with ``STAPEL_TEST_PG_HOST=localhost`` (see ``conftest._test_database``).
 """
@@ -17,7 +17,7 @@ from stapel_cdn.services import ImageProcessingService
 pytestmark = [
     pytest.mark.django_db(transaction=True),
     pytest.mark.skipif(
-        connection.vendor != "postgresql", reason="advisory and row locks need Postgres"
+        connection.vendor != "postgresql", reason="row locks need Postgres"
     ),
 ]
 
@@ -39,69 +39,72 @@ def image(settings, tmp_path):
         )
 
 
-def _run_together(image, first, second):
-    """Run two tasks so that both are rendering, or one returned, before either writes."""
-    renders = {"thumbnails": 0, "previews": 0}
+def _in_parallel(*jobs):
     errors = []
-    both = threading.Barrier(2)
 
-    def gated(name, real):
-        def render(*args, **kwargs):
-            renders[name] += 1
-            try:
-                both.wait(3)
-            except threading.BrokenBarrierError:
-                pass  # the other task did not render
-            return real(*args, **kwargs)
-        return render
-
-    def worker(task):
+    def run(job):
         try:
-            task(image.pk)
+            job()
         except BaseException as exc:  # pragma: no cover - reported below
             errors.append(exc)
         finally:
             connections.close_all()
 
-    with patch.object(
-        ImageProcessingService, "generate_thumbnails_only",
-        gated("thumbnails", ImageProcessingService.generate_thumbnails_only),
-    ), patch.object(
-        ImageProcessingService, "generate_previews_only",
-        gated("previews", ImageProcessingService.generate_previews_only),
-    ):
-        threads = [threading.Thread(target=worker, args=(t,)) for t in (first, second)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(30)
-        assert not any(thread.is_alive() for thread in threads), "deadlock"
+    threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not any(thread.is_alive() for thread in threads), "deadlock"
     assert not errors, errors
-    image.refresh_from_db()
-    return renders
-
-
-def test_duplicate_previews_render_once(image):
-    renders = _run_together(image, tasks.generate_previews, tasks.generate_previews)
-    assert renders["previews"] == 1
-    assert image.is_processed is True
-
-
-def test_duplicate_thumbnails_render_once(image):
-    renders = _run_together(image, tasks.generate_thumbnails, tasks.generate_thumbnails)
-    assert renders["thumbnails"] == 1
-    assert {e["branch"] for e in image.variants_meta} == {None}
 
 
 def test_thumbnails_and_previews_together_lose_nothing(image):
-    renders = _run_together(image, tasks.generate_thumbnails, tasks.generate_previews)
-    assert renders == {"thumbnails": 1, "previews": 1}
-    tiers = {(e["tier"], e["branch"]) for e in image.variants_meta}
+    """Both tasks have loaded the row before either one writes to it."""
+    both_loaded = threading.Barrier(2)
+
+    def gated(real):
+        def render(*args, **kwargs):
+            both_loaded.wait(10)
+            return real(*args, **kwargs)
+        return render
+
+    with patch.object(
+        ImageProcessingService, "generate_thumbnails_only",
+        gated(ImageProcessingService.generate_thumbnails_only),
+    ), patch.object(
+        ImageProcessingService, "generate_previews_only",
+        gated(ImageProcessingService.generate_previews_only),
+    ):
+        _in_parallel(
+            lambda: tasks.generate_thumbnails(image.pk),
+            lambda: tasks.generate_previews(image.pk),
+        )
+
+    image.refresh_from_db()
     expected = {(size, None) for _n, size in ImageProcessingService.get_thumbnail_sizes()}
     expected |= {
         (size, axis)
         for _n, size in ImageProcessingService.get_preview_sizes() for axis in ("w", "h")
     }
-    assert tiers == expected
+    assert {(e["tier"], e["branch"]) for e in image.variants_meta} == expected
     assert "Starting thumbnail generation" in image.processing_log
     assert "Starting preview generation" in image.processing_log
+
+
+def test_parallel_log_writes_lose_no_lines(image):
+    start = threading.Barrier(4)
+
+    def writer(name):
+        def write():
+            row = Image.objects.get(pk=image.pk)
+            start.wait(10)
+            for n in range(25):
+                tasks._append_log(row, f"{name}-{n}")
+        return write
+
+    _in_parallel(*(writer(name) for name in "abcd"))
+
+    image.refresh_from_db()
+    lines = image.processing_log.splitlines()
+    assert sorted(lines) == sorted(f"{name}-{n}" for name in "abcd" for n in range(25))

@@ -456,34 +456,38 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
 
 @checks.register("stapel_cdn")
 def check_retry_beat_schedule(app_configs=None, **kwargs):
-    """W022 — this process runs beat and nothing retries unprocessed media.
+    """W022 — ``CELERY_BEAT_SCHEDULE`` has entries, none for the retry.
 
     ``tasks.retry_unprocessed`` is the only thing that picks up an upload
-    whose processing message was lost. Same shape and the same blind spot as
-    W013: silent without any beat schedule (a host may call the task from a
-    timer, which this check cannot see).
+    whose processing message was lost. The check reads that one setting, so
+    it is silent when the schedule may live elsewhere: no entries at all (a
+    timer may call the task), or django-celery-beat, whose schedule is in the
+    database.
     """
+    from django.apps import apps
     from django.conf import settings
 
     from .tasks import RETRY_TASK_NAME
 
     schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
-    if not schedule:
+    scheduler = str(getattr(settings, "CELERY_BEAT_SCHEDULER", None) or "")
+    in_database = "django_celery_beat" in scheduler or apps.is_installed("django_celery_beat")
+    if not schedule or in_database:
         return []
     for entry in schedule.values():
         if isinstance(entry, dict) and entry.get("task") == RETRY_TASK_NAME:
             return []
     return [
         checks.Warning(
-            f"CELERY_BEAT_SCHEDULE has no entry for {RETRY_TASK_NAME}: this "
-            "process runs beat for other work, but an upload whose processing "
-            "message was lost is never retried, so its variant URLs 404 "
-            "forever.",
+            f"CELERY_BEAT_SCHEDULE schedules other work but has no entry for "
+            f"{RETRY_TASK_NAME}: unless it is scheduled elsewhere, an upload "
+            "whose processing message was lost is never retried and its "
+            "variant URLs 404 forever.",
             hint=(
                 "Add this entry to CELERY_BEAT_SCHEDULE: "
                 f"'cdn-retry-unprocessed-images': {{'task': '{RETRY_TASK_NAME}', "
-                "'schedule': crontab(minute='*/5')}. If the retry runs outside "
-                "beat, silence this check instead."
+                "'schedule': crontab(minute='*/5')}}. If the retry is scheduled "
+                "outside `CELERY_BEAT_SCHEDULE`, silence this check instead."
             ),
             id=W022_RETRY_NOT_SCHEDULED,
         )
