@@ -359,6 +359,7 @@ def _import_from_url(payload: dict) -> dict:
     )
     from .models import Image
     from .ownership import create_media, service_scope_q
+    from .stripping import bind_upload, needs_strip
     from .validators import validate_image_file
 
     url = payload["url"]
@@ -397,10 +398,9 @@ def _import_from_url(payload: dict) -> dict:
     existing = Image.objects.filter(
         service_scope_q(), file_hash=file_hash, type=image_type
     ).first()
-    if existing:
-        return {"ref": f"{image_type}/{file_hash}"}
-
     content = ContentFile(data, name=f"import_{file_hash[:16]}{ext}")
+    if existing and not needs_strip(existing, content):
+        return {"ref": f"{image_type}/{file_hash}"}
 
     # Route through the same validator the upload endpoints use
     # (ALLOWED_IMAGE_EXTENSIONS + libvips decode) for parity/defence-in-depth.
@@ -417,6 +417,8 @@ def _import_from_url(payload: dict) -> dict:
             queue_wait=min(float(cdn_settings.IMPORT_SANITIZE_QUEUE_WAIT_S), left),
             timeout=min(float(cdn_settings.SANITIZE_TIMEOUT_S), left),
         )
+        if existing and bind_upload(existing, content):
+            return {"ref": f"{image_type}/{file_hash}"}
         ext = content.name[content.name.rindex("."):].lower()
         image = create_media(
             Image,

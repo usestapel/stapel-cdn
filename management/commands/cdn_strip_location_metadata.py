@@ -1,249 +1,592 @@
 """Remove location metadata from the images already in storage.
 
-    python manage.py cdn_strip_location_metadata [--dry-run] [--apply-stored-size-policy]
+    python manage.py cdn_strip_location_metadata [--dry-run] [--all]
+        [--limit N] [--time-budget SECONDS] [--only images|files]
+        [--fail-on-error] [--apply-stored-size-policy]
 
-Since 0.34.0 every new original is re-encoded without metadata before it is
-written (``STAPEL_CDN["STRIP_LOCATION_METADATA"]``); this is the sweep for what
-was stored before. Per ``(type, file_hash)`` group -- the unit that shares one
-blob on disk -- under the sibling-group lock:
+Run it in the background or as a one-off after a deploy, never in the step a
+web process waits for: the first run after the upgrade judges every stored
+image, at seconds per group.
 
-1. inspect the stored original and every variant with libvips (EXIF, XMP,
-   IPTC and friends; a group is "done" only when ALL of them are clean);
-2. capture what each dirty original carries into ``Image.source_metadata``
-   of its rows that have none yet (``PRESERVE_SOURCE_METADATA``), committed
-   in its own transaction BEFORE any file is rewritten, so a crash later in
-   the group cannot lose it; a row that already holds metadata is never
-   overwritten. Only rows WITH an owner are captured: a row whose owner was
-   erased, or a service-owned one (``uploaded_by`` NULL, e.g. an imported
-   avatar), would hold personal data no account erasure can reach. Rows
-   older than ``SOURCE_METADATA_RETENTION_DAYS`` are not captured either;
-3. re-render the variants from the original (they are written without
-   metadata), THEN
-4. atomically replace each distinct stored original of the group with its
-   metadata-free re-encode
-   (``geostrip.sanitize_image``: JPEG q95, PNG lossless, HEIC/AVIF become
-   JPEG with the stored name and ``file_extension`` updated on every row);
-5. read everything back; a group that still carries metadata is reported as
-   failed.
+New uploads are re-encoded without metadata before they are written
+(``STAPEL_CDN["STRIP_LOCATION_METADATA"]``); this is the sweep for what was
+stored before. It covers ``Image`` originals and renditions, and ``File``
+originals whose bytes are an image the sanitiser reads. The unit is a group:
+the rows over one stored blob (``type`` + ``file_hash``, or ``file_hash``).
 
-Resolution is kept: a privacy sweep does not shrink old photos. The
-stored-size policy of new uploads (``MAX_STORED_PIXELS``,
-``MAX_STORED_IMAGE_SIZE``) applies only with ``--apply-stored-size-policy``.
+A normal run visits groups with an unmarked row (``location_stripped_at`` is
+NULL, see ``stapel_cdn.stripping``) and marks what it has judged, so the next
+run has nothing to do. ``--all`` visits every group, longest unvisited first.
+``--limit`` and ``--time-budget`` stop between groups; the rest stays queued.
 
-A crash anywhere leaves the group not-done, so the next run picks it up.
-``file_hash`` is not recomputed. Any exception is caught per group (reported
-as failed, the sweep continues). ``--dry-run`` only inspects: nothing is
-re-encoded or written; it reports how many rows would get metadata captured.
-Idempotent -- a clean group is skipped untouched.
+One group, step by step. Decoding, re-encoding and rendering happen with no
+transaction open and no lock held:
+
+1. stamp ``location_strip_attempted_at`` (a claim: a second run skips the group);
+2. inspect every stored original, rendition and unreferenced image file of the
+   group; re-encode the dirty originals and inspect the result;
+3. short transaction under the group lock: copy what a dirty original carries
+   into ``Image.source_metadata`` where a row may keep it and has none
+   (``PRESERVE_SOURCE_METADATA``), drop the mark, and set ``is_processed`` to
+   False when renditions have to be rendered again;
+4. short transaction under the group lock: check that the originals are still
+   the bytes that were inspected, replace each file atomically, update the rows;
+5. delete the group's unreferenced files that carry metadata (what an
+   interrupted run or a changed extension leaves behind);
+6. render the renditions when one is dirty, unreadable or missing, over the
+   old files, so their URLs keep answering; then drop stale ones and inspect;
+7. short transaction under the group lock: mark the rows whose file is still
+   the one that was judged.
+
+Stopped anywhere, the group is unmarked and the next normal run finishes it:
+nothing is deleted before its replacement is in place, and every step repeats
+harmlessly. The group lock is ``SELECT ... FOR UPDATE`` on the group's own
+rows, held for the file copy of steps 3, 4 and 7. It delays an upload of the
+same bytes, a reference sync or a delete of those rows, and nothing else.
+
+Resolution is kept: a privacy sweep does not shrink old photos.
+``--apply-stored-size-policy`` applies ``MAX_STORED_PIXELS`` /
+``MAX_STORED_IMAGE_SIZE`` to the image originals it rewrites. ``file_hash`` is
+not recomputed. ``--dry-run`` inspects and counts; it writes nothing, not even
+marks.
+
+The last line on stdout is stable and carries counts only::
+
+    cdn_strip_location_metadata summary: groups=3 stripped=1 clean=1 repaired=0
+    failed=1 skipped=0 remaining=1 dry_run=0
+
+(one line). ``repaired``: no metadata found, but renditions were missing or a
+row did not describe its file. ``skipped``: no stored original, or the rows
+were deleted meanwhile. ``remaining``: groups still unmarked. The exit code is
+0 even when groups failed, unless ``--fail-on-error`` is given.
 """
+import hashlib
+import itertools
+import logging
 import os
+import time
+from dataclasses import dataclass, field
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Exists, F, OuterRef, Q
+from django.utils import timezone
+
+logger = logging.getLogger(__name__)
+
+#: Groups fetched per query; none of them is locked by it.
+BATCH = 100
+
+
+class StripError(RuntimeError):
+    """A group that could not be finished. The message names no file or owner."""
+
+
+@dataclass
+class _Plan:
+    """What the inspection of one group found."""
+
+    #: stored name -> sha256 of the bytes judged clean.
+    judged: dict = field(default_factory=dict)
+    #: stored name -> sha256 of the dirty bytes.
+    dirty: dict = field(default_factory=dict)
+    #: stored name -> geostrip.Sanitized, for the dirty ones.
+    clean: dict = field(default_factory=dict)
+    #: clean files whose rows state another size (an interrupted rewrite).
+    stale_facts: list = field(default_factory=list)
+    #: absolute paths of unreferenced files to delete.
+    leftovers: list = field(default_factory=list)
+    leftover_metadata: bool = False
+    dirty_renditions: bool = False
+    render: bool = False
+
+    @property
+    def outcome(self):
+        if self.dirty or self.dirty_renditions or self.leftover_metadata:
+            return "stripped"
+        if self.stale_facts or self.leftovers or self.render:
+            return "repaired"
+        return "clean"
 
 
 class Command(BaseCommand):
     help = (
-        "Strip EXIF/XMP/IPTC metadata (incl. GPS) from stored image originals "
-        "and variants. Idempotent."
+        "Strip EXIF/XMP/IPTC metadata (incl. GPS) from stored image originals and "
+        "renditions. Visits only groups not judged yet; idempotent and resumable. "
+        "A background or one-off command, not a bootstrap step."
     )
     #: ``--apply-stored-size-policy``: downscale / quality-step old originals.
     _policy = False
+    _all = False
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Count the groups that carry metadata; re-encode and write nothing.",
+            help="Inspect and count; re-encode, write and mark nothing.",
+        )
+        parser.add_argument(
+            "--all",
+            action="store_true",
+            help="Visit every group, not only those without a mark.",
+        )
+        parser.add_argument(
+            "--limit",
+            type=int,
+            default=None,
+            metavar="N",
+            help="Stop after N groups; the rest stays queued for the next run.",
+        )
+        parser.add_argument(
+            "--time-budget",
+            type=float,
+            default=None,
+            metavar="SECONDS",
+            help="Start no new group after this many seconds (the current one is finished).",
+        )
+        parser.add_argument(
+            "--only",
+            choices=("images", "files"),
+            default=None,
+            help="Sweep only Image rows or only File rows. Default: both.",
+        )
+        parser.add_argument(
+            "--fail-on-error",
+            action="store_true",
+            help="Exit non-zero when any group failed. Default: report it and exit 0.",
         )
         parser.add_argument(
             "--apply-stored-size-policy",
             action="store_true",
             help=(
                 "Also apply MAX_STORED_PIXELS / MAX_STORED_IMAGE_SIZE to the rewritten "
-                "originals (downscale, quality steps). Default: keep their resolution."
+                "image originals (downscale, quality steps). Default: keep their resolution."
             ),
         )
 
     def handle(self, *args, **options):
-        from stapel_cdn.models import Image
+        from stapel_cdn.geostrip import LocationStripNoImageStack
+        from stapel_cdn.models import File, Image
 
         dry = options["dry_run"]
+        limit, budget = options.get("limit"), options.get("time_budget")
+        if limit is not None and limit < 1:
+            raise CommandError("--limit must be at least 1")
+        if budget is not None and budget <= 0:
+            raise CommandError("--time-budget must be positive")
         self._policy = bool(options.get("apply_stored_size_policy"))
-        report = {
-            "groups": 0, "stripped": 0, "clean": 0, "missing": 0, "failed": 0,
-            "rows_updated": 0, "captured": 0,
-        }
-        groups = Image.objects.order_by().values_list("type", "file_hash").distinct()
-        for image_type, file_hash in list(groups):
+        self._all = bool(options.get("all"))
+        models = {"images": (Image,), "files": (File,)}.get(options.get("only"), (Image, File))
+        report = dict.fromkeys(
+            ("groups", "stripped", "clean", "repaired", "missing", "gone", "failed",
+             "rows_updated", "captured"), 0,
+        )
+        started = timezone.now()
+        clock = time.monotonic()
+        stopped = ""
+        for model, key in self._queue(models, started, dry):
+            if limit is not None and report["groups"] >= limit:
+                stopped = "limit"
+                break
+            if budget is not None and time.monotonic() - clock >= budget:
+                stopped = "time budget"
+                break
+            if not dry and not self._claim(model, key, started):
+                continue  # another run has it
             report["groups"] += 1
-            label = f"{image_type}/{file_hash[:12]}"
+            label = self._label(model, key)
             try:
-                outcome = self._group(Image, image_type, file_hash, dry, report)
+                outcome = self._group(model, key, dry, report)
             except Exception as exc:  # one bad group must not stop the sweep
                 report["failed"] += 1
-                self.stderr.write(f"  FAILED {label}: {type(exc).__name__}: {exc}")
+                self.stderr.write(f"  FAILED {label}: {self._describe(exc)}")
+                logger.debug("cdn_strip_location_metadata: %s failed", label, exc_info=True)
+                if isinstance(exc, LocationStripNoImageStack):
+                    stopped = "no image stack"
+                    break
                 continue
-            if outcome == "stripped":
-                self.stdout.write(f"  {'would strip' if dry else 'stripped'} {label}")
+            report[outcome] += 1
+            if outcome == "missing":
+                self.stderr.write(f"  missing {label}: no stored original")
+            elif outcome in ("stripped", "repaired"):
+                self.stdout.write(f"  {'would be ' if dry else ''}{outcome} {label}")
 
-        verb = "would strip" if dry else "stripped"
+        self._summary(report, models, dry, stopped)
+        if report["failed"] and options.get("fail_on_error"):
+            raise CommandError(f"{report['failed']} group(s) failed")
+
+    def _summary(self, report, models, dry, stopped):
+        remaining = sum(
+            model.objects.filter(location_stripped_at__isnull=True)
+            .order_by().values(*self._key_fields(model)).distinct().count()
+            for model in models
+        )
         self.stdout.write(
-            f"cdn_strip_location_metadata: {verb} {report['stripped']} group(s) "
+            f"cdn_strip_location_metadata: {'would strip' if dry else 'stripped'} "
+            f"{report['stripped']} group(s) "
             f"of {report['groups']}; {report['clean']} already clean, "
+            f"{report['repaired']} {'to repair' if dry else 'repaired'}, "
             f"{report['missing']} missing, {report['failed']} failed, "
             f"{report['rows_updated']} row(s) updated; "
             f"{'would capture' if dry else 'captured'} source metadata for "
             f"{report['captured']} row(s)"
+            + (f"; stopped: {stopped}" if stopped else "")
+        )
+        self.stdout.write(
+            "cdn_strip_location_metadata summary: "
+            f"groups={report['groups']} stripped={report['stripped']} clean={report['clean']} "
+            f"repaired={report['repaired']} failed={report['failed']} "
+            f"skipped={report['missing'] + report['gone']} remaining={remaining} "
+            f"dry_run={int(dry)}"
+        )
+
+    @staticmethod
+    def _describe(exc) -> str:
+        """The failure without file names (an upload's name is its owner's)."""
+        from stapel_cdn.geostrip import LocationStripRefused
+
+        name = type(exc).__name__
+        if isinstance(exc, LocationStripRefused):
+            return f"{name}: {exc.reason}"
+        if isinstance(exc, StripError):
+            return f"{name}: {exc}"
+        if isinstance(exc, OSError):
+            return f"{name}: {exc.strerror}"
+        return name
+
+    # -- the queue ---------------------------------------------------------
+
+    @staticmethod
+    def _key_fields(model):
+        from stapel_cdn.models import Image
+
+        return ("type", "file_hash") if model is Image else ("file_hash",)
+
+    def _label(self, model, key) -> str:
+        return f"{key.get('type', 'file')}/{key['file_hash'][:12]}"
+
+    def _candidates(self, model):
+        rows = model.objects.all()
+        return rows if self._all else rows.filter(location_stripped_at__isnull=True)
+
+    def _queue(self, models, started, dry):
+        """``(model, group key)`` pairs, alternating between the models so a
+        bounded run reaches both."""
+        walk = self._walk if dry else self._claimable
+        queues = [zip(itertools.repeat(model), walk(model, started)) for model in models]
+        done = object()
+        for turn in itertools.zip_longest(*queues, fillvalue=done):
+            yield from (item for item in turn if item is not done)
+
+    def _claimable(self, model, started):
+        """Groups this run has not started: never attempted first, then the
+        longest ago. The caller claims each one, which takes it off the queue."""
+        fields = self._key_fields(model)
+        while True:
+            batch = list(
+                self._candidates(model)
+                .filter(self._unclaimed(started))
+                .order_by(F("location_strip_attempted_at").asc(nulls_first=True), "pk")
+                .values(*fields)[:BATCH]
+            )
+            if not batch:
+                return
+            seen = set()
+            for key in batch:
+                if tuple(key.values()) not in seen:
+                    seen.add(tuple(key.values()))
+                    yield key
+
+    def _walk(self, model, started):
+        """Every candidate group once, read-only: each group at its lowest pk."""
+        fields = self._key_fields(model)
+        rows = self._candidates(model)
+        lower = rows.filter(pk__lt=OuterRef("pk"), **{f: OuterRef(f) for f in fields})
+        last = 0
+        while True:
+            batch = list(
+                rows.filter(~Exists(lower), pk__gt=last).order_by("pk")
+                .values("pk", *fields)[:BATCH]
+            )
+            if not batch:
+                return
+            for key in batch:
+                last = key.pop("pk")
+                yield key
+
+    @staticmethod
+    def _unclaimed(started):
+        return Q(location_strip_attempted_at__isnull=True) | Q(location_strip_attempted_at__lt=started)
+
+    def _claim(self, model, key, started) -> bool:
+        return bool(
+            self._candidates(model)
+            .filter(self._unclaimed(started), **key)
+            .update(location_strip_attempted_at=max(timezone.now(), started))
         )
 
     # -- one group ---------------------------------------------------------
 
-    def _capture(self, Image, image_type, file_hash, dry, report):
-        """Phase 1: source metadata of dirty originals into rows lacking it.
-
-        Its own transaction, committed before phase 2 rewrites any file.
-        Returns ``{sha256(raw): Sanitized}`` so phase 2 does not decode the
-        same bytes twice.
-        """
-        import hashlib
-
-        from stapel_cdn.geostrip import metadata_fields, preserve_source_metadata, sanitize_image
-        from stapel_cdn.ownership import lock_sibling_group
-        from stapel_cdn.source_metadata import retention_cutoff
-
-        if not preserve_source_metadata():
-            return {}
-        cutoff = retention_cutoff()
-        done = {}
-        with transaction.atomic():
-            rows = lock_sibling_group(Image, file_hash, image_type)
-            pending = [
-                r for r in rows
-                if r.source_metadata is None
-                and r.original.name
-                and r.uploaded_by_id is not None
-                and (cutoff is None or r.created_at >= cutoff)
-            ]
-            if not pending:
-                return {}
-            storage = rows[0].original.storage
-            for name in sorted({r.original.name for r in pending}):
-                if not storage.exists(name):
-                    continue
-                with storage.open(name, "rb") as handle:
-                    raw = handle.read()
-                if not metadata_fields(raw):
-                    continue  # clean file: nothing left to capture
-                targets = [r.pk for r in pending if r.original.name == name]
-                if dry:
-                    report["captured"] += len(targets)
-                    continue
-                clean = sanitize_image(raw, stored_size_policy=self._policy)
-                done[hashlib.sha256(raw).hexdigest()] = clean
-                if clean.source_metadata is not None:
-                    report["captured"] += Image.objects.filter(
-                        pk__in=targets, source_metadata__isnull=True
-                    ).update(source_metadata=clean.source_metadata)
-        return done
-
-    def _group(self, Image, image_type, file_hash, dry, report):
-        import hashlib
-
-        from stapel_cdn.geostrip import metadata_fields, sanitize_image
-        from stapel_cdn.ownership import lock_sibling_group
+    def _group(self, model, key, dry, report) -> str:
+        from stapel_cdn.models import Image
         from stapel_cdn.services import ImageProcessingService
+        from stapel_cdn.stripping import capturable, capture_source_metadata
 
-        captured = self._capture(Image, image_type, file_hash, dry, report)
-        label = f"{image_type}/{file_hash[:12]}"
-        with transaction.atomic():
-            rows = lock_sibling_group(Image, file_hash, image_type)
-            if not rows:
-                return "empty"
-            lead = rows[0]
-            storage = lead.original.storage
-            # Rows of one group may sit on different stored names (another
-            # uploader, another filename); every distinct file is judged and
-            # rewritten on its own.
-            names = sorted({r.original.name for r in rows if r.original.name})
-            present = [n for n in names if storage.exists(n)]
-            if not present:
-                report["missing"] += 1
-                self.stderr.write(f"  missing {label}: no stored original")
-                return "missing"
+        rows = list(model.objects.filter(**key).order_by("pk"))
+        if not rows:
+            return "gone"
+        storage = rows[0].original.storage
+        present = {n for n in {r.original.name for r in rows if r.original.name} if storage.exists(n)}
+        if not any(
+            r.original.name in present and (self._all or r.location_stripped_at is None)
+            for r in rows
+        ):
+            return "missing"
 
-            raws = {}
-            for name in present:
-                with storage.open(name, "rb") as handle:
-                    raws[name] = handle.read()
-            dirty_names = [n for n in present if metadata_fields(raws[n])]
-            variants = self._variant_paths(lead)
-            variants_dirty = any(metadata_fields(self._read(p)) for p in variants)
-            if not dirty_names and not variants_dirty:
-                report["clean"] += 1
-                return "clean"
-            report["stripped"] += 1
-            if dry:
-                return "stripped"
-
-            written = []
-            retired = []
-            try:
-                # Variants first: they never depend on what the original carries.
-                self._rerender(lead, ImageProcessingService)
-                for name in dirty_names:
-                    clean = captured.get(hashlib.sha256(raws[name]).hexdigest()) or sanitize_image(
-                        raws[name], stored_size_policy=self._policy
-                    )
-                    new_name = os.path.splitext(name)[0] + clean.extension
-                    existed = storage.exists(new_name)
-                    self._write(storage, new_name, clean.data)
-                    if new_name != name:
-                        if not existed:
-                            written.append(new_name)  # only files THIS attempt created
-                        retired.append(name)
-                    report["rows_updated"] += Image.objects.filter(
-                        pk__in=[r.pk for r in rows if r.original.name == name]
-                    ).update(
-                        original=new_name,
-                        file_extension=clean.extension,
-                        original_size=len(clean.data),
-                        original_width=clean.width,
-                        original_height=clean.height,
-                        reencode_report=clean.report,
-                    )
-                # Judge by reading back every row's file and every variant.
-                leftovers = []
-                for row in Image.objects.filter(pk__in=[r.pk for r in rows]):
-                    leftovers += metadata_fields(self._read(storage.path(row.original.name)))
-                for path in self._variant_paths(lead):
-                    leftovers += metadata_fields(self._read(path))
-                if leftovers:
-                    raise RuntimeError(f"metadata still present after the rewrite: {leftovers}")
-            except Exception:
-                # The DB rolls back to the old names: keep their files, drop
-                # the new ones this attempt created.
-                for new_name in written:
-                    storage.delete(new_name)
-                raise
-
-            # Old files go only once the new state is committed, and only
-            # when no row still points at them.
-            def retire(names=tuple(retired)):
-                for name in names:
-                    if not Image.objects.filter(original=name).exists() and storage.exists(name):
-                        storage.delete(name)
-
-            transaction.on_commit(retire)
-            return "stripped"
+        plan = self._inspect(model, rows, sorted(present), dry)
+        if dry:
+            if model is Image:
+                report["captured"] += len(capturable([r for r in rows if r.original.name in plan.dirty]))
+            return plan.outcome
+        if plan.outcome != "clean":
+            with transaction.atomic():
+                locked = self._lock(model, key)
+                for name, clean in plan.clean.items():
+                    if model is Image:
+                        report["captured"] += capture_source_metadata(
+                            [r for r in locked if r.original.name == name], clean.source_metadata
+                        )
+                values = {"location_stripped_at": None}
+                if plan.render:
+                    values["is_processed"] = False
+                model.objects.filter(pk__in=[r.pk for r in locked]).update(**values)
+            self._replace(model, key, plan, report)
+            self._drop_leftovers(model, key, plan)
+            if plan.render:
+                lead = model.objects.filter(**key).order_by("pk").first()
+                if lead is None:
+                    return "gone"
+                try:
+                    self._rerender(lead, ImageProcessingService)
+                    self._share_renditions(lead, key)
+                    self._check_renditions(lead)
+                except Exception:
+                    if self._forget_deleted(model, key, lead):
+                        return "gone"
+                    raise
+                if self._forget_deleted(model, key, lead):
+                    return "gone"
+        return plan.outcome if self._mark(model, key, plan) else "gone"
 
     @staticmethod
-    def _write(storage, name, data):
-        path = storage.path(name)
-        tmp = path + ".geostrip"
-        with open(tmp, "wb") as out:
-            out.write(data)
-        os.replace(tmp, path)  # atomic: readers see the old or the new file
+    def _lock(model, key):
+        from stapel_cdn.ownership import lock_sibling_group
+
+        return lock_sibling_group(model, key["file_hash"], key.get("type"))
+
+    def _inspect(self, model, rows, present, dry) -> _Plan:
+        """Judge every file of the group; re-encode dirty originals in memory."""
+        from stapel_cdn.geostrip import metadata_fields, sanitize_image
+        from stapel_cdn.models import Image
+
+        plan = _Plan()
+        storage = rows[0].original.storage
+        is_image = model is Image
+        for name in present:
+            path = storage.path(name)
+            if not is_image and not self._is_strippable(path):
+                plan.judged[name] = self._digest(path)
+                continue
+            raw = self._read(path)
+            digest = hashlib.sha256(raw).hexdigest()
+            if not metadata_fields(raw):
+                plan.judged[name] = digest
+                if any(r.original.name == name and r.original_size != len(raw) for r in rows):
+                    plan.stale_facts.append(name)
+                continue
+            plan.dirty[name] = digest
+            if dry:
+                continue
+            clean = sanitize_image(
+                raw,
+                stored_size_policy=is_image and self._policy,
+                want_metadata=None if is_image else False,
+            )
+            fields = metadata_fields(clean.data)
+            if fields:
+                raise StripError(f"metadata still present after the re-encode ({len(fields)} field(s))")
+            plan.clean[name] = clean
+        self._inspect_leftovers(rows, plan)
+        if is_image:
+            self._inspect_renditions(rows, plan)
+        return plan
+
+    def _inspect_leftovers(self, rows, plan):
+        """Files next to the originals that no row and no rendition accounts for."""
+        from stapel_cdn.geostrip import LocationStripRefused, LocationStripUnavailable, metadata_fields
+        from stapel_cdn.stripping import TEMP_SUFFIX
+
+        storage = rows[0].original.storage
+        known = {storage.path(r.original.name) for r in rows if r.original.name}
+        known.update(self._variant_paths(rows[0]))
+        for directory in sorted({os.path.dirname(storage.path(r.original.name)) for r in rows if r.original.name}):
+            if not os.path.isdir(directory):
+                continue
+            for entry in sorted(os.listdir(directory)):
+                path = os.path.join(directory, entry)
+                if path in known or not os.path.isfile(path):
+                    continue
+                if entry.endswith(TEMP_SUFFIX):
+                    plan.leftovers.append(path)
+                elif self._is_strippable(path):
+                    try:
+                        dirty = metadata_fields(self._read(path))
+                    except LocationStripUnavailable:
+                        raise
+                    except LocationStripRefused:
+                        self.stderr.write(
+                            f"  unreferenced file next to {rows[0].file_hash[:12]} cannot be decoded; left alone"
+                        )
+                        continue
+                    if dirty:
+                        plan.leftovers.append(path)
+                        plan.leftover_metadata = True
+
+    def _inspect_renditions(self, rows, plan):
+        from stapel_cdn.geostrip import LocationStripRefused, LocationStripUnavailable, metadata_fields
+
+        paths = self._renditions(rows)
+        for path in paths:
+            try:
+                if metadata_fields(self._read(path)):
+                    plan.dirty_renditions = plan.render = True
+            except LocationStripUnavailable:
+                raise
+            except LocationStripRefused:  # half-written
+                plan.render = True
+        on_disk = {os.path.basename(p) for p in paths}
+        for row in rows:
+            listed = {str(e.get("url", "")).rsplit("/", 1)[-1] for e in row.variants_meta or []}
+            # A row still waiting for its first pass gets it here: the pass may
+            # equally be one that an earlier run of this command did not finish.
+            if not row.is_processed or not on_disk or not listed <= on_disk:
+                plan.render = True
+
+    def _replace(self, model, key, plan, report):
+        from stapel_cdn.decoders import decode_dimensions
+        from stapel_cdn.models import Image
+        from stapel_cdn.stripping import replace_original
+
+        if not plan.dirty and not plan.stale_facts:
+            return
+        created = []
+        try:
+            with transaction.atomic():
+                rows = self._lock(model, key)
+                if not rows:
+                    return
+                storage = rows[0].original.storage
+                in_use = {r.original.name for r in rows}
+                for name, digest in plan.dirty.items():
+                    if name in in_use and self._digest(storage.path(name)) != digest:
+                        raise StripError("an original changed while it was inspected; run again")
+                for name in plan.dirty:
+                    if name not in in_use:
+                        continue
+                    clean = plan.clean[name]
+                    new_name, is_new = replace_original(rows, name, clean)
+                    if is_new:
+                        created.append(new_name)  # only files THIS attempt created
+                    plan.judged[new_name] = hashlib.sha256(clean.data).hexdigest()
+                    report["rows_updated"] += sum(r.original.name == name for r in rows)
+                    if new_name != name:
+                        plan.leftovers.append(storage.path(name))
+                for name in plan.stale_facts:
+                    stale = [r.pk for r in rows if r.original.name == name]
+                    with storage.open(name, "rb") as handle:
+                        values = {"original_size": handle.size}
+                        if model is Image:
+                            size = decode_dimensions(handle, os.path.splitext(name)[1].lower())
+                            if size:
+                                values["original_width"], values["original_height"] = size
+                    report["rows_updated"] += model.objects.filter(pk__in=stale).update(**values)
+        except Exception:
+            # The rows roll back to the old names: keep their files, drop the
+            # new ones this attempt created.
+            for name in created:
+                storage.delete(name)
+            raise
+
+    def _drop_leftovers(self, model, key, plan):
+        """Delete the unreferenced files, once the new state is committed."""
+        if not plan.leftovers:
+            return
+        with transaction.atomic():
+            rows = self._lock(model, key)
+            if not rows:
+                return
+            storage = rows[0].original.storage
+            in_use = {storage.path(r.original.name) for r in rows if r.original.name}
+            for path in plan.leftovers:
+                if path not in in_use and os.path.exists(path):
+                    os.unlink(path)
+
+    @staticmethod
+    def _rerender(image, service):
+        """Render over the old files, then drop the ones this pass did not write."""
+        service.process_image(image)
+        image.refresh_from_db()
+        written = {str(e.get("url", "")).rsplit("/", 1)[-1] for e in image.variants_meta or []}
+        for path in Command._renditions([image]):
+            if os.path.basename(path) not in written:
+                os.unlink(path)
+
+    @staticmethod
+    def _share_renditions(lead, key):
+        """The files are the group's: every row describes the ones just written."""
+        model = type(lead)
+        model.objects.filter(**key).exclude(pk=lead.pk).update(
+            variants_meta=lead.variants_meta, preview_b64=lead.preview_b64,
+            meta_reason=lead.meta_reason, is_processed=True,
+        )
+        model.objects.filter(variants_ready_at__isnull=True, **key).update(
+            variants_ready_at=timezone.now()
+        )
+
+    def _check_renditions(self, lead):
+        from stapel_cdn.geostrip import metadata_fields
+
+        for path in self._renditions([lead]):
+            if metadata_fields(self._read(path)):
+                raise StripError("metadata still present in a rendition after rendering")
+
+    def _forget_deleted(self, model, key, lead) -> bool:
+        """An image erased while it was rendered must not get its files back."""
+        with transaction.atomic():
+            if self._lock(model, key):
+                return False
+            for path in self._variant_paths(lead):
+                os.unlink(path)
+        return True
+
+    def _mark(self, model, key, plan) -> bool:
+        """Mark the rows whose stored file is the one that was judged."""
+        with transaction.atomic():
+            rows = self._lock(model, key)
+            if not rows:
+                return False
+            storage = rows[0].original.storage
+            clean = {
+                name for name in {r.original.name for r in rows}
+                if name in plan.judged and storage.exists(name)
+                and self._digest(storage.path(name)) == plan.judged[name]
+            }
+            model.objects.filter(
+                pk__in=[r.pk for r in rows if r.original.name in clean]
+            ).update(location_stripped_at=timezone.now())
+        return True
+
+    # -- files -------------------------------------------------------------
 
     @staticmethod
     def _read(path):
@@ -251,16 +594,38 @@ class Command(BaseCommand):
             return handle.read()
 
     @staticmethod
+    def _digest(path):
+        with open(path, "rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    @staticmethod
+    def _is_strippable(path):
+        from stapel_cdn.geostrip import carries_strippable_image
+
+        with open(path, "rb") as handle:
+            return carries_strippable_image(handle)
+
+    @staticmethod
+    def _renditions(rows):
+        """The group's rendition files; never a stored original, whatever its name."""
+        originals = {r.original.storage.path(r.original.name) for r in rows if r.original.name}
+        return [p for p in Command._variant_paths(rows[0]) if p not in originals]
+
+    @staticmethod
     def _variant_paths(image):
         from django.conf import settings
 
         from stapel_cdn.management.commands.regenerate_media import _VARIANT_FILE_RE
+        from stapel_cdn.models import Image
         from stapel_cdn.protected import CLEAN_DIR, protected_rel_dir
         from stapel_cdn.renditions import image_public_dir
 
+        if not isinstance(image, Image):
+            return []
+        root = os.path.abspath(settings.MEDIA_ROOT)  # as FileSystemStorage resolves it
         paths = []
         for rel in (image_public_dir(image), os.path.join(protected_rel_dir(image), CLEAN_DIR)):
-            directory = os.path.join(settings.MEDIA_ROOT, rel)
+            directory = os.path.join(root, rel)
             if os.path.isdir(directory):
                 paths += [
                     os.path.join(directory, n)
@@ -268,13 +633,3 @@ class Command(BaseCommand):
                     if _VARIANT_FILE_RE.match(n)
                 ]
         return paths
-
-    @staticmethod
-    def _rerender(image, service):
-        from stapel_cdn.management.commands.regenerate_media import Command as Regen
-
-        Regen()._remove_variant_files(image)
-        image.variants_meta = []
-        image.is_processed = False
-        image.save(update_fields=["variants_meta", "is_processed"])
-        service.process_image(image)

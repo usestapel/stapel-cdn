@@ -86,6 +86,7 @@ from stapel_cdn.errors import (
     ERR_503_IMAGE_SANITIZER_BUSY,
 )
 from stapel_cdn.ownership import dedup_scope_q, quota_exceeded
+from stapel_cdn.stripping import bind_upload, needs_strip
 from stapel_cdn.validators import sniff_is_active_content, validate_image_file
 from stapel_cdn.watermarks import request_site_key
 
@@ -110,6 +111,7 @@ from .geostrip import (
     LocationStripTooLarge,
     LocationStripTooManyPixels,
     LocationStripUnavailable,
+    sanitize_file_upload,
     sanitize_upload,
 )
 from .ownership import create_media
@@ -424,7 +426,7 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
         existing_image = Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type=upload_type
         ).first()
-        if existing_image:
+        if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
                     ImageUploadResponse(
@@ -438,6 +440,17 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
             uploaded_file = sanitize_upload(uploaded_file)
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
+
+        # The caller's earlier copy of these bytes was never judged clean:
+        # it takes the sanitised original instead of being reused as it is.
+        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
+        if bound:
+            return StapelResponse(
+                response_serializer_class(
+                    ImageUploadResponse(message="Image already exists", image=bound)
+                ),
+                status=status.HTTP_200_OK,
+            )
 
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
@@ -986,7 +999,7 @@ Enforced before the body is hashed; over it the answer is 413.
         existing_image = Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type="avatar"
         ).first()
-        if existing_image:
+        if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
                     ImageUploadResponse(
@@ -1000,6 +1013,17 @@ Enforced before the body is hashed; over it the answer is 413.
             uploaded_file = sanitize_upload(uploaded_file)
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
+
+        # The caller's earlier copy of these bytes was never judged clean:
+        # it takes the sanitised original instead of being reused as it is.
+        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
+        if bound:
+            return StapelResponse(
+                response_serializer_class(
+                    ImageUploadResponse(message="Avatar already exists", image=bound)
+                ),
+                status=status.HTTP_200_OK,
+            )
 
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
@@ -1110,7 +1134,7 @@ Enforced before the body is hashed; over it the answer is 413.
         existing_image = Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type=image_type
         ).first()
-        if existing_image:
+        if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
                     ImageUploadResponse(
@@ -1124,6 +1148,17 @@ Enforced before the body is hashed; over it the answer is 413.
             uploaded_file = sanitize_upload(uploaded_file)
         except LocationStripRefused as exc:
             return _sanitize_refusal(exc)
+
+        # The caller's earlier copy of these bytes was never judged clean:
+        # it takes the sanitised original instead of being reused as it is.
+        bound = bind_upload(existing_image, uploaded_file) if existing_image else None
+        if bound:
+            return StapelResponse(
+                response_serializer_class(
+                    ImageUploadResponse(message="Image already exists", image=bound)
+                ),
+                status=status.HTTP_200_OK,
+            )
 
         over = quota_exceeded(request.user, uploaded_file.size)
         if over:
@@ -1431,10 +1466,28 @@ class GenericFileUploadView(SerializerSeamMixin, APIView):
         existing = File.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash
         ).first()
-        if existing:
+        if existing and not needs_strip(existing, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
                     FileUploadResponseDTO(message="File already exists", file=existing)
+                ),
+                status=status.HTTP_200_OK,
+            )
+
+        # An image sent as a file carries the same metadata as one sent as an
+        # image. The bytes decide, not the name; everything else is stored as
+        # received.
+        client_name = uploaded_file.name
+        try:
+            uploaded_file = sanitize_file_upload(uploaded_file)
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
+
+        bound = bind_upload(existing, uploaded_file) if existing else None
+        if bound:
+            return StapelResponse(
+                response_serializer_class(
+                    FileUploadResponseDTO(message="File already exists", file=bound)
                 ),
                 status=status.HTTP_200_OK,
             )
@@ -1443,19 +1496,20 @@ class GenericFileUploadView(SerializerSeamMixin, APIView):
         if over:
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
 
+        # File.save corrects name, extension and type of a re-encoded image.
         try:
             file_obj = create_media(
                 File,
                 file_hash=file_hash,
-                original_filename=bounds.fit_filename(
-                    File, "original_filename", uploaded_file.name
-                ),
+                original_filename=bounds.fit_filename(File, "original_filename", client_name),
                 file_extension=bounds.fit(File, "file_extension", file_extension),
-                mime_type=uploaded_file.content_type or "",
+                mime_type=content_type,
                 original=uploaded_file,
                 original_size=uploaded_file.size,
                 uploaded_by=request.user,
             )
+        except LocationStripRefused as exc:
+            return _sanitize_refusal(exc)
         except Exception:
             return error_500_internal()
 

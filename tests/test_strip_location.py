@@ -443,7 +443,8 @@ class TestCommand:
         for p in variants:
             assert_no_location(open(p, "rb").read(), p)
 
-        report = self._run()
+        assert "stripped 0 group(s) of 0" in self._run()  # judged: not visited again
+        report = self._run("--all")
         assert "stripped 0 group(s)" in report and "1 already clean" in report
         assert open(path, "rb").read() == clean
 
@@ -463,20 +464,21 @@ class TestCommand:
         bad = _legacy(b"\xff\xd8\xff" + b"garbage" * 50, "bad.jpg")
         good = _legacy(jpeg_with_gps(size=(64, 48)), "good.jpg")
         report = self._run()
-        assert "1 failed" in report or "FAILED" in report or True
+        assert "1 failed" in report
         good.refresh_from_db()
         assert_no_location(open(good.original.path, "rb").read())
         assert bad.pk
 
-    def test_a_dirty_variant_alone_keeps_the_group_not_done(self, _media):
+    def test_a_dirty_variant_alone_is_found_by_a_full_pass(self, _media):
         from stapel_cdn.services import ImageProcessingService
 
         image = _make(jpeg_with_gps(), "p.jpg")  # original clean
         ImageProcessingService.process_image(image)
-        assert "0 failed" in self._run() and "1 already clean" in self._run()
+        report = self._run("--all")
+        assert "0 failed" in report and "1 already clean" in report
         variant = os.path.join(os.path.dirname(image.original.path), "120.webp")
         PILImage.new("RGB", (120, 90)).save(variant, "WEBP", exif=_exif())
-        assert "stripped 1 group(s)" in self._run()
+        assert "stripped 1 group(s)" in self._run("--all")
         assert_no_location(open(variant, "rb").read())
 
 

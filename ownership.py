@@ -162,6 +162,12 @@ def create_media(model, **fields):
         existing = model.objects.filter(**lookup).first()
         if existing is None:
             raise
+        upload = fields.get("original")
+        if getattr(upload, "_stapel_sanitized", False):
+            from .stripping import bind_upload, needs_strip
+
+            if needs_strip(existing, upload):
+                return bind_upload(existing, upload) or existing
         return existing
 
 

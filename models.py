@@ -17,6 +17,7 @@ from django.utils import timezone
 from . import bounds, decoders, forksafety, renditions
 from .conf import DEFAULT_VARIANT_SIZES, cdn_settings
 from .storage import cdn_storage
+from .stripping import mark_for, stored_filename, stored_mime
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,27 @@ def get_default_upload_type():
     return choices[0][0] if len(choices) == 1 else None
 
 
+def _replaces_original(row, save_kwargs) -> bool:
+    """Whether this ``save()`` of an existing row writes a new original."""
+    fields = save_kwargs.get("update_fields")
+    return bool(
+        row.pk
+        and row.original
+        and not getattr(row.original, "_committed", True)
+        and (fields is None or "original" in fields)
+    )
+
+
+def _sanitize_replacement(row, save_kwargs, facts) -> None:
+    """Sanitise the new original of an existing row like a first upload, and
+    make ``update_fields`` carry the columns that describe it."""
+    row.location_stripped_at = mark_for(row, clean=row._sanitize_original())
+    if save_kwargs.get("update_fields") is not None:
+        save_kwargs["update_fields"] = {
+            *save_kwargs["update_fields"], *facts, "location_stripped_at",
+        }
+
+
 class Image(models.Model):
     """Model for storing images with multiple resolution variants."""
 
@@ -292,6 +314,25 @@ class Image(models.Model):
         help_text="Re-encode of the original: source/stored size, quality, attempts",
     )
 
+    # When the stored original was known to carry no metadata; NULL = not
+    # judged yet (stored before 0.35.2 or with STRIP_LOCATION_METADATA off).
+    # Written by the upload and by `cdn_strip_location_metadata`, whose normal
+    # run visits only NULL rows (stapel_cdn.stripping).
+    location_stripped_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the stored original was known metadata-free; null = not judged yet",
+    )
+    # When the command last started on this row: failed groups go to the back
+    # of the queue, and two runs never take the same group.
+    location_strip_attempted_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When cdn_strip_location_metadata last started on this row",
+    )
+
     # User tracking
     uploaded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -336,6 +377,12 @@ class Image(models.Model):
             models.Index(fields=["file_hash"]),
             models.Index(fields=["created_at"]),
             models.Index(fields=["is_processed"]),
+            # The strip command's queue; empty once every row is judged.
+            models.Index(
+                fields=["id"],
+                name="cdn_image_unstripped",
+                condition=models.Q(location_stripped_at__isnull=True),
+            ),
         ]
         constraints = [
             # One row per (content, type, owner). Identical bytes held by two
@@ -439,7 +486,7 @@ class Image(models.Model):
             if not self.original_size:
                 self.original_size = self.original.size
 
-            self._sanitize_original()
+            self.location_stripped_at = mark_for(self, clean=self._sanitize_original())
 
             # Get image dimensions using pyvips (supports HEIC/HEIF).
             #
@@ -502,10 +549,15 @@ class Image(models.Model):
                 else:
                     self.original_width = self.original_width or 1
                     self.original_height = self.original_height or 1
+        elif _replaces_original(self, kwargs):
+            _sanitize_replacement(self, kwargs, (
+                "file_extension", "original_size", "original_width",
+                "original_height", "reencode_report", "source_metadata",
+            ))
 
         super().save(*args, **kwargs)
 
-    def _sanitize_original(self):
+    def _sanitize_original(self) -> bool:
         """Replace the pending upload with its metadata-free re-encode.
 
         Runs before the FileField writes the bytes, so an upload carrying
@@ -513,12 +565,13 @@ class Image(models.Model):
         raises ``LocationStripRefused`` (a ``ValidationError``) and nothing is
         stored. ``file_hash`` keeps naming the bytes the client sent (the
         ``file/exists/`` lookup key); extension, size and dimensions describe
-        the stored file (HEIC/AVIF become JPEG).
+        the stored file (HEIC/AVIF become JPEG). Returns whether the original
+        is now known to be clean.
         """
         if not cdn_settings.STRIP_LOCATION_METADATA:
-            return
+            return False
         if getattr(self.original, "_committed", True):
-            return  # already in storage (a path, not a pending upload)
+            return False  # already in storage (a path, not a pending upload)
         from .geostrip import sanitize_upload
 
         pending = getattr(self.original, "file", None)
@@ -539,6 +592,7 @@ class Image(models.Model):
             # erasure clears it. An ownerless row keeps at most the import
             # provenance.
             self.source_metadata = for_row(clean.source_metadata, owned=self.uploaded_by_id is not None)
+        return True
 
 
 def _variant_url_property(size):
@@ -859,6 +913,25 @@ class File(models.Model):
     )
     original_size = models.BigIntegerField(help_text="File size in bytes")
 
+    # When the stored original was known to carry no metadata; NULL = not
+    # judged yet (stored before 0.35.2 or with STRIP_LOCATION_METADATA off).
+    # Written by the upload and by `cdn_strip_location_metadata`, whose normal
+    # run visits only NULL rows (stapel_cdn.stripping).
+    location_stripped_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the stored original was known metadata-free; null = not judged yet",
+    )
+    # When the command last started on this row: failed groups go to the back
+    # of the queue, and two runs never take the same group.
+    location_strip_attempted_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When cdn_strip_location_metadata last started on this row",
+    )
+
     # Reference tracking
     refs = models.JSONField(
         default=list,
@@ -903,6 +976,12 @@ class File(models.Model):
         indexes = [
             models.Index(fields=["file_hash"]),
             models.Index(fields=["created_at"]),
+            # The strip command's queue; empty once every row is judged.
+            models.Index(
+                fields=["id"],
+                name="cdn_file_unstripped",
+                condition=models.Q(location_stripped_at__isnull=True),
+            ),
         ]
         # Per-owner uniqueness, for the reason spelled out on Image.Meta.
         constraints = [
@@ -947,7 +1026,41 @@ class File(models.Model):
                 )
             if self.original_size is None:
                 self.original_size = self.original.size
+            self.location_stripped_at = mark_for(self, clean=self._sanitize_original())
+        elif _replaces_original(self, kwargs):
+            _sanitize_replacement(self, kwargs, (
+                "file_extension", "original_size", "mime_type", "original_filename",
+            ))
         super().save(*args, **kwargs)
+
+    def _sanitize_original(self) -> bool:
+        """Re-encode an image that arrives as a generic file (``Image``'s rule).
+
+        The bytes decide (``geostrip.sanitize_file_upload``); documents,
+        archives and every other format are stored as received. Returns whether
+        the original is known to need no further look.
+        """
+        if not cdn_settings.STRIP_LOCATION_METADATA:
+            return False
+        if getattr(self.original, "_committed", True):
+            return False  # already in storage (a path, not a pending upload)
+        from .geostrip import sanitize_file_upload
+
+        pending = getattr(self.original, "file", None)
+        if not getattr(pending, "_stapel_sanitized", False):
+            stored = sanitize_file_upload(pending)
+            if stored is pending:
+                return True  # not an image
+            self.original = pending = stored
+        clean = pending.sanitized
+        self.file_extension = clean.extension
+        self.original_size = len(clean.data)
+        self.mime_type = stored_mime(clean.extension)
+        self.original_filename = bounds.fit_filename(
+            type(self), "original_filename",
+            stored_filename(self.original_filename, clean.extension),
+        )
+        return True
 
 
 class Audio(models.Model):
@@ -1120,6 +1233,22 @@ class Audio(models.Model):
         super().save(*args, **kwargs)
 
 
+def enqueue_image_processing(image_id) -> None:
+    """Queue the rendition pipeline for one image; a dead broker is logged."""
+    try:
+        from .tasks import process_image_async
+
+        process_image_async.delay(image_id)
+    except Exception as e:
+        logger.error(
+            "Could not enqueue processing for image %s (broker down?): %s. "
+            "The stapel_cdn.tasks.retry_unprocessed beat entry "
+            "(get_cdn_beat_schedule) picks it up once the broker is back; "
+            "`manage.py regenerate_media --ids %s` does it now.",
+            image_id, e, image_id,
+        )
+
+
 # Signals for automatic variant generation
 @receiver(post_save, sender=Image)
 def generate_image_variants_on_save(sender, instance, created, **kwargs):
@@ -1135,24 +1264,7 @@ def generate_image_variants_on_save(sender, instance, created, **kwargs):
         # After commit: the upload runs inside the sibling-group lock's
         # transaction, and a worker must not look for a row that is not
         # visible yet.
-        def _enqueue():
-            try:
-                from .tasks import process_image_async
-
-                process_image_async.delay(instance.id)
-            except Exception as e:
-                import logging
-
-                logger = logging.getLogger(__name__)
-                logger.error(
-                    "Could not enqueue processing for image %s (broker down?): %s. "
-                    "The stapel_cdn.tasks.retry_unprocessed beat entry "
-                    "(get_cdn_beat_schedule) picks it up once the broker is back; "
-                    "`manage.py regenerate_media --ids %s` does it now.",
-                    instance.id, e, instance.id,
-                )
-
-        transaction.on_commit(_enqueue)
+        transaction.on_commit(lambda: enqueue_image_processing(instance.id))
 
 
 @receiver(post_save, sender=Video)

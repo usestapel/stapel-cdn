@@ -275,6 +275,18 @@ def metadata_fields(data: bytes) -> list[str]:
     return json.loads(out.split(b"\n", 1)[0])["fields"]
 
 
+def carries_strippable_image(file) -> bool:
+    """Whether an open file's first bytes are an image the sanitiser re-encodes
+    (JPEG, PNG, WebP, GIF, HEIC/HEIF/AVIF). Name and content type are not asked."""
+    from . import decoders
+
+    try:
+        _kind(decoders.read_head(file))
+    except LocationStripRefused:
+        return False
+    return True
+
+
 def _kind(data: bytes) -> str:
     from . import decoders
 
@@ -422,6 +434,8 @@ def sanitize_upload(
     provenance: dict | None = None,
     queue_wait: float | None = None,
     timeout: float | None = None,
+    stored_size_policy: bool = True,
+    want_metadata: bool | None = None,
 ):
     """``uploaded`` replaced by its sanitised twin (a ``ContentFile``), or itself.
 
@@ -436,7 +450,8 @@ def sanitize_upload(
     source metadata is the ``import`` block only
     (:func:`stapel_cdn.source_metadata.import_provenance_only`).
     ``queue_wait`` overrides ``SANITIZE_QUEUE_WAIT_S``; ``timeout`` overrides
-    ``SANITIZE_TIMEOUT_S``.
+    ``SANITIZE_TIMEOUT_S``; ``stored_size_policy`` and ``want_metadata`` are
+    :func:`sanitize_image`'s.
     """
     if not cdn_settings.STRIP_LOCATION_METADATA or getattr(uploaded, "_stapel_sanitized", False):
         return uploaded
@@ -447,7 +462,10 @@ def sanitize_upload(
     uploaded.seek(0)
     try:
         if provenance is None:
-            clean = sanitize_image(raw, queue_wait=queue_wait, timeout=timeout)
+            clean = sanitize_image(
+                raw, queue_wait=queue_wait, timeout=timeout,
+                stored_size_policy=stored_size_policy, want_metadata=want_metadata,
+            )
         else:
             from dataclasses import replace
 
@@ -465,6 +483,20 @@ def sanitize_upload(
     out.client_name = os.path.basename(uploaded.name)  # what the client called it
     out.sanitized = clean
     return out
+
+
+def sanitize_file_upload(uploaded):
+    """:func:`sanitize_upload` for the generic-file route.
+
+    The bytes decide: an image the sanitiser reads is re-encoded, whatever it
+    is called; anything else (documents, archives, TIFF, ...) is returned as
+    is. Resolution is kept and no byte budget applies, because a file sent as
+    a file is not a picture to be fitted for display. ``File`` has no place
+    for source metadata, so none is read.
+    """
+    if not cdn_settings.STRIP_LOCATION_METADATA or not carries_strippable_image(uploaded):
+        return uploaded
+    return sanitize_upload(uploaded, stored_size_policy=False, want_metadata=False)
 
 
 _capabilities: dict[str, dict] = {}
