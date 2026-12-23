@@ -756,6 +756,7 @@ class TestMediaToolChecks:
         settings.STAPEL_CDN = {"ENABLED_SUBMODULES": ("images", "recordings")}
         monkeypatch.setattr(probes, "ffmpeg_available", lambda: False)
         monkeypatch.setattr(probes, "ffprobe_available", lambda: False)
+        monkeypatch.setattr(checks.shutil, "which", lambda name, *a, **kw: None)
         assert checks.check_media_tools() == []
         assert any(
             f.id == checks.E003_RECORDINGS_BINARY_MISSING
