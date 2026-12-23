@@ -1,5 +1,119 @@
 # Changelog
 
+## [Unreleased]
+
+Patch. **Migrations `0013_location_strip_marks` and
+`0014_location_strip_queue_indexes`** (expand-only, see *Upgrade*). The command
+`cdn_strip_location_metadata` is now incremental: it visits only what it has
+not judged yet, and it is a background command, not a bootstrap step.
+
+### Fixed
+
+- **A stopped `cdn_strip_location_metadata` can always be finished by running
+  it again.** It deleted an image's renditions before rendering new ones, so a
+  run stopped in between could leave a clean original without previews, and the
+  next run judged the group done. It also left the previous file next to a
+  converted original (HEIC to JPEG) when stopped right after the commit, and
+  the old size and dimensions on the row when stopped right before it. Now
+  renditions are written over the old ones, so their URLs keep answering;
+  missing or half-written renditions, unreferenced files that carry metadata
+  and rows that do not describe their file are all work for the next run; and
+  a re-encoded original is inspected before it replaces anything.
+- **Images uploaded as generic files are re-encoded without metadata.**
+  `POST /upload/file/` and `File.save()` stored them as received. The bytes
+  decide, not the name or the declared type: JPEG, PNG, WebP, GIF and
+  HEIC/HEIF/AVIF go through the same sanitiser as image uploads, at full
+  resolution and without a byte budget. Name, extension and `mime_type` follow
+  the stored bytes when they did not describe them (`photo.heic` becomes
+  `photo.jpg`). The command covers stored `File` rows too.
+- **An upload is never answered with a stored original nobody has judged.**
+  Bytes the caller already had stored before 0.34 were answered with that row,
+  whose original still carried its metadata. The upload now replaces that
+  original with the sanitised one and queues its renditions, on all image
+  routes, `/upload/file/` and `cdn.import_from_url`. The answer is unchanged
+  (200, the same row).
+- A new file saved over an existing `Image` or `File` row (the admin change
+  form) is sanitised like a first upload; it was stored as sent.
+
+### Added
+
+- `Image.location_stripped_at` / `File.location_stripped_at`: when the stored
+  original was known to carry no metadata, NULL while nobody has judged it. New
+  uploads are stored with it set. `location_strip_attempted_at`: when the
+  command last started on the row. Neither is in any API answer.
+- `cdn_strip_location_metadata` options: `--all` (every group, longest
+  unvisited first), `--limit N`, `--time-budget SECONDS`, `--only
+  images|files`, `--fail-on-error` (non-zero exit when a group failed; without
+  it the exit code stays 0). `--dry-run` reports the same counts and writes
+  nothing, marks included.
+- The command's last stdout line is stable, on one line, and carries counts
+  only: `cdn_strip_location_metadata summary: groups=3 stripped=1 clean=1
+  repaired=0 failed=1 skipped=0 remaining=1 dry_run=0`. `remaining` is the
+  number of groups still not judged. Error lines no longer contain file names.
+
+### Changed
+
+- The command decodes, re-encodes and renders with no transaction open and no
+  lock held. It takes `SELECT ... FOR UPDATE` on the rows of one group (one
+  stored blob) for the moment it copies files and updates them; that delays an
+  upload of the same bytes, a reference sync or a delete of those rows, and
+  nothing else. Two runs at the same time share the work.
+- While an image's renditions are rendered again its rows report
+  `variants_status: "pending"`; the files stay in place. The command renders
+  only when a rendition is dirty, unreadable or missing, or the image was
+  never processed. `media_processed` is sent for every image it renders.
+- A generic file whose bytes are an image that cannot be re-encoded is refused
+  the way the image routes refuse it (`error.400.image_not_sanitizable`,
+  `error.400.image_too_many_pixels`, `error.503.image_decoder_unavailable`,
+  `error.503.image_sanitizer_busy`). A client of `/upload/file/` can see these
+  codes for the first time.
+
+### What the guarantee covers
+
+With `STRIP_LOCATION_METADATA` on, no original written through this library's
+upload routes, its import function or `Image.save()` / `File.save()` keeps
+metadata if its bytes are JPEG, PNG, WebP, GIF, HEIC, HEIF or AVIF. **Everything
+else is stored as received**: documents and archives (a photo inside a PDF,
+DOCX or ZIP keeps its metadata), TIFF, JPEG XL and other image formats sent as
+generic files, videos and audio recordings, whose containers can carry a
+location too. Files stored earlier are covered once the command has judged
+them (`remaining=0`). A file written around these paths
+(`QuerySet.update(original=...)`, a copy into `MEDIA_ROOT`) is not seen; run
+the command with `--all` after such a change.
+
+### Upgrade
+
+- **`0013`** adds two nullable columns without a default to `cdn_image` and
+  `cdn_file`. On PostgreSQL no table is rewritten; it takes `ACCESS EXCLUSIVE`
+  on both tables for a catalogue change (milliseconds), but it waits for
+  transactions already using them, and other queries wait behind it. Set a
+  `lock_timeout` on a busy database.
+- **`0014`** builds one partial index per table with `CREATE INDEX
+  CONCURRENTLY`, outside a transaction: reads, uploads and updates continue. An
+  interrupted build is dropped and started over when the migration runs again.
+- Safe for a rolling deploy: rows written by 0.35.1 get NULL and are judged by
+  the next run. Rolling back needs no reverse migration.
+- **The first run is a full pass.** No existing row has a mark. A group costs
+  one decoder process per stored file, up to 17 for an image with the default
+  tiers: a host measured about 9 seconds per image with nothing to strip, so
+  1000 images take about 2.5 hours. A stored document costs one read. Later
+  runs visit only what is new and unjudged, normally nothing.
+- **Dirty originals are replaced in place and the received bytes are not
+  kept.** This now includes images stored as generic files. Run `--dry-run`
+  first, take a backup if you need those bytes, or start with `--only images`.
+
+### What a host has to do
+
+1. Run the migrations.
+2. Take `cdn_strip_location_metadata` out of any step the web process waits for
+   (entrypoint, bootstrap, release phase).
+3. Run it as a one-off after the deploy, or on a schedule until it reports
+   `remaining=0`, for example
+   `manage.py cdn_strip_location_metadata --time-budget 1500 --fail-on-error`
+   every 30 minutes. It needs the media volume and libvips. A group that keeps
+   failing is retried after all others and stays in `remaining`.
+4. If a script parses the output, read the `summary:` line.
+
 ## [0.35.1] - 2026-12-23
 
 ### Fixed

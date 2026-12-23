@@ -58,8 +58,28 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   in a child process (`_sanitize_worker.py`) with a timeout, and refuses what it
   cannot re-encode (`error.400.image_not_sanitizable`). Every variant is ICC-only
   (`ImageProcessingService._save_bare`). `file_hash` keeps naming the uploaded
-  bytes. `manage.py cdn_strip_location_metadata [--dry-run]` does the same for stored
-  originals and variants (idempotent, under the sibling-group lock). Bounds:
+  bytes. `File.save()` does the same for an image sent as a generic file, decided by
+  its bytes (`geostrip.sanitize_file_upload`: full resolution, no byte budget, no
+  source metadata kept). **Boundary of the guarantee:** JPEG, PNG, WebP, GIF, HEIC,
+  HEIF and AVIF originals; documents, archives, TIFF, JPEG XL, video and audio are
+  stored as received, whatever location their container or an embedded photo carries.
+  **Already stored originals:** `location_stripped_at` on `Image` and `File` says when
+  a row's original was known clean; NULL means nobody has judged it
+  (`stapel_cdn.stripping`). An upload that matches a NULL row replaces that row's
+  original with the sanitised one instead of reusing it (`stripping.bind_upload`).
+  `manage.py cdn_strip_location_metadata` judges and repairs the NULL rows, their
+  renditions and the files next to them, then marks them, so a second run has nothing
+  to do. It is a **background or one-off deploy command, never a bootstrap step**: the
+  first run after the upgrade is a full pass at seconds per image. `--limit N` and
+  `--time-budget SECONDS` bound a run, `--all` revisits everything, `--only
+  images|files`, `--dry-run` counts and writes nothing, `--fail-on-error` sets the exit
+  code; the last stdout line (`cdn_strip_location_metadata summary: groups=...
+  remaining=...`) is stable and carries counts only. It is safe next to live traffic:
+  decoding and rendering hold no lock, files are replaced atomically, renditions are
+  overwritten in place, and the only lock is the sibling-group row lock for the moment
+  of a file copy. Stopped anywhere, the next run finishes the group. It replaces
+  originals irreversibly. Code that writes `original` with `QuerySet.update()` must
+  set `location_stripped_at=None` in the same update. Bounds:
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
   uWSGI/mod_wsgi); the child sees a minimal environment (no application secrets).
   **Stored size** (0.35): `MAX_IMAGE_SIZE` is checked on the uploaded bytes only; the

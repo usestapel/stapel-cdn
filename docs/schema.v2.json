@@ -1555,6 +1555,8 @@
             "description": "",
             "x-stapel-errors": [
               "error.400.file_type_not_allowed",
+              "error.400.image_not_sanitizable",
+              "error.400.image_too_many_pixels",
               "error.400.invalid_format",
               "error.400.no_file"
             ]
@@ -1572,6 +1574,19 @@
               "error.403.storage_quota_exceeded"
             ]
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Request Entity Too Large",
+            "x-stapel-errors": [
+              "error.413.file_too_large"
+            ]
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1583,6 +1598,20 @@
             "description": "Internal Server Error",
             "x-stapel-errors": [
               "error.500.internal"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-stapel-errors": [
+              "error.503.image_decoder_unavailable",
+              "error.503.image_sanitizer_busy"
             ]
           }
         }

@@ -7,6 +7,7 @@
 * An image uploaded as a generic file is treated by its bytes.
 * An upload that matches an unjudged stored original replaces it.
 """
+import inspect
 import os
 import re
 from io import StringIO
@@ -16,6 +17,7 @@ import pytest
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import CommandError, call_command
+from django.test import override_settings
 from django.utils import timezone
 from PIL import Image as PILImage
 
@@ -77,21 +79,16 @@ def legacy(settings, data, name="p.jpg", processed=False):
     return image
 
 
-def legacy_file(data, name, owner=None, **kw):
-    row = File.objects.create(
-        file_hash=File.calculate_file_hash(ContentFile(data)),
-        original=ContentFile(data, name=name), original_filename=name,
-        file_extension=os.path.splitext(name)[1], original_size=len(data),
-        uploaded_by=owner, **kw,
-    )
-    # As an older release left it: the received bytes, no mark.
-    with open(row.original.path, "wb") as handle:
-        handle.write(data)
-    File.objects.filter(pk=row.pk).update(
-        location_stripped_at=None, original_filename=name, original_size=len(data),
-        file_extension=os.path.splitext(name)[1], mime_type="application/pdf",
-    )
-    row.refresh_from_db()
+def legacy_file(data, name, owner=None):
+    """A File row an older release stored: the received bytes, no mark."""
+    from django.conf import settings
+
+    with override_settings(STAPEL_CDN={**settings.STAPEL_CDN, "STRIP_LOCATION_METADATA": False}):
+        row = File.objects.create(
+            original=ContentFile(data, name=name), original_size=len(data),
+            mime_type="application/pdf", uploaded_by=owner,
+        )
+    assert content(row) == data and row.location_stripped_at is None
     return row
 
 
@@ -130,7 +127,7 @@ def assert_settled(image):
         assert (image.original_width, image.original_height) == opened.size
     directory = os.path.dirname(image.original.path)
     listed = {e["url"].rsplit("/", 1)[1] for e in image.variants_meta}
-    assert len(listed) == 16
+    assert len(listed) in (10, 16)  # a square image has no h branch
     assert set(os.listdir(directory)) == listed | {os.path.basename(image.original.path)}
     for name in listed:
         with open(os.path.join(directory, name), "rb") as handle:
@@ -203,7 +200,10 @@ def _resolve(path):
 class TestInterruption:
     def _kill(self, step, how, *args):
         target, name = _resolve(step)
-        with patch.object(target, name, how(getattr(target, name))), pytest.raises(Killed):
+        stop = how(getattr(target, name))
+        if isinstance(inspect.getattr_static(target, name), staticmethod):
+            stop = staticmethod(stop)
+        with patch.object(target, name, stop), pytest.raises(Killed):
             run(*args)
 
     @pytest.mark.parametrize("label,step,how", STEPS, ids=[s[0] for s in STEPS])

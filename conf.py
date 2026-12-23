@@ -366,7 +366,8 @@ DEFAULTS = {
     # (`geostrip.sanitize_image`), and encode every variant without metadata.
     # Orientation is baked into the pixels. `file_hash` stays the hash of the
     # bytes the client sent (the `file/exists/` lookup key).
-    # Existing originals: `manage.py cdn_strip_location_metadata`.
+    # Files: an image sent to the generic route is re-encoded too, by its bytes.
+    # Existing originals: `manage.py cdn_strip_location_metadata` (background).
     "STRIP_LOCATION_METADATA": True,
     # Keep what the upload carried (EXIF/GPS/XMP/IPTC, read in the sanitiser
     # child, bounded to 64 KiB of JSON) on `Image.source_metadata` for
