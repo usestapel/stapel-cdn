@@ -10,12 +10,15 @@ a place, and leaves every other byte of the copy as it is:
 * XMP, as a packet or as a PNG text chunk: the properties in
   :data:`XMP_PLACES` and any property called after a position, cut out of the
   text;
+* IPTC: the datasets in ``source_metadata.IPTC_LOCATION_DATASETS`` (city,
+  sub-location, province or state, country code and name, content location);
 * ``derived.gps``, which was computed from those.
 
 Everything else stays, and where that is known to hold a location it is reported
-(``left``): an XMP packet that cannot be edited, IPTC place names, a raw EXIF
-profile with a GPS directory in a PNG text chunk. **Not looked at:** the camera's
-maker note and free text such as a caption or a user comment.
+(``left``): an XMP packet that cannot be edited, a raw EXIF, IPTC or XMP profile
+with a location in a PNG text chunk. **Not looked at:** the camera's maker note
+and other EXIF tags that are a dump of bytes, and free text such as a caption or a
+user comment.
 """
 from __future__ import annotations
 
@@ -43,9 +46,11 @@ XMP_PLACES = {
 _POSITION_NAME = re.compile(r"^gps|latitude|longitude|geotag", re.I)
 _ATTRIBUTE = re.compile(rb"\s+([^\s=/>\"']+)\s*=\s*(?:\"[^\"]*\"|'[^']*')")
 _TAG = re.compile(rb"<(?:[^>\"']|\"[^\"]*\"|'[^']*')*>")
-_HEX_PROFILE = re.compile(r"raw profile type (exif|app1)", re.I)
+_HEX_PROFILE = re.compile(r"raw profile type (exif|app1|iptc|8bim|xmp)", re.I)
 #: The pointer to a GPS directory in a TIFF header, either byte order.
 _GPS_POINTERS = (b"\x88\x25\x00\x04\x00\x00\x00\x01", b"\x25\x88\x04\x00\x01\x00\x00\x00")
+#: The start of an IPTC-IIM dataset, record 2; the next byte is its number.
+_IPTC_RECORD = b"\x1c\x02"
 
 
 class NotEditable(ValueError):
@@ -156,10 +161,20 @@ def _is_gps_tag(key: str) -> bool:
     return ifd == "ifd3" or tag.startswith("GPS")
 
 
-def _profile_has_gps(value: str) -> bool:
+def _profile_has_location(value: str) -> bool:
+    from .source_metadata import IPTC_LOCATION_DATASETS
+
     digits = "".join(re.findall(r"(?:[0-9a-fA-F]{2}){8,}", value))
     data = bytes.fromhex(digits[: len(digits) // 2 * 2])
-    return any(pointer in data for pointer in _GPS_POINTERS)
+    if any(pointer in data for pointer in _GPS_POINTERS) or any(
+        _IPTC_RECORD + bytes([number]) in data for number in IPTC_LOCATION_DATASETS
+    ):
+        return True
+    text = data.decode("utf-8", "replace")
+    try:
+        return cut_xmp(text) is not text
+    except NotEditable:
+        return True
 
 
 def drop_location(meta) -> tuple:
@@ -189,19 +204,18 @@ def drop_location(meta) -> tuple:
     except NotEditable:
         return meta, ["xmp"]
     if any(
-        isinstance(v, str) and _HEX_PROFILE.search(k) and _profile_has_gps(v)
+        isinstance(v, str) and _HEX_PROFILE.search(k) and _profile_has_location(v)
         for k, v in (out.get("comments") or {}).items() if isinstance(out.get("comments"), dict)
     ):
         left.append("comments")
     iptc = meta.get("iptc")
-    if isinstance(iptc, dict) and any(
-        key.partition(":")[0] in {str(n) for n in IPTC_LOCATION_DATASETS} for key in iptc
-    ):
-        left.append("iptc")
+    if isinstance(iptc, dict):
+        places = {str(number) for number in IPTC_LOCATION_DATASETS}
+        out["iptc"] = {k: v for k, v in iptc.items() if k.partition(":")[0] not in places}
     derived = meta.get("derived")
     if isinstance(derived, dict) and "gps" in derived:
         out["derived"] = {k: v for k, v in derived.items() if k != "gps"}
-    for section in ("exif", "derived"):
+    for section in ("exif", "iptc", "derived"):
         if out.get(section) == {} and meta.get(section):
             del out[section]
     return (meta if out == meta else out), left

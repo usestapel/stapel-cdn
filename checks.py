@@ -84,7 +84,8 @@ of at ``manage.py check`` / boot-smoke time.
   ``Image.source_metadata`` (``PRESERVE_SOURCE_LOCATION``).
 * **erasure** (``W025``) — an ``ERASURE_RETAINED_REFS`` entry that is not
   ``<service>/<entity_type>`` and therefore matches no reference.
-* **storage** (``E006``) — ``MEDIA_ROOT`` is empty or is not a directory.
+* **storage** (``E006``) — ``MEDIA_ROOT`` is empty. ``W027`` — it is not a
+  directory in this process; an Error in the next minor version.
   ``W026`` — this process does not see the storage the files are served from
   (:mod:`stapel_cdn.storage_identity`); it runs when a consumer starts and with
   ``check --database``.
@@ -127,6 +128,7 @@ W024_SOURCE_LOCATION_KEPT = "stapel_cdn.images.W024"
 W025_RETAINED_REFS_INVALID = "stapel_cdn.erasure.W025"
 E006_MEDIA_ROOT_UNUSABLE = "stapel_cdn.storage.E006"
 W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
+W027_MEDIA_ROOT_NOT_A_DIRECTORY = "stapel_cdn.storage.W027"
 
 
 @checks.register("stapel_cdn")
@@ -557,24 +559,29 @@ def check_retained_refs(app_configs=None, **kwargs):
 
 @checks.register("stapel_cdn")
 def check_media_root(app_configs=None, **kwargs):
-    """E006 — ``MEDIA_ROOT`` cannot be a media directory.
-
-    Empty means the working directory of whatever process reads it. A directory
-    that does not exist yet is no error: the first upload creates it.
+    """E006 — ``MEDIA_ROOT`` is empty, which means the working directory of
+    whatever process reads it. W027 — in this process it does not exist or is
+    not a directory.
     """
     import os
 
     from django.conf import settings
 
     root = str(settings.MEDIA_ROOT or "")
-    if root and (os.path.isdir(root) or not os.path.lexists(root)):
+    hint = (
+        "Set it to the directory the media files are served from, the same volume "
+        "in every process of this service (web, workers, event consumers)."
+    )
+    if not root:
+        return [checks.Error("MEDIA_ROOT is empty.", hint=hint, id=E006_MEDIA_ROOT_UNUSABLE)]
+    if os.path.isdir(root):
         return []
     return [
-        checks.Error(
-            "MEDIA_ROOT is empty." if not root else "MEDIA_ROOT is not a directory.",
-            hint="Set it to the directory the media files are served from, the same volume "
-                 "in every process of this service (web, workers, event consumers).",
-            id=E006_MEDIA_ROOT_UNUSABLE,
+        checks.Warning(
+            "MEDIA_ROOT does not exist or is not a directory in this process.",
+            hint=f"{hint} On a new installation the first upload creates it. This becomes "
+                 "an Error in the next minor version.",
+            id=W027_MEDIA_ROOT_NOT_A_DIRECTORY,
         )
     ]
 
@@ -926,6 +933,7 @@ __all__ = [
     "W025_RETAINED_REFS_INVALID",
     "E006_MEDIA_ROOT_UNUSABLE",
     "W026_STORAGE_NOT_VERIFIED",
+    "W027_MEDIA_ROOT_NOT_A_DIRECTORY",
     "check_collect_beat_schedule",
     "check_retained_refs",
     "check_source_location",

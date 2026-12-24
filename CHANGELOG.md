@@ -8,43 +8,55 @@ Migration `0017_storage_identity` (one new, empty table).
 
 ### Upgrade
 
-1. **Every process that records references or erases needs the media volume at
+1. **New system checks.** Only the Error stops a deploy by default:
+
+   | Check | Level | When |
+   |---|---|---|
+   | `stapel_cdn.storage.E006` | Error | `MEDIA_ROOT` is empty or not set |
+   | `stapel_cdn.storage.W027` | Warning, **an Error in the next minor version** | `MEDIA_ROOT` does not exist or is not a directory in this process |
+   | `stapel_cdn.storage.W026` | Warning | a consumer starts, or `check --database default` runs, and the process does not see the served storage |
+
+2. **Every process that records references or erases needs the media volume at
    `MEDIA_ROOT`, writable:** the web process, celery workers, and the event
    consumers `consume_cdn_events`, `consume_actions` and `serve_functions`. Since
    0.36.0 the process that receives the release of a last reference deletes the
    files of an erased account; the notes of 0.36.0 did not say so.
-2. **Migrate before the new code runs.** `0017` creates one table and touches no
+3. **Migrate before the new code runs.** `0017` creates one table and touches no
    other; the previous version ignores it and keeps working on the new schema. To
    go back, deploy the old code; the migration may stay.
-3. **Nothing to do for the marker.** The first process of this version that finds the
+4. **Nothing to do for the marker.** The first process of this version that finds the
    stored files (at an upload, a deletion, a collection, or the start of a worker)
    writes `.stapel-cdn-storage` into `MEDIA_ROOT` and its id into the database. A
    process that does not see the files cannot. Until then a file that was there
    before the delete and is not after it is confirmed as before; one that was
    missing to begin with waits.
-4. **Processes of the previous version do not have this rule.** They act as before until they are
+5. **Processes of the previous version do not have this rule.** They act as before until they are
    replaced, so give the consumers the volume before or with this version, and do
-   step 6 after the last of them is gone.
-5. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
+   step 8 after the last of them is gone.
+6. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
    storage is not the served one; `deletes_deferred` counts what waits. Such a
    process keeps consuming and logs an ERROR at start and one per object. What
    it leaves is finished by `cdn_collect_released` (schedule it where the volume
    is, see 0.36.0) or by the repeated request, and the receipt follows.
-6. **Once, on every host that erased accounts with an earlier version:** look for
+7. **What an operator sees while an erasure waits.** Over events stapel-gdpr shows
+   `media:Timeout` for the section and nothing more: `gdpr.section.erased` has no
+   field for a reason. The reason is in this service: `cdn_probe_storage` in the
+   container that consumes the events, and its log, one ERROR per object with
+   `storage_not_verified`. In one process with stapel-gdpr the section shows
+   `media:StorageNotVerified`.
+8. **Once, on every host that erased accounts with an earlier version:** look for
    files without a row, in a process that passes the probe:
    `manage.py cdn_audit_orphans` prints `rowless` (directories), `rowless_files`,
    `rowless_bytes`, `stray_files`, `stray_bytes`, and names the first 20. It
    deletes nothing. Then
    `manage.py cdn_audit_orphans --delete-rowless`. Not on a database restored
    from a backup older than the files.
-7. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
+9. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
    restored: from every stored copy (`Image.source_metadata`) it visited, with or
    without a location, the whole XMP packet, PNG and GIF text chunks that embed
    another block or mention a position, the maker note, and every EXIF tag that is
    an embedded block, a dump of bytes, or mentions a position. Image files were not
    changed. If you have not run it, run it with this version only.
-8. A new system check, `stapel_cdn.storage.E006`, is an Error when `MEDIA_ROOT` is empty or is
-   not a directory. A directory that does not exist yet is fine.
 
 Good to know: **a replaced avatar is not deleted at once.** Its files wait for
 `collect_released`, `RELEASED_TTL_HOURS` after the release (192 hours, 8 days, by
@@ -58,15 +70,14 @@ files without a row, and these have one.
   the storage they are served from.** A missing file proves that only where the
   storage is the right one. Otherwise nothing is deleted, the row and the
   erasure stay open with the reason `storage_not_verified`, and no receipt is
-  sent. In process stapel-gdpr shows `media:StorageNotVerified`; over events it
-  can only show that the owner has not answered, so look at `cdn_probe_storage`
-  and the log.
+  sent. See step 7 for where it shows.
 - **`cdn_drop_source_location` removes only the location**: the EXIF GPS directory and
   `GPS*` tags, the GPS and place properties inside an XMP packet or a PNG text
-  chunk, and `derived.gps`. The rest of the copy stays byte for byte. It counted
+  chunk, the IPTC place fields (city, sub-location, province or state, country code
+  and name, content location), and `derived.gps`. The rest of the copy stays byte for byte. It counted
   and changed copies without a location; it no longer does. A location it does
   not remove is counted (`not_removed`) and named by image id: an XMP packet that
-  cannot be edited (that copy is left as it is), IPTC place names, a raw EXIF
+  cannot be edited (that copy is left as it is), or a raw EXIF, IPTC or XMP
   profile in a PNG text chunk.
 - The receipt of an erasure that had to wait counts the objects deleted meanwhile
   in `objects_removed`; it said 0.
@@ -80,8 +91,7 @@ files without a row, and these have one.
   `--delete-rowless` only. Its summary gained `deletes_deferred`, `rowless*` and
   `stray_*`.
 - `deferred` in the report of `collect_released`, and in its summary line when it is not 0.
-- Checks `stapel_cdn.storage.E006` and `stapel_cdn.storage.W026` (a consumer starts, or
-  `check --database default`, and does not see the served storage).
+- Checks `stapel_cdn.storage.E006`, `W026` and `W027`, see step 1.
 
 ### Known limits
 
@@ -97,10 +107,11 @@ files without a row, and these have one.
   in-memory storage; no object store was tested. Files without a row are looked
   for under `MEDIA_ROOT` only.
 - The answer over events carries no reason: the event `gdpr.section.erased` has no
-  field for it.
+  field for it, so stapel-gdpr shows `media:Timeout`.
 - `cdn_audit_orphans` asks four tables without an index for each directory without a
   row; use `--limit` and `--time-budget`.
-- `cdn_drop_source_location` does not examine the maker note or free text.
+- `cdn_drop_source_location` does not examine the maker note, other EXIF tags that
+  are a dump of bytes, or free text.
 
 ## [0.36.0] - 2026-12-24
 

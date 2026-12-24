@@ -132,8 +132,7 @@ class TestCommand:
         image.refresh_from_db()
         assert image.source_metadata["derived"]["camera"] == {"make": "AcmeCam"}
         again = self._run("--apply")
-        # Their IPTC place names are no GPS and no XMP field: named, not removed.
-        assert (again["located"], again["not_removed"]) == (0, 3)
+        assert (again["located"], again["not_removed"]) == (0, 0)
 
     def test_bounded_and_resumed(self, located):
         first = self._run("--apply", "--limit", "2")

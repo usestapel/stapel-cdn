@@ -8,15 +8,17 @@ are neither read nor written: originals are stored without metadata, and
 ``cdn_strip_location_metadata`` does that for old ones.
 
 What goes (``stapel_cdn.location_fields``): the EXIF GPS directory and ``GPS*`` tags
-of a copy that holds a position, the GPS and place properties inside XMP, and the
-coordinates derived from them (``derived.gps``). Every other tag, the rest of the
-XMP text and every other text chunk stay byte for byte. A copy without a location
+of a copy that holds a position, the GPS and place properties inside XMP, the IPTC
+place fields (city, sub-location, province or state, country code and name, content
+location), and the coordinates derived from them (``derived.gps``). Every other tag
+and IPTC field, the rest of the XMP text and every other text chunk stay byte for byte. A copy without a location
 is neither changed nor counted.
 
 What stays although it holds a location is counted as ``not_removed`` and named: an
 XMP packet that cannot be edited without losing more (such a copy is not changed at
-all), IPTC place names, a raw EXIF profile inside a PNG text chunk. The maker note
-and free text (captions, comments) are not examined; they may mention a place.
+all), a raw EXIF, IPTC or XMP profile inside a PNG text chunk. The maker note, other
+EXIF tags that are a dump of bytes, and free text (captions, comments) are not
+examined; they may hold or mention a place.
 
 Without ``--apply`` it only counts. The rows are read in primary key order;
 ``--limit`` counts rows with a location to remove, ``--time-budget`` is in seconds.
@@ -42,8 +44,8 @@ SHOWN = 20
 
 class Command(BaseCommand):
     help = (
-        "Remove the GPS tags of EXIF and the GPS and place properties of XMP from stored "
-        "Image.source_metadata copies, and nothing else. Copies without a location are not "
+        "Remove the GPS tags of EXIF, the GPS and place properties of XMP and the place "
+        "fields of IPTC from stored Image.source_metadata copies, and nothing else. Copies without a location are not "
         "touched or counted. Dry run unless --apply."
     )
 

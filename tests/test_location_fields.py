@@ -103,6 +103,9 @@ class TestCopy:
             "xmp": packet(' photoshop:City="Berlin"'),
             "comments": {"png-comment-0-XML:com.adobe.xmp": packet(' exif:GPSLatitude="52,31.2N"'),
                          "png-comment-1-Software": "AcmeEdit", "png-comment-2-Location": "kept"},
+            "iptc": {"5:Object Name": "Title", "26:x": "DEU", "27:x": "Berlin", "90:City": "Berlin",
+                     "92:Sub-location": "Mitte", "95:Province/State": "Berlin", "100:Country Code": "DEU",
+                     "101:Country Name": "Germany", "120:Caption/Abstract": "in Berlin"},
             "blobs": {"exif-data": {"omitted": "166 bytes"}},
             "derived": {"gps": {"lat": 1.0, "lon": 2.0}, "camera": {"make": "AcmeCam"}},
         }
@@ -113,6 +116,7 @@ class TestCopy:
         for tag in ("ifd0-GPSTag", "ifd3-GPSLatitude", "ifd3-GPSVersionID"):
             del expected["exif"][tag]
         expected["xmp"] = expected["comments"]["png-comment-0-XML:com.adobe.xmp"] = packet()
+        expected["iptc"] = {"5:Object Name": "Title", "120:Caption/Abstract": "in Berlin"}
         del expected["derived"]["gps"]
         assert clean == expected
         assert drop_location(clean) == (clean, []) and drop_location(clean)[0] is clean
@@ -128,7 +132,8 @@ class TestCopy:
         assert clean is meta and left == []
 
     def test_a_packet_that_cannot_be_edited_leaves_the_copy_alone(self):
-        meta = {"v": 1, "exif": {"ifd3-GPSLatitude": "52"}, "xmp": '<a exif:GPSLatitude="1"'}
+        meta = {"v": 1, "exif": {"ifd3-GPSLatitude": "52"}, "iptc": {"90:City": "Berlin"},
+                "xmp": '<a exif:GPSLatitude="1"'}
         clean, left = drop_location(meta)
         assert clean is meta and left == ["xmp"]
 
@@ -137,6 +142,17 @@ class TestCopy:
         meta = {"v": 1, "comments": {"png-comment-0-Raw profile type exif": f"\nexif\n  {len(block)}\n{block.hex()}\n"}}
         clean, left = drop_location(meta)
         assert clean is meta and left == ["comments"]
+
+    @pytest.mark.parametrize("kind,block,holds", [
+        ("iptc", b"8BIM\x04\x04\x00\x00\x00\x00\x00\x0c\x1c\x02\x5a\x00\x06Berlin", True),
+        ("iptc", b"8BIM\x04\x04\x00\x00\x00\x00\x00\x0c\x1c\x02\x05\x00\x06A name", False),
+        ("xmp", packet(' photoshop:City="Berlin"').encode(), True),
+        ("xmp", packet().encode(), False),
+    ])
+    def test_a_raw_iptc_or_xmp_profile_is_reported(self, kind, block, holds):
+        meta = {"v": 1, "comments": {f"png-comment-0-Raw profile type {kind}": f"\n{kind}\n  {len(block)}\n{block.hex()}\n"}}
+        clean, left = drop_location(meta)
+        assert clean is meta and left == (["comments"] if holds else [])
 
 
 class TestFromFiles:
@@ -178,8 +194,10 @@ class TestFromFiles:
         gone = set(before["exif"]) - set(after["exif"])
         assert gone and all(k.startswith("ifd3-") or "-GPS" in k for k in gone)
         assert {k: v for k, v in before["exif"].items() if k not in gone} == after["exif"]
-        for section in ("iptc", "blobs"):
-            assert before.get(section) == after.get(section)
+        assert before.get("blobs") == after.get("blobs")
+        places = {k for k in before.get("iptc") or {} if k.partition(":")[0] in ("90", "101")}
+        assert bool(places) is (name == "p.jpg")
+        assert {k: v for k, v in (before.get("iptc") or {}).items() if k not in places} == (after.get("iptc") or {})
         for key, value in (before.get("comments") or {}).items():
             if "xmp" not in key.lower():
                 assert after["comments"][key] == value
@@ -205,7 +223,22 @@ class TestFromFiles:
 
     def test_what_stays_is_named(self):
         row = _make(_jpeg(size=(20, 20)))
-        Image.objects.update(source_metadata={"v": 1, "iptc": {"90:City": "Berlin"}})
+        meta = {"v": 1, "iptc": {"90:City": "Berlin"}, "xmp": '<a exif:GPSLatitude="1"'}
+        Image.objects.update(source_metadata=meta)
         report, named = run("--apply")
         assert (report["located"], report["not_removed"]) == (0, 1)
-        assert named == [f"image {row.pk}: location present, not removed (iptc)"]
+        assert named == [f"image {row.pk}: location present, not removed (xmp)"]
+        row.refresh_from_db()
+        assert row.source_metadata == meta
+
+    def test_a_copy_with_only_an_iptc_city_loses_only_it(self):
+        row = _make(_jpeg(size=(20, 20)))
+        rest = {"v": 1, "exif": {"ifd0-Make": "AcmeCam"}}
+        Image.objects.update(source_metadata={**rest, "iptc": {"90:City": "Berlin", "80:By-line": "A"}})
+        report, named = run()
+        assert (report["located"], report["cleaned"], report["not_removed"], named) == (1, 0, 0, [])
+        report, _named = run("--apply")
+        assert (report["located"], report["cleaned"], report["not_removed"]) == (1, 1, 0)
+        row.refresh_from_db()
+        assert row.source_metadata == {**rest, "iptc": {"80:By-line": "A"}}
+        assert run("--apply")[0]["located"] == 0

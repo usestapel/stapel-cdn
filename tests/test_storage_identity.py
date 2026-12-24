@@ -393,10 +393,15 @@ class TestChecks:
         assert self._found("stapel_cdn.storage.E006") == []
         settings.MEDIA_ROOT = ""
         assert [m.level for m in self._found("stapel_cdn.storage.E006")] == [ERROR]
-        (tmp_path / "f").write_text("")
-        settings.MEDIA_ROOT = str(tmp_path / "f")
-        assert len(self._found("stapel_cdn.storage.E006")) == 1
-        settings.MEDIA_ROOT = str(tmp_path / "not-yet")
+        assert self._found("stapel_cdn.storage.W027") == []
+
+    @pytest.mark.parametrize("name", ["a-file", "missing"])
+    def test_w027(self, settings, tmp_path, name):
+        settings.MEDIA_ROOT = str(tmp_path)
+        assert self._found("stapel_cdn.storage.W027") == []
+        (tmp_path / "a-file").write_text("")
+        settings.MEDIA_ROOT = str(tmp_path / name)
+        assert [m.level for m in self._found("stapel_cdn.storage.W027")] == [WARNING]
         assert self._found("stapel_cdn.storage.E006") == []
 
     @pytest.mark.parametrize("command,kwargs,fires", [
