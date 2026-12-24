@@ -125,8 +125,9 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   directory, tags and comments that embed another metadata block or mention a position,
   the maker note and any other dump of bytes, the whole XMP packet, the IPTC place datasets 26, 27, 90, 92, 95, 100, 101,
   `derived.gps`). Free text such as a caption may still name a place. Copies stored
-  before 0.36 hold the place until `manage.py cdn_drop_source_location --apply` has
-  run. `PRESERVE_SOURCE_LOCATION=true` keeps it (`checks.W024`). The served file never
+  before 0.36 keep all of it; `manage.py cdn_drop_source_location --apply` removes the
+  position from them and nothing else (`location_fields`: GPS tags of EXIF, GPS and
+  place properties of XMP, `derived.gps`). `PRESERVE_SOURCE_LOCATION=true` keeps it (`checks.W024`). The served file never
   carries any of it. Readers: holders
   of `cdn.view_image_source_metadata` (superusers implicitly) on the image change page
   and through the "location in source metadata" list filter — both audited to

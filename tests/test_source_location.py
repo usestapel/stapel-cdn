@@ -115,7 +115,7 @@ class TestCommand:
     def _run(self, *args):
         out = StringIO()
         call_command("cdn_drop_source_location", *args, stdout=out)
-        line = out.getvalue().strip().removeprefix("cdn_drop_source_location summary: ")
+        line = out.getvalue().strip().splitlines()[-1].removeprefix("cdn_drop_source_location summary: ")
         return {k: int(v) for k, v in (pair.split("=") for pair in line.split())}
 
     def _with_location(self):
@@ -131,7 +131,9 @@ class TestCommand:
         image = located[0]
         image.refresh_from_db()
         assert image.source_metadata["derived"]["camera"] == {"make": "AcmeCam"}
-        assert self._run("--apply")["located"] == 0
+        again = self._run("--apply")
+        # Their IPTC place names are no GPS and no XMP field: named, not removed.
+        assert (again["located"], again["not_removed"]) == (0, 3)
 
     def test_bounded_and_resumed(self, located):
         first = self._run("--apply", "--limit", "2")

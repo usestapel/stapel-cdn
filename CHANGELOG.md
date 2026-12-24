@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 Patch. **An erasure is confirmed only against the storage the files are served
-from.** Migration `0017_storage_identity` (one new, empty table).
+from**, and `cdn_drop_source_location` removes the location and nothing else.
+Migration `0017_storage_identity` (one new, empty table).
 
 ### Upgrade
 
@@ -36,7 +37,13 @@ from.** Migration `0017_storage_identity` (one new, empty table).
    deletes nothing. Then
    `manage.py cdn_audit_orphans --delete-rowless`. Not on a database restored
    from a backup older than the files.
-7. A new system check, `stapel_cdn.storage.E006`, is an Error when `MEDIA_ROOT` is empty or is
+7. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
+   restored: from every stored copy (`Image.source_metadata`) it visited, with or
+   without a location, the whole XMP packet, PNG and GIF text chunks that embed
+   another block or mention a position, the maker note, and every EXIF tag that is
+   an embedded block, a dump of bytes, or mentions a position. Image files were not
+   changed. If you have not run it, run it with this version only.
+8. A new system check, `stapel_cdn.storage.E006`, is an Error when `MEDIA_ROOT` is empty or is
    not a directory. A directory that does not exist yet is fine.
 
 Good to know: **a replaced avatar is not deleted at once.** Its files wait for
@@ -54,6 +61,13 @@ files without a row, and these have one.
   sent. In process stapel-gdpr shows `media:StorageNotVerified`; over events it
   can only show that the owner has not answered, so look at `cdn_probe_storage`
   and the log.
+- **`cdn_drop_source_location` removes only the location**: the EXIF GPS directory and
+  `GPS*` tags, the GPS and place properties inside an XMP packet or a PNG text
+  chunk, and `derived.gps`. The rest of the copy stays byte for byte. It counted
+  and changed copies without a location; it no longer does. A location it does
+  not remove is counted (`not_removed`) and named by image id: an XMP packet that
+  cannot be edited (that copy is left as it is), IPTC place names, a raw EXIF
+  profile in a PNG text chunk.
 - The receipt of an erasure that had to wait counts the objects deleted meanwhile
   in `objects_removed`; it said 0.
 - The log line of a completed erasure names the objects (`image 12`) and their
@@ -86,6 +100,7 @@ files without a row, and these have one.
   field for it.
 - `cdn_audit_orphans` asks four tables without an index for each directory without a
   row; use `--limit` and `--time-budget`.
+- `cdn_drop_source_location` does not examine the maker note or free text.
 
 ## [0.36.0] - 2026-12-24
 

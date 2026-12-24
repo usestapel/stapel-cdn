@@ -1,22 +1,31 @@
-"""Remove the location from metadata copies stored before 0.36 dropped it.
+"""Remove the location, and only the location, from stored metadata copies.
 
     python manage.py cdn_drop_source_location [--apply] [--limit N]
         [--time-budget SECONDS] [--after ID]
 
-Since 0.36 ``Image.source_metadata`` is stored without the location unless
-``STAPEL_CDN["PRESERVE_SOURCE_LOCATION"]`` is on. Copies stored earlier keep
-their coordinates until this command has rewritten them;
-``source_metadata.without_location`` says what goes and what stays. The image,
-its file and the rest of the copy are not touched.
+It edits ``Image.source_metadata``, the copy of what an upload carried. Image files
+are neither read nor written: originals are stored without metadata, and
+``cdn_strip_location_metadata`` does that for old ones.
+
+What goes (``stapel_cdn.location_fields``): the EXIF GPS directory and ``GPS*`` tags
+of a copy that holds a position, the GPS and place properties inside XMP, and the
+coordinates derived from them (``derived.gps``). Every other tag, the rest of the
+XMP text and every other text chunk stay byte for byte. A copy without a location
+is neither changed nor counted.
+
+What stays although it holds a location is counted as ``not_removed`` and named: an
+XMP packet that cannot be edited without losing more (such a copy is not changed at
+all), IPTC place names, a raw EXIF profile inside a PNG text chunk. The maker note
+and free text (captions, comments) are not examined; they may mention a place.
 
 Without ``--apply`` it only counts. The rows are read in primary key order;
-``--limit`` counts rows with a location, ``--time-budget`` is in seconds. A
-stopped run prints ``last_id``; pass it as ``--after`` to go on from there, or
+``--limit`` counts rows with a location to remove, ``--time-budget`` is in seconds.
+A stopped run prints ``last_id``; pass it as ``--after`` to go on from there, or
 run again without it: rows already cleaned are only read. The last line on
 stdout is stable::
 
     cdn_drop_source_location summary: scanned=10 located=3 cleaned=3
-    last_id=42 finished=1 dry_run=0
+    not_removed=1 last_id=42 finished=1 dry_run=0
 
 (one line).
 """
@@ -27,12 +36,15 @@ from django.db import transaction
 
 #: Rows read per query.
 BATCH = 500
+#: Copies with a location that stays are named up to this many.
+SHOWN = 20
 
 
 class Command(BaseCommand):
     help = (
-        "Remove GPS and other location fields from Image.source_metadata copies "
-        "already stored. Dry run unless --apply."
+        "Remove the GPS tags of EXIF and the GPS and place properties of XMP from stored "
+        "Image.source_metadata copies, and nothing else. Copies without a location are not "
+        "touched or counted. Dry run unless --apply."
     )
 
     def add_arguments(self, parser):
@@ -41,7 +53,7 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--limit", type=int, default=None, metavar="N",
-            help="Stop after N rows that hold a location.",
+            help="Stop after N rows that hold a location to remove.",
         )
         parser.add_argument(
             "--time-budget", type=float, default=None, metavar="SECONDS",
@@ -59,9 +71,9 @@ class Command(BaseCommand):
         if budget is not None and budget <= 0:
             raise CommandError("--time-budget must be positive")
         apply, clock = options["apply"], time.monotonic()
-        scanned = located = cleaned = 0
+        scanned = located = cleaned = not_removed = 0
         last, finished = options["after"], True
-        for pk, holds in self._rows(last):
+        for pk, holds, left in self._rows(last):
             if (limit is not None and located >= limit) or (
                 budget is not None and time.monotonic() - clock >= budget
             ):
@@ -69,19 +81,27 @@ class Command(BaseCommand):
                 break
             scanned += 1
             last = pk
+            if left:
+                not_removed += 1
+                if not_removed <= SHOWN:
+                    self.stdout.write(f"image {pk}: location present, not removed ({', '.join(left)})")
             if holds:
                 located += 1
                 cleaned += int(apply and self._clean(pk))
+        if not_removed > SHOWN:
+            self.stdout.write(f"location present, not removed: only the first {SHOWN} are named")
         self.stdout.write(
             f"cdn_drop_source_location summary: scanned={scanned} located={located} "
-            f"cleaned={cleaned} last_id={last} finished={int(finished)} dry_run={int(not apply)}"
+            f"cleaned={cleaned} not_removed={not_removed} last_id={last} "
+            f"finished={int(finished)} dry_run={int(not apply)}"
         )
 
     @staticmethod
     def _rows(after):
-        """``(pk, whether the copy holds a location)`` in primary key order."""
+        """``(pk, whether there is a location to remove, what keeps one)`` in
+        primary key order."""
+        from stapel_cdn.location_fields import drop_location
         from stapel_cdn.models import Image
-        from stapel_cdn.source_metadata import without_location
 
         while True:
             batch = list(
@@ -91,22 +111,23 @@ class Command(BaseCommand):
             if not batch:
                 return
             for pk, meta in batch:
-                yield pk, without_location(meta) is not meta
+                clean, left = drop_location(meta)
+                yield pk, clean is not meta, left
             after = batch[-1][0]
 
     @staticmethod
     def _clean(pk) -> bool:
         """Rewrite one copy from its value under the row lock, so an erasure or
         a retention purge that cleared it meanwhile is not undone."""
+        from stapel_cdn.location_fields import drop_location
         from stapel_cdn.models import Image
-        from stapel_cdn.source_metadata import without_location
 
         with transaction.atomic():
             meta = (
                 Image.objects.select_for_update().filter(pk=pk)
                 .values_list("source_metadata", flat=True).first()
             )
-            clean = without_location(meta)
+            clean, _left = drop_location(meta)
             if clean is meta:
                 return False
             Image.objects.filter(pk=pk).update(source_metadata=clean)
