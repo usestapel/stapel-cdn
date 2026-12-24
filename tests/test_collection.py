@@ -370,6 +370,8 @@ class TestAudit:
 
     def _audit(self, *args):
         out = StringIO()
+        if "--apply" in args:
+            args += ("--created-at-is-upload-time",)
         call_command("cdn_audit_orphans", "--claims-since", self.SINCE.isoformat(), "--json",
                      *args, stdout=out)
         return json.loads(out.getvalue())
@@ -394,6 +396,13 @@ class TestAudit:
         for digit in "123":
             self._row(digit, 50, 20)
         assert self._audit("--apply", "--limit", "2")["remaining"] == 1
+
+    def test_apply_needs_the_statement_about_created_at(self):
+        """An imported row with its original date looks released."""
+        row = self._row("1", created_days=900, stamp_days=20)
+        with pytest.raises(CommandError, match="--created-at-is-upload-time"):
+            call_command("cdn_audit_orphans", "--apply", "--claims-since", self.SINCE.isoformat())
+        assert exists(row)
 
     def test_the_start_comes_from_the_migration_history(self):
         from django.db import connection

@@ -123,7 +123,7 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   long as the image exists**, so that operators can answer for content, **and not the
   place** (0.36; `source_metadata.without_location` is the exact list: the EXIF GPS
   directory, tags and comments that embed another metadata block or mention a position,
-  the whole XMP packet, the IPTC place datasets 26, 27, 90, 92, 95, 100, 101,
+  the maker note and any other dump of bytes, the whole XMP packet, the IPTC place datasets 26, 27, 90, 92, 95, 100, 101,
   `derived.gps`). Free text such as a caption may still name a place. Copies stored
   before 0.36 hold the place until `manage.py cdn_drop_source_location --apply` has
   run. `PRESERVE_SOURCE_LOCATION=true` keeps it (`checks.W024`). The served file never
@@ -571,15 +571,15 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | Seam | What a host does |
 |---|---|
 | `STAPEL_CDN["THUMBNAILS_QUEUE"]` / `["PREVIEWS_QUEUE"]` | Leave unset for a single-queue worker (the tasks then carry no `queue` option at all). Set them to the names your workers consume (`-Q`) in a sharded fleet. Resolved per send, so `override_settings` works in tests. |
-| `tasks.get_cdn_beat_schedule()` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...}` — schedules `retry_unprocessed` (re-queues images stuck at `is_processed=False`; cadence `RETRY_UNPROCESSED_SCHEDULE`) and `sweep_unclaimed` (reaps zero-ref media past `UNCLAIMED_TTL_HOURS`; cadence `SWEEP_UNCLAIMED_SCHEDULE`). Nothing schedules itself. |
+| `tasks.get_cdn_beat_schedule()` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...}` — schedules `retry_unprocessed` (re-queues images stuck at `is_processed=False`; cadence `RETRY_UNPROCESSED_SCHEDULE`) and `sweep_unclaimed` (reaps zero-ref media past `UNCLAIMED_TTL_HOURS`; cadence `SWEEP_UNCLAIMED_SCHEDULE`). Nothing schedules itself. **The sweep is an opt-in for hosts where every holder of media sends claims**; others schedule `get_cdn_collect_beat_schedule()` alone. |
 | `checks.W008` (`stapel_cdn.tasks.W008`) | Warns when those settings name a queue that no Django-visible setting (`CELERY_TASK_QUEUES`, `CELERY_TASK_DEFAULT_QUEUE`, `CELERY_TASK_ROUTES`) mentions. It cannot read your compose file — proving a worker exists in the deploy is ADO-class and lives in stapel-tools (`stapel-adoption-lint`). |
-| `checks.W013` (`stapel_cdn.tasks.W013`) | Warns when this process runs a `CELERY_BEAT_SCHEDULE` for other work and it carries no `stapel_cdn.tasks.sweep_unclaimed` entry — unclaimed media then accumulates forever behind a TTL setting that says otherwise. Silent when no beat schedule exists at all (a host may sweep from cron via `manage.py cdn_sweep_unclaimed`). |
+| `checks.W013` (`stapel_cdn.tasks.W013`) | Warns when this process runs a `CELERY_BEAT_SCHEDULE` for other work and it carries neither a `stapel_cdn.tasks.sweep_unclaimed` nor a `collect_released` entry — unclaimed media then accumulates forever behind a TTL setting that says otherwise. Silent when no beat schedule exists at all (a host may sweep from cron via `manage.py cdn_sweep_unclaimed`). |
 | `checks.W022` (`stapel_cdn.tasks.W022`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but none for `stapel_cdn.tasks.retry_unprocessed`: an upload whose processing message was lost then never gets its variants. Silent with no schedule at all and with django-celery-beat, whose schedule it cannot read. |
 | `tasks.generate_thumbnails` / `tasks.generate_previews` | **No-ops when their result exists**, because `retry_unprocessed` may duplicate messages that are still queued. To force a re-render run `manage.py regenerate_media`, use the admin action, or before sending them reset `is_processed` (previews) and drop the `branch: null` entries of `variants_meta` (thumbnails). Known limits: two workers holding duplicates at the same moment both render; a lost thumbnail message is not noticed by `retry_unprocessed` once previews succeeded; an admin regeneration queued while the same image is rendering can end as a no-op. |
-| `tasks.get_cdn_collect_beat_schedule(limit=5000, time_budget=900)` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), **get_cdn_collect_beat_schedule(), ...}` — schedules `collect_released`. A separate function, so that an upgrade starts no deletion the host did not ask for. |
+| `tasks.get_cdn_collect_beat_schedule(limit=5000, time_budget=900)` | `CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...}` — schedules `collect_released` and nothing else. Do not add `get_cdn_beat_schedule()` for it: that also schedules `sweep_unclaimed`, which deletes every upload without a claim after 48 h, media older than claims included. For the retry alone take `get_cdn_beat_schedule()["cdn-retry-unprocessed-images"]`. |
 | `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects whose **last reference was released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `released_at` is set only when a recorded reference is removed, so an object nothing ever claimed is never touched, and the task is safe in a deployment older than claims. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
 | `checks.W023` (`stapel_cdn.tasks.W023`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but neither `collect_released` nor `sweep_unclaimed`. It cannot see whether claims are in use; they are sent by other processes. |
-| `manage.py cdn_audit_orphans [--apply] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. |
+| `manage.py cdn_audit_orphans [--apply --created-at-is-upload-time] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. The clock is compared with `created_at`, so it misjudges rows whose `created_at` a host wrote itself; the flag says there are none. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. |
 | `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
@@ -600,19 +600,31 @@ overridable listing seam.
 
 | The upload | What happens | When |
 |---|---|---|
-| nothing references it | row, original and renditions deleted | at once |
+| nothing references it | row, original and renditions deleted | at once; over comm after the commit of core's handler |
 | referenced, and somebody else uploaded the same bytes | the references move to their row, this row and its own file are deleted | at once |
 | referenced | `uploaded_by` and `PRIVATE_FIELDS` cleared, an `ErasedUpload` mark written; the file goes on serving its holder | at once |
 | ... and its last reference is released | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
 
+**No file is deleted inside a caller's transaction**: a rollback would bring the row
+back without it. `erasure._destroy` deletes the row and then the files in a
+transaction of its own, and puts itself off to the caller's commit when there is one.
+Core's comm handler is such a caller, so `erase` returns `None` there and
+`marks.note_open_request`, the next subscriber of the same event, sends the receipt.
+
 **The `media` part is done when nothing is left**, asked of the database after the
-deletions. Until then there is no `gdpr.section.erased` receipt; the request is kept
-in `PendingErasure` and receipted when the last marked object goes. In process,
-`delete` raises `MediaStillReferenced`, whose message counts the holders
-(`chat/message (2)`); the orchestrator records the class name and retries, and the
-marks already written stay. The holder has to release its references in its own
-erasure (a claim field emptied or its row deleted does that) and must not wait for
-`media` to be done first.
+deletions: no marked object, no upload that landed meanwhile. Until then there is no
+`gdpr.section.erased` receipt; the request is kept in `PendingErasure` and receipted
+when the last marked object goes. In process, `delete` raises `MediaStillReferenced`,
+whose message counts the holders (`chat/message (2)`); the orchestrator records the
+class name and retries, and the marks already written stay. The holder has to release
+its references in its own erasure (a claim field emptied or its row deleted does
+that) and must not wait for `media` to be done first. If it never does, the closure
+is stuck after the orchestrator's last attempt, and after the release somebody has to
+run `gdpr_stuck_erasures --redrive <id>`.
+
+Marks and open requests name the subject by HMAC-SHA256 under a random salt stored in
+the database (`ErasureSalt`), so rotating `SECRET_KEY` loses none. An open
+`PendingErasure` also holds the raw key, which the receipt has to repeat.
 
 A holder that rightly keeps a file after its uploader is gone (the logo of a
 workspace) goes in `STAPEL_CDN["ERASURE_RETAINED_REFS"]`: its files stay, ownerless

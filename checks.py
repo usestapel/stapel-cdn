@@ -434,18 +434,22 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
     media accumulates without bound and nothing ever looks broken: the
     upload succeeded, the draft was abandoned, and the bytes stay.
 
+    Silent when ``collect_released`` is scheduled instead: a deployment with
+    media older than claims runs that one alone, on purpose, because the sweep
+    deletes whatever has no claim.
+
     A warning, not an error — storage filling up is a degradation the
     operator may be handling elsewhere, not a boot-stopper.
     """
     from django.conf import settings
 
-    from .tasks import SWEEP_TASK_NAME
+    from .tasks import COLLECT_TASK_NAME, SWEEP_TASK_NAME
 
     schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
     if not schedule:
         return []
     for entry in schedule.values():
-        if isinstance(entry, dict) and entry.get("task") == SWEEP_TASK_NAME:
+        if isinstance(entry, dict) and entry.get("task") in (SWEEP_TASK_NAME, COLLECT_TASK_NAME):
             return []
     return [
         checks.Warning(
@@ -455,9 +459,11 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
             "is detached from its last one) is kept forever regardless of "
             "STAPEL_CDN['UNCLAIMED_TTL_HOURS'].",
             hint=(
-                "CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), ...} "
-                "(stapel_cdn.tasks) — or run `manage.py cdn_sweep_unclaimed` "
-                "from cron on a host that schedules outside beat."
+                "Schedule get_cdn_collect_beat_schedule() (stapel_cdn.tasks): it "
+                "deletes only media whose last reference was released. "
+                "get_cdn_beat_schedule() also schedules the sweep, which deletes "
+                "EVERY upload without a claim after 48 h: only for a host where "
+                "each holder of media sends claims."
             ),
             id=W013_SWEEP_NOT_SCHEDULED,
         )
@@ -489,7 +495,7 @@ def check_collect_beat_schedule(app_configs=None, **kwargs):
             "photo) keeps its row and its bytes forever. Files of an erased "
             "account are not affected; they are deleted on release.",
             hint=(
-                "CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...} "
+                "Add **get_cdn_collect_beat_schedule() to CELERY_BEAT_SCHEDULE "
                 "(stapel_cdn.tasks), or run `manage.py cdn_collect_released` from "
                 "cron. It never deletes an object that nothing ever claimed."
             ),
@@ -526,10 +532,9 @@ def check_source_location(app_configs=None, **kwargs):
 def check_retained_refs(app_configs=None, **kwargs):
     """W025 — an ``ERASURE_RETAINED_REFS`` entry that can match nothing."""
     from .conf import cdn_settings
-    from .marks import is_holder_kind
+    from .marks import as_entries, is_holder_kind
 
-    raw = cdn_settings.ERASURE_RETAINED_REFS or ()
-    bad = [v for v in ((raw,) if isinstance(raw, str) else raw) if not is_holder_kind(v)]
+    bad = [v for v in as_entries(cdn_settings.ERASURE_RETAINED_REFS) if not is_holder_kind(v)]
     if not bad:
         return []
     return [

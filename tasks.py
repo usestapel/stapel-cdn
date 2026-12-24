@@ -149,12 +149,16 @@ def get_cdn_beat_schedule() -> dict:
 def get_cdn_collect_beat_schedule(*, limit: int = 5000, time_budget: float = 900) -> dict:
     """The beat entry for ``collect_released``.
 
-    Apart from :func:`get_cdn_beat_schedule`, so that upgrading starts no new
-    deletion: a host adds this one itself::
+    A host adds it to the schedule it has::
 
-        CELERY_BEAT_SCHEDULE = {
-            **get_cdn_beat_schedule(), **get_cdn_collect_beat_schedule(), ...
-        }
+        CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...}
+
+    Not together with :func:`get_cdn_beat_schedule` unless that one is wanted
+    for itself: it schedules ``retry_unprocessed``, ``sweep_unclaimed`` and,
+    with ``SOURCE_METADATA_RETENTION_DAYS`` set, ``purge_source_metadata``; the
+    sweep deletes every upload that has no claim after
+    ``UNCLAIMED_TTL_HOURS``, media from before claims existed included. For the
+    retry alone take its ``"cdn-retry-unprocessed-images"`` entry.
 
     One run deletes at most ``limit`` objects and starts none after
     ``time_budget`` seconds. ``checks.W023`` warns when this process runs beat

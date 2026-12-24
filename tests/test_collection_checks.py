@@ -44,9 +44,20 @@ def test_w024(settings, overrides, fires):
     (["workspaces"], True),
     (["workspaces/workspace/1"], True),
     (["a/b", 3], True),
+    (5, True),
+    ({"a/b": 1}, True),
 ])
 def test_w025(settings, value, fires):
     settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ERASURE_RETAINED_REFS": value}
     messages = found("stapel_cdn.erasure.W025")
     assert bool(messages) is fires
     assert all(m.level == WARNING for m in messages)
+
+
+@pytest.mark.parametrize("task,fires", [(COLLECT_TASK_NAME, False), (SWEEP_TASK_NAME, False), ("x.y", True)])
+def test_w013_is_silent_with_the_collector_alone(task, fires):
+    """The safe setup of a deployment that has media older than claims."""
+    with override_settings(CELERY_BEAT_SCHEDULE={"other": {"task": "a.b"}, "c": {"task": task}}):
+        messages = found("stapel_cdn.tasks.W013")
+    assert bool(messages) is fires
+    assert all("get_cdn_collect_beat_schedule" in m.hint for m in messages)

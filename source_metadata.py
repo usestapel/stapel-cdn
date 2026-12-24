@@ -216,6 +216,18 @@ _PLACE_WORDS = re.compile(r"gps|latitude|longitude|geo:|geotag|geolocation|locat
 _DEGREES = re.compile(r"[+-]?\d{1,3}\.\d{3,}\s*[,; ]?\s*[+-]?\d{1,3}\.\d{3,}")
 
 
+#: Maker notes hold a camera's own copy of the position, in a vendor's format.
+_OPAQUE_TAGS = frozenset({"MakerNote", "PrintIM", "PrintImageMatching", "DNGPrivateData"})
+#: How libvips prints bytes it does not understand: ``47 50 53 20 ...`` or
+#: ``64 bytes undefined data``.
+_BYTE_DUMP = re.compile(r"^\s*(?:(?:0x)?[0-9a-f]{2}[ ,]+){3}|^\s*\d+ bytes undefined data", re.I)
+
+
+def _is_opaque(tag: str, value) -> bool:
+    # A size marker ({"omitted": ...}) holds nothing.
+    return isinstance(value, str) and (tag in _OPAQUE_TAGS or bool(_BYTE_DUMP.search(value)))
+
+
 def _names_place(key: str, value) -> bool:
     if _PLACE_WORDS.search(key):
         return True
@@ -227,7 +239,10 @@ def _names_place(key: str, value) -> bool:
 
 def _exif_is_location(key: str, value) -> bool:
     ifd, _, tag = key.partition("-")
-    return ifd == "ifd3" or tag in EXIF_EMBEDDED_BLOCKS or _names_place(tag, value)
+    return (
+        ifd == "ifd3" or tag in EXIF_EMBEDDED_BLOCKS
+        or _is_opaque(tag, value) or _names_place(tag, value)
+    )
 
 
 def _iptc_is_location(key: str, value) -> bool:
@@ -247,7 +262,8 @@ def without_location(meta: dict | None) -> dict | None:
     * ``derived.gps``;
     * EXIF: the whole GPS directory (every ``ifd3-*`` key), and in any other
       directory a tag that is an embedded block (:data:`EXIF_EMBEDDED_BLOCKS`)
-      or whose name or text mentions a position;
+      or whose name or text mentions a position, the maker note, and any value
+      that is a dump of bytes: nobody can say what those hold;
     * XMP: the whole packet, replaced by its size. It has no fixed set of
       location names (``exif:GPS*``, ``photoshop:City``, ``Iptc4xmpExt:
       LocationCreated``, a vendor's own), and it is an attacker's XML;

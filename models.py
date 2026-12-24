@@ -1292,18 +1292,17 @@ class Audio(models.Model):
 
 
 class ErasedUpload(models.Model):
-    """An object an erased account uploaded that could not be deleted yet,
-    because something still references it (``stapel_cdn.marks``).
+    """An object that an erasure still has to delete: something references it,
+    or the transaction of the request has not committed (``stapel_cdn.marks``).
 
-    A table rather than a column: one object can be what two erased accounts
-    left behind.
+    A table rather than a column: one object can be what two erasures wait for.
     """
 
     kind = models.CharField(max_length=10, help_text="image / video / file / audio")
     object_id = models.BigIntegerField(help_text="Primary key of the media row")
     subject = models.CharField(
         max_length=64, db_index=True,
-        help_text="Pseudonym of the erased account (stapel_core.gdpr.pseudonymize)",
+        help_text="Name of the erased subject, salted (ErasureSalt)",
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -1316,23 +1315,45 @@ class ErasedUpload(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.kind} {self.object_id} of an erased account"
+        return f"{self.kind} {self.object_id} of an erasure"
+
+
+class ErasureSalt(models.Model):
+    """The one row (pk 1) whose random salt names the subjects of open erasures.
+
+    In the database and not derived from ``SECRET_KEY``: a key can be rotated
+    while an erasure is open, and the marks have to be found again after it.
+    """
+
+    salt = models.CharField(max_length=64, editable=False)
+
+    class Meta:
+        db_table = "cdn_erasure_salt"
+
+    def __str__(self):
+        return "Erasure salt"
 
 
 class PendingErasure(models.Model):
     """An erasure request whose receipt waits for the subject's last object
     (``stapel_cdn.marks.settle``). Deleted when the receipt is sent."""
 
-    correlation_id = models.CharField(max_length=255, unique=True)
-    subject = models.CharField(max_length=64, db_index=True, help_text="Pseudonym, as in ErasedUpload")
+    correlation_id = models.CharField(max_length=255)
+    subject = models.CharField(max_length=64, db_index=True, help_text="As in ErasedUpload")
     subject_type = models.CharField(max_length=32)
     subject_key = models.CharField(
         max_length=255, help_text="The key the request named; the receipt has to repeat it"
     )
+    counts = models.JSONField(default=dict, help_text="What the erasure removed so far")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         db_table = "cdn_pending_erasure"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["correlation_id", "subject"], name="cdn_pending_erasure_unique"
+            ),
+        ]
 
     def __str__(self):
         return f"Pending erasure {self.correlation_id}"

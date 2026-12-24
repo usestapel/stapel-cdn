@@ -29,9 +29,14 @@ class MediaStillReferenced(MediaErasureIncomplete):
 
     Not a failure of this module: whoever holds them releases them in its own
     erasure. The rows are already ownerless and marked, and each one is deleted
-    when its last reference goes (``stapel_cdn.marks``). The class name is what
+    when its last reference goes (``stapel_cdn.marks``). Also raised for files
+    that wait for the commit of a surrounding transaction, and for uploads that
+    landed while the erasure ran. The class name is what
     the orchestrator records as the reason; the message counts the holders.
+    ``counts`` is what was removed, still growing while files wait for a commit.
     """
+
+    counts: dict = {}
 
 
 class CDNGDPRProvider(GDPRProvider):
@@ -101,7 +106,7 @@ class CDNGDPRProvider(GDPRProvider):
         written.append(meta_file)
         return written
 
-    def purge_unreferenced(self, user_id: int) -> int:
+    def purge_unreferenced(self, user_id: int, counts: dict | None = None) -> int:
         """Delete the user's media that nothing references (``refs == []``):
         binary + row. The grace-safe subset of :meth:`delete` — orphan
         uploads are served by nothing, so removing them is invisible to the
@@ -132,7 +137,7 @@ class CDNGDPRProvider(GDPRProvider):
         # unlinked only when no other row serves those content-addressed
         # bytes, and a blob that cannot be unlinked keeps its row so the
         # file stays findable (raised here as stranded, after the pass).
-        counts, strays = _zero_counts(), StrayNames()
+        counts, strays = _zero_counts() if counts is None else counts, StrayNames()
         stranded: list[str] = []
         for model in media_models():
             # Only delete files that have no refs from other content
@@ -162,12 +167,14 @@ class CDNGDPRProvider(GDPRProvider):
         so it means that no object of this user is left, asked of the database
         after the deletions and not derived from them. The order:
 
-        1. unreferenced uploads are deleted (:meth:`purge_unreferenced`, which
-           raises before anything loses its owner);
-        2. referenced ones lose their uploader and private fields and get a
-           mark (``erasure.disown``), so that the last release deletes them;
-        3. objects marked by an earlier attempt and released since are deleted;
-        4. if marked objects remain, :class:`MediaStillReferenced` is raised.
+        1. every upload of the account gets a mark (``stapel_cdn.marks``). From
+           here on they are found again, also when a deletion fails and the
+           user row is gone by the next attempt;
+        2. unreferenced ones are deleted (:meth:`purge_unreferenced`);
+        3. referenced ones lose their uploader and private fields
+           (``erasure.disown``), so that the last release deletes them;
+        4. marked ones that nothing references any more are deleted;
+        5. if anything is left, :class:`MediaStillReferenced` is raised.
            Everything above stays committed; a repeated call is cheap.
 
         ``objects_retained`` counts what a holder declared in
@@ -180,25 +187,31 @@ class CDNGDPRProvider(GDPRProvider):
         from .erasure import _destroy, _zero_counts, disown, media_models
         from .stripping import StrayNames
 
-        removed = self.purge_unreferenced(user_id)
         subject = marks.account_pseudonym(user_id)
+        with transaction.atomic():
+            for model in media_models():
+                for row in model.objects.filter(uploaded_by_id=user_id).order_by("pk"):
+                    marks.mark(row, subject)
         counts, strays = {**_zero_counts(), "objects_anonymized": 0}, StrayNames()
+        self.purge_unreferenced(user_id, counts)
         for model in media_models():
-            for row in list(model.objects.filter(uploaded_by_id=user_id)):
-                disown(row, subject, counts, strays)
-            for row in list(marks.marked_rows(model, subject).filter(refs=[])):
+            for row in list(model.objects.filter(uploaded_by_id=user_id).order_by("pk")):
+                disown(row, subject, counts)
+            for row in list(marks.marked_rows(model, subject).filter(refs=[]).order_by("pk")):
                 _destroy(row, counts, recheck=Q(refs=[]), strays=strays)
-        open_, retained, holders = marks.still_held(subject)
+        open_, retained, holders = marks.remains(marks.SUBJECT_ACCOUNT, user_id, subject)
         if open_:
-            raise MediaStillReferenced(
-                f"{open_} media object(s) of this account are still referenced by "
+            left = MediaStillReferenced(
+                f"{open_} media object(s) of this account are left, held by "
                 + ", ".join(f"{kind} ({n})" for kind, n in sorted(holders.items()))
                 + "; each is deleted when its last reference is released. This "
                 "section is NOT erased yet."
             )
+            left.counts = counts
+            raise left
         transaction.on_commit(lambda: marks.settle(subject))
         return {
-            "objects_removed": removed + counts["objects_removed"],
+            "objects_removed": counts["objects_removed"],
             "objects_anonymized": counts["objects_anonymized"],
             "objects_retained": retained,
         }

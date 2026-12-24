@@ -307,3 +307,39 @@ class TestLifecycleCheck:
         from stapel_core.comm.lifecycle_checks import check_lifecycle_pairs
 
         assert check_lifecycle_pairs() == []
+
+
+@pytest.mark.django_db
+class TestAFoldAndTheCollector:
+    """``released_at`` of the row that stays, when both accounts had the bytes."""
+
+    def _merge(self, keeper_fields, guest_fields):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released
+        from stapel_cdn.tests.test_collection import store, user
+
+        guest, survivor = user("fold-guest"), user("fold-survivor")
+        now = timezone.now()
+        stamps = {"released": {"released_at": now, "unreferenced_since": now - timedelta(days=30)},
+                  "never": {"released_at": None, "unreferenced_since": now - timedelta(days=30)},
+                  "held": {"released_at": None, "unreferenced_since": None, "refs": ["a/b/1"]}}
+        kept, folded = store(owner=survivor), store(owner=guest)
+        type(kept).objects.filter(pk=kept.pk).update(**stamps[keeper_fields])
+        type(kept).objects.filter(pk=folded.pk).update(**stamps[guest_fields])
+        event = MagicMock(payload={"from_user_id": str(guest.pk), "into_user_id": str(survivor.pk)})
+        handle_user_merged(event)
+        kept.refresh_from_db()
+        collect_released()
+        return kept, type(kept).objects.filter(pk=kept.pk).exists()
+
+    @pytest.mark.parametrize("keeper,guest,survives", [
+        ("released", "never", True), ("released", "held", True), ("released", "released", False),
+        ("never", "released", True), ("held", "never", True),
+    ])
+    def test_survival(self, keeper, guest, survives):
+        kept, alive = self._merge(keeper, guest)
+        assert alive is survives
+        assert (kept.released_at is None) is survives

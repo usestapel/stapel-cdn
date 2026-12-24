@@ -1,5 +1,5 @@
-"""``released_at`` on the four media tables, and the two tables of an account
-erasure that waits for a reference to be released (``stapel_cdn.marks``).
+"""``released_at`` on the four media tables, and the tables of an erasure
+that waits for a commit or for a reference to be released (``stapel_cdn.marks``).
 
 Expand-only and safe for a rolling deploy: nullable columns without a default,
 so an INSERT from the previous release omits them and gets NULL ("held, or
@@ -30,7 +30,7 @@ class Migration(migrations.Migration):
                     "subject",
                     models.CharField(
                         db_index=True,
-                        help_text="Pseudonym of the erased account (stapel_core.gdpr.pseudonymize)",
+                        help_text="Name of the erased subject, salted (ErasureSalt)",
                         max_length=64,
                     ),
                 ),
@@ -49,10 +49,10 @@ class Migration(migrations.Migration):
             name="PendingErasure",
             fields=[
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
-                ("correlation_id", models.CharField(max_length=255, unique=True)),
+                ("correlation_id", models.CharField(max_length=255)),
                 (
                     "subject",
-                    models.CharField(db_index=True, help_text="Pseudonym, as in ErasedUpload", max_length=64),
+                    models.CharField(db_index=True, help_text="As in ErasedUpload", max_length=64),
                 ),
                 ("subject_type", models.CharField(max_length=32)),
                 (
@@ -61,9 +61,28 @@ class Migration(migrations.Migration):
                         help_text="The key the request named; the receipt has to repeat it", max_length=255
                     ),
                 ),
+                (
+                    "counts",
+                    models.JSONField(default=dict, help_text="What the erasure removed so far"),
+                ),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
             ],
-            options={"db_table": "cdn_pending_erasure"},
+            options={
+                "db_table": "cdn_pending_erasure",
+                "constraints": [
+                    models.UniqueConstraint(
+                        fields=("correlation_id", "subject"), name="cdn_pending_erasure_unique"
+                    ),
+                ],
+            },
+        ),
+        migrations.CreateModel(
+            name="ErasureSalt",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
+                ("salt", models.CharField(editable=False, max_length=64)),
+            ],
+            options={"db_table": "cdn_erasure_salt"},
         ),
         migrations.AddField(
             model_name="audio",

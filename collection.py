@@ -149,8 +149,9 @@ def released_before_upgrade_q(since, now=None) -> Q:
 def find_released_before_upgrade(*, since=None, now=None):
     """``(by model name: released, by model name: undecided)`` querysets.
 
-    ``released``: the clock was restarted after the upload, which only a
-    release does. ``undecided``: unreferenced, and nothing shows it ever was
+    ``released``: the clock was restarted after the upload. In this library only
+    a release does that, but a host that sets ``created_at`` back (an import with
+    original dates) makes an untouched upload look the same. ``undecided``: unreferenced, and nothing shows it ever was
     referenced; these are never deleted by the audit.
     """
     from .erasure import media_models

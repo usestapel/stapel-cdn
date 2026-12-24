@@ -919,6 +919,21 @@ def _batch_resolve_media(ref_strings, for_update=False):
     return result
 
 
+def _row_for_claim(obj, ref_key: str):
+    """The row over ``obj``'s bytes that a new claim is recorded on, when
+    ``obj``, the oldest, is marked by an erasure: the one that already has it,
+    else the oldest without a mark, else ``obj``."""
+    from .marks import is_marked
+    from .ownership import lock_sibling_group
+
+    rows = lock_sibling_group(type(obj), obj.file_hash, getattr(obj, "type", None))
+    rows.sort(key=lambda r: (r.created_at, r.pk))
+    for row in rows:
+        if ref_key in (row.refs or []):
+            return row
+    return next((r for r in rows if r.pk != obj.pk and not is_marked(r)), obj)
+
+
 def _siblings_holding(obj, ref_key: str) -> list:
     """The other rows over ``obj``'s bytes that record ``ref_key``. Runs in the
     caller's transaction and locks the group."""
@@ -942,7 +957,7 @@ def apply_ref_sync(
     Returns {"added": int, "removed": int, "errors": list[str]}.
     Errors contain ref strings that could not be resolved (asset not found in CDN).
     """
-    from .marks import release_marked
+    from .marks import is_marked, release_marked
 
     ref_key = f"{service}/{entity_type}/{entity_id}"
     to_remove = set(old_hashes) - set(new_hashes)
@@ -986,6 +1001,10 @@ def apply_ref_sync(
             if obj is None:
                 errors.append(ref_str)
                 continue
+            if ref_key not in obj.refs and is_marked(obj):
+                # An erased account's row: a new use of these bytes is not a
+                # reason to keep it when there is another row over them.
+                obj = _row_for_claim(obj, ref_key)
             if ref_key not in obj.refs:
                 obj.refs = obj.refs + [ref_key]
                 update_fields = ["refs", "updated_at"]

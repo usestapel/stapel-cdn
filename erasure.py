@@ -81,34 +81,37 @@ def erase_account(user_id) -> dict | None:
 
     Delegates to the GDPR provider, which is the account policy of record:
     unreferenced objects are destroyed (rows + bytes), referenced ones lose
-    their uploader and are destroyed when the last reference is released. As
-    long as one is left this returns ``None``, which core's protocol answers
-    with no receipt, so the part stays open; ``marks.settle`` sends the receipt
-    when the last one goes. Raising instead would roll back the marks that make
-    that happen. A blob that could not be unlinked still raises
-    ``MediaErasureIncomplete``, and the delivery is retried.
+    their uploader and are destroyed when the last reference is released.
+    ``None`` means "not yet", which core's protocol answers with no receipt;
+    ``marks`` sends it when the last object is gone. Inside a transaction of
+    the caller, as in core's handler, every file goes after the commit, so
+    there it is ``None`` whenever there was something to delete.
     """
+    from . import marks
     from .gdpr import CDNGDPRProvider, MediaStillReferenced
 
     try:
         counts = CDNGDPRProvider().delete(user_id)
     except MediaStillReferenced as exc:
-        logger.warning("cdn: media erasure of account %s stays open: %s", user_id, exc)
+        marks.put_off(marks.account_pseudonym(user_id), exc.counts)
+        if not in_callers_transaction():
+            logger.warning("cdn: media erasure of account %s stays open: %s", user_id, exc)
         return None
     logger.info("cdn: media erased for account %s (%s)", user_id, counts)
     return counts
 
 
-def disown(row, subject: str, counts: dict, strays=None) -> None:
-    """Take an erased account off one of its uploads that is still referenced.
+def disown(row, subject: str, counts: dict) -> None:
+    """Take an erased account off one of its uploads.
 
     When somebody else holds the same bytes as an upload of their own, the
-    references move to that row and this one is destroyed: the oldest row of a
-    group carries every claim, so without this another person's message would
-    keep the erased account's row. Otherwise the row stays, ownerless and
-    marked (``stapel_cdn.marks``), until its last reference goes.
+    references move to that row and this one is left unreferenced, to be destroyed: a group records its claims
+    on one row, so without this another person's message would keep the erased
+    account's. Otherwise a referenced row stays, ownerless and marked
+    (``stapel_cdn.marks``), until its last reference goes.
     """
     from django.db import transaction
+    from django.utils import timezone
 
     from . import marks
     from .ownership import lock_sibling_group
@@ -120,8 +123,8 @@ def disown(row, subject: str, counts: dict, strays=None) -> None:
         if row is None:
             return
         others = [r for r in group if r.pk != row.pk]
+        marks.mark(row, subject)
         if row.refs and not others:
-            marks.mark(row, subject)
             row.uploaded_by = None
             fields = ["uploaded_by", *getattr(model, "PRIVATE_FIELDS", ())]
             for field in fields[1:]:
@@ -130,82 +133,154 @@ def disown(row, subject: str, counts: dict, strays=None) -> None:
             counts["objects_anonymized"] += 1
             return
         if row.refs:
-            keeper = min(others, key=lambda r: (r.created_at, r.pk))
+            # Somebody's own copy before one another erased account left.
+            marked = {r.pk for r in others if marks.is_marked(r)}
+            keeper = min(others, key=lambda r: (r.pk in marked, r.created_at, r.pk))
             keeper.refs = list(dict.fromkeys([*(keeper.refs or []), *row.refs]))
             keeper.unreferenced_since = keeper.released_at = None
             keeper.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
-            if marks.subjects_of(keeper):
-                # Not somebody's own copy: another erased account left it.
+            if keeper.pk in marked:
                 marks.mark(keeper, subject)
-        _destroy(row, counts, strays=strays)
+            row.refs = []
+            row.unreferenced_since = row.released_at = timezone.now()
+            row.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
 
 
-def erase_file(ref: str) -> dict:
+def erase_file(ref: str) -> dict | None:
     """Destroy the object a media ref names: every row over those bytes, and
     the bytes themselves.
 
     ``ref`` is the string this module hands out (``<prefix>/<hash>``) — the
     same value ``cdn.import_from_url`` returns and hosts store. An
     unparseable or unknown prefix raises: erasing nothing while receipting
-    success is how a request completes over data that is still there.
+    success is how a request completes over data that is still there. ``None``:
+    rows are left, see :func:`erase_account`.
     """
-    model, lookup = _resolve_ref(ref)
-    counts = _zero_counts()
-    rows = list(model.objects.filter(**lookup))
-    if not rows:
+    from django.db import transaction
+    from django.db.models import Q
+    from django.utils import timezone
+
+    from . import marks
+    from .ownership import lock_sibling_group
+
+    counts, subject = _zero_counts(), marks.subject_name("file", ref)
+    first = rows_of_ref(ref).first()
+    if first is None:
         logger.info("cdn: media ref %s already absent — erasure is a no-op", ref)
         return counts
 
-    for row in rows:
-        stranded = len(row.refs if isinstance(row.refs, list) else [])
-        if stranded:
+    with transaction.atomic():
+        rows = lock_sibling_group(type(first), first.file_hash, getattr(first, "type", None))
+        for row in rows:
+            marks.mark(row, subject)
+            if not row.refs:
+                continue
             # Not a refusal: the request names this content, and the host is
             # responsible for having released its own references first. Say
             # loudly which ones are now dangling instead of leaving the bytes.
             logger.warning(
                 "cdn: erasing %s with %d live reference(s) still attached: %s",
-                ref, stranded, row.refs,
+                ref, len(row.refs), row.refs,
             )
-            counts["refs_stranded"] += stranded
-        _destroy(row, counts)
+            counts["refs_stranded"] += len(row.refs)
+            row.refs = []
+            row.unreferenced_since = row.released_at = timezone.now()
+            row.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+    for row in rows:
+        _destroy(row, counts, recheck=Q(refs=[]))
+    if rows_of_ref(ref).exists():
+        marks.put_off(subject, counts)
+        return None
     logger.info("cdn: media ref %s erased (%s)", ref, counts)
     return counts
 
 
-def erase_entity(entity_type: str, entity_id: str) -> dict:
+def erase_entity(entity_type: str, entity_id: str) -> dict | None:
     """Drop an entity's references everywhere, and destroy what it was the
     last holder of.
 
     The reverse lookup is the ``refs`` list itself: a key is
     ``<service>/<entity_type>/<entity_id>``, so every service's reference to
-    this entity matches, whichever module wrote it.
+    this entity matches, whichever module wrote it. The references are edited
+    on the locked row, so a claim that lands meanwhile is neither lost nor its
+    file deleted. ``None``: files are left, see :func:`erase_account`.
     """
     from django.db import transaction
+    from django.db.models import Q
+    from django.utils import timezone
 
-    counts = _zero_counts()
-    for model in media_models():
-        # An erasure is rare and correctness beats a scan: rows carrying no
-        # reference at all cannot match, so they are excluded in the database
-        # and the remainder is matched in Python (JSON containment is not
-        # portable across the backends this module supports).
-        for row in model.objects.exclude(refs=[]).iterator():
-            matching = [r for r in row.refs if _matches(r, entity_type, entity_id)]
+    from . import marks
+    from .ownership import lock_sibling_group
+    from .stripping import StrayNames
+
+    counts, strays = _zero_counts(), StrayNames()
+    subject = marks.subject_name(entity_type, entity_id)
+    for found in rows_of_entity(entity_type, entity_id):
+        model = type(found)
+        with transaction.atomic():
+            group = lock_sibling_group(model, found.file_hash, getattr(found, "type", None))
+            row = next((r for r in group if r.pk == found.pk), None)
+            matching = [r for r in row.refs if _matches(r, entity_type, entity_id)] if row else []
             if not matching:
                 continue
-            remaining = [r for r in row.refs if r not in matching]
+            row.refs = [r for r in row.refs if r not in matching]
             counts["refs_removed"] += len(matching)
-            with transaction.atomic():
-                if remaining:
-                    row.refs = remaining
-                    row.save(update_fields=["refs", "updated_at"])
-                    counts["objects_kept_referenced"] += 1
-                else:
-                    _destroy(row, counts)
+            fields = ["refs", "updated_at"]
+            if row.refs:
+                counts["objects_kept_referenced"] += 1
+            else:
+                marks.mark(row, subject)
+                row.unreferenced_since = row.released_at = timezone.now()
+                fields += ["unreferenced_since", "released_at"]
+            row.save(update_fields=fields)
+    for model in media_models():
+        # These, and what an earlier attempt could not delete.
+        for row in list(marks.marked_rows(model, subject).filter(refs=[])):
+            _destroy(row, counts, recheck=Q(refs=[]), strays=strays)
+    if marks.undeleted(subject):
+        marks.put_off(subject, counts)
+        return None
+    marks.drop_marks(subject)
     logger.info("cdn: %s %s erased (%s)", entity_type, entity_id, counts)
     return counts
 
 
 # ── internals ────────────────────────────────────────────────────────
+
+
+def rows_of_ref(ref: str):
+    """Every row over the bytes a ``<prefix>/<hash>`` ref names."""
+    model, lookup = _resolve_ref(ref)
+    return model.objects.filter(**lookup).order_by("pk")
+
+
+def rows_of_entity(entity_type: str, entity_id: str):
+    """Rows that record a reference to one entity, as read without a lock.
+
+    An erasure is rare and correctness beats a scan: rows carrying no reference
+    cannot match, so they are excluded in the database and the remainder is
+    matched in Python (JSON containment is not portable across the backends
+    this module supports).
+    """
+    for model in media_models():
+        for row in model.objects.exclude(refs=[]).iterator():
+            if any(_matches(r, entity_type, entity_id) for r in row.refs or ()):
+                yield row
+
+
+def in_callers_transaction() -> bool:
+    """Whether the current transaction is one somebody else commits.
+
+    Then nothing may be unlinked: a rollback brings the row back and not the
+    file. The transaction Django's ``TestCase`` wraps a test in does not count,
+    as for ``atomic(durable=True)``.
+    """
+    from django.db import transaction
+
+    return any(
+        not getattr(block, "_from_testcase", False)
+        for block in transaction.get_connection().atomic_blocks
+    )
 
 
 def _zero_counts() -> dict:
@@ -316,39 +391,67 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     ``Q`` the row must STILL satisfy once the lock is held (the sweep passes
     "zero refs and past the cutoff"); a row that was claimed or removed in the
     meantime is left alone and ``False`` is returned.
+
+    The transaction is this function's own and touches the files last, so
+    nothing but the commit itself can fail once a file is gone. **Inside a
+    caller's transaction it therefore does nothing yet**: it returns ``False``
+    and runs, and counts, after that transaction has committed.
     """
+    import copy
+
     from django.db import transaction
 
     from .ownership import lock_sibling_group, shared_binary_exists
     from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
     from .stripping import names_around, same_file
 
-    model = type(row)
+    model, pk = type(row), row.pk
+    if in_callers_transaction():
+        transaction.on_commit(lambda: _destroy_after_commit(model, pk, recheck, counts))
+        return False
     with transaction.atomic():
         lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
-        if recheck is not None:
-            row = model.objects.filter(pk=row.pk).filter(recheck).first()
-            if row is None:
-                return False
+        rows = model.objects.filter(pk=pk)
+        row = (rows if recheck is None else rows.filter(recheck)).first()
+        if row is None:
+            return False
         last = not shared_binary_exists(row)
         # Rows over the same bytes share the directory, not always the file:
         # each upload is stored under the name its client sent. And a host may
         # have rows of its own over paths in it.
         others = names_around(row, derived_dirs(row) if last else [], strays)
         storage, name = row.original.storage, row.original.name
-        if name and not any(same_file(storage, name, other) for other in others):
-            _unlink(row, storage, name)
-            counts["blobs_unlinked"] += int(last)
-        if last:
-            # Every derived file goes with the original: thumbnails, preview
-            # branches, clean copies, the poster (stapel_cdn.renditions).
-            try:
-                counts["renditions_removed"] += remove_derived(row, keep=others)
-            except RenditionRemovalFailed as exc:
-                raise _incomplete(row, "still has derived files on disk") from exc
-        row.delete()
+        own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
+        copy.copy(row).delete()  # a copy: the instance loses its pk
+        renditions = 0
+        try:
+            if last:
+                # Every derived file goes with the original: thumbnails, preview
+                # branches, clean copies, the poster (stapel_cdn.renditions).
+                # Before it, so that a failure here leaves a row that serves.
+                renditions = remove_derived(row, keep={*others, name} if own_file else others)
+            if own_file:
+                _unlink(row, storage, name)
+                if last:
+                    remove_derived(row, keep=others)  # its directory
+        except RenditionRemovalFailed as exc:
+            raise _incomplete(row, "still has derived files on disk") from exc
     counts["objects_removed"] += 1
+    counts["renditions_removed"] += renditions
+    counts["blobs_unlinked"] += int(last and own_file)
     return True
+
+
+def _destroy_after_commit(model, pk, recheck, counts) -> None:
+    """The deletion :func:`_destroy` put off. Never raises, so that it cannot
+    keep other callbacks of that commit from running; a failure is logged and
+    leaves the row."""
+    try:
+        row = model.objects.filter(pk=pk).first()
+        if row is not None:
+            _destroy(row, counts, recheck=recheck)
+    except Exception:
+        logger.exception("cdn: %s %s could not be deleted after the commit", model.__name__, pk)
 
 
 def _unlink(row, storage, name: str) -> None:
@@ -384,4 +487,7 @@ __all__ = [
     "erase_account",
     "erase_entity",
     "erase_file",
+    "in_callers_transaction",
+    "rows_of_entity",
+    "rows_of_ref",
 ]

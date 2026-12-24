@@ -1,7 +1,8 @@
 """Find, and with --apply delete, media released before 0.36 recorded releases.
 
-    python manage.py cdn_audit_orphans [--apply] [--limit N]
+    python manage.py cdn_audit_orphans [--limit N]
         [--time-budget SECONDS] [--claims-since DATETIME] [--json]
+        [--apply --created-at-is-upload-time]
 
 ``cdn_collect_released`` deletes only what 0.36 saw being released. Files of
 messages deleted, photos replaced and accounts erased before the upgrade have
@@ -12,8 +13,14 @@ restarted
 * more than an hour after the row was created, and
 * after migration ``cdn.0008`` ran, which stamped every row there was;
 
-only the release of a last reference does that. ``RELEASED_TTL_HOURS`` applies
-here too. Everything else without a reference is counted as ``undecided`` and
+In this library only the release of a last reference does that. It is an
+inference all the same, and one case breaks it: **rows whose ``created_at`` was
+set to an older date**, as an import does that keeps the original dates. Their
+upload stamp then looks like a release, and a file nothing ever claimed would
+be deleted. ``--apply`` therefore needs ``--created-at-is-upload-time``, by which
+the operator states that there are no such rows.
+
+``RELEASED_TTL_HOURS`` applies here too. Everything else without a reference is counted as ``undecided`` and
 never deleted: nothing shows that it was ever claimed, and content older than
 claims looks the same.
 
@@ -35,12 +42,19 @@ from stapel_cdn.management.bounded import add_bounds, bounds_of, write_report
 class Command(BaseCommand):
     help = (
         "Count media whose last reference was released before the upgrade to 0.36; "
-        "--apply deletes them. Never deletes media nothing ever claimed."
+        "--apply deletes them. Inferred from created_at: wrong for rows whose "
+        "created_at was set by an import; see --created-at-is-upload-time."
     )
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--apply", action="store_true", help="Delete. Without it the command only counts."
+        )
+        parser.add_argument(
+            "--created-at-is-upload-time", action="store_true",
+            help="Required by --apply: no media row had its created_at set to another "
+                 "moment than its upload (an import with original dates). Where that "
+                 "happened, --apply would delete media nothing ever claimed.",
         )
         parser.add_argument(
             "--claims-since", default=None, metavar="DATETIME",
@@ -52,6 +66,12 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         from stapel_cdn import collection
 
+        if options["apply"] and not options["created_at_is_upload_time"]:
+            raise CommandError(
+                "--apply deletes what created_at makes look released. Add "
+                "--created-at-is-upload-time if no media row had created_at set by an "
+                "import; if some had, do not apply."
+            )
         since = self._moment(options["claims_since"])
         try:
             since = since or collection.claims_recorded_since()

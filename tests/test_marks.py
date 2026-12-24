@@ -10,6 +10,7 @@ from stapel_cdn.gdpr import CDNGDPRProvider, MediaErasureIncomplete, MediaStillR
 from stapel_cdn.models import ErasedUpload, File, Image, PendingErasure
 from stapel_cdn.services import apply_ref_sync
 from stapel_cdn.storage import OverwriteStorage
+from stapel_cdn.tests.test_erasure import deliver
 from stapel_cdn.tests.test_collection import (
     HASH,
     MODELS,
@@ -50,11 +51,7 @@ def ask(owner, correlation_id="corr-1"):
                  "subject_key": str(owner.pk), "request_id": 1},
         event_id="evt", event_type="gdpr.erasure.requested",
     )
-    from stapel_cdn.erasure import OWNER, SUBJECT_TYPES, erase
-    from stapel_core.gdpr import register_gdpr_owner
-
-    register_gdpr_owner(OWNER, SUBJECT_TYPES, erase).handle_erasure_requested(event)
-    marks.note_open_request(event)
+    deliver(event)
 
 
 class TestReleaseDeletes:
@@ -79,7 +76,9 @@ class TestReleaseDeletes:
         (receipt,) = receipts()
         assert receipt["owner"] == "media" and receipt["correlation_id"] == "corr-1"
         assert receipt["subject_type"] == "account" and receipt["subject_key"] == str(owner.pk)
-        assert receipt["counts"] == {"objects_held": 0, "objects_retained": 0}
+        assert receipt["counts"] == {
+            "objects_removed": 0, "objects_anonymized": 1, "objects_retained": 0,
+        }
         assert not ErasedUpload.objects.exists() and not PendingErasure.objects.exists()
 
     def test_a_rolled_back_release_deletes_nothing(self, commit, receipts):
@@ -232,6 +231,139 @@ class TestSharedBytes:
         assert not exists(mine) and exists(service)
         service.refresh_from_db()
         assert service.refs == ["chat/message/1"]
+
+
+class TestTheSubjectsName:
+    def _open(self, commit):
+        owner = user()
+        row = store(owner=owner)
+        claim(f"file/{HASH}")
+        return owner, row
+
+    @pytest.mark.parametrize("fallbacks", [False, True])
+    def test_a_rotated_secret_key_loses_nothing(self, settings, commit, receipts, fallbacks):
+        """Asked again after the rotation, in process and over comm."""
+        owner, row = self._open(commit)
+        with pytest.raises(MediaStillReferenced):
+            CDNGDPRProvider().delete(owner.pk)
+        commit(ask, owner, "one")
+        if fallbacks:
+            settings.SECRET_KEY_FALLBACKS = [settings.SECRET_KEY]
+        settings.SECRET_KEY = "another-key-of-more-than-fifty-characters-for-this-test"
+        with pytest.raises(MediaStillReferenced):
+            CDNGDPRProvider().delete(owner.pk)
+        commit(ask, owner, "one")
+        commit(ask, owner, "two")
+        assert receipts() == [] and exists(row)
+        commit(release, f"file/{HASH}")
+        assert not exists(row)
+        assert sorted(r["correlation_id"] for r in receipts()) == ["one", "two"]
+
+
+class TestNothingIsMissed:
+    def test_a_failed_deletion_and_then_the_user_row_goes(self, commit):
+        owner = user()
+        row = store(owner=owner)
+        held = store(owner=owner, file_hash="d" * 64)
+        claim(f"file/{'d' * 64}")
+        pk = owner.pk
+        with patch.object(OverwriteStorage, "delete", side_effect=OSError):
+            with pytest.raises(MediaErasureIncomplete):
+                CDNGDPRProvider().delete(pk)
+        owner.delete()  # uploaded_by is SET_NULL
+        with pytest.raises(MediaStillReferenced):
+            CDNGDPRProvider().delete(pk)
+        assert not exists(row) and exists(held)  # tried again, and it went
+        commit(release, f"file/{'d' * 64}")
+        assert CDNGDPRProvider().delete(pk)["objects_removed"] == 0
+        assert not File.objects.exists()
+
+    def test_an_upload_that_lands_during_the_erasure(self, commit, receipts):
+        owner = user()
+        real = marks.still_held
+
+        def late(subject):
+            if not File.objects.exists():
+                store(owner=owner)
+            return real(subject)
+
+        with patch("stapel_cdn.marks.still_held", late):
+            with pytest.raises(MediaStillReferenced, match="uploaded meanwhile"):
+                CDNGDPRProvider().delete(owner.pk)
+        assert CDNGDPRProvider().delete(owner.pk)["objects_removed"] == 1
+
+
+class TestInsideACallersTransaction:
+    """A rollback brings a row back and not its file, so no file goes before
+    the commit."""
+
+    @pytest.mark.parametrize("subject", ["account", "file", "recording"])
+    def test_a_rollback_loses_no_file(self, commit, subject):
+        from django.db import transaction
+
+        from stapel_cdn.erasure import erase
+
+        owner, other = user("a"), user("b")
+        rows = [store(owner=owner, name="a.pdf"), store(owner=other, name="b.pdf")]
+        apply_ref_sync("rec", "recording", "7", [], [f"file/{HASH}"])
+        key = {"account": owner.pk, "file": f"file/{HASH}", "recording": "7"}[subject]
+
+        def rolled_back():
+            with pytest.raises(RuntimeError), transaction.atomic():
+                assert erase(subject, key) is None
+                raise RuntimeError
+
+        commit(rolled_back)
+        for row in rows:
+            row.refresh_from_db()
+            assert os.path.exists(row.original.path)
+        assert rows[0].refs == ["rec/recording/7"] and not ErasedUpload.objects.exists()
+
+    def test_deleted_after_the_commit(self, commit, media_root):  # noqa: F811
+        from django.db import transaction
+
+        from stapel_cdn.erasure import erase
+
+        owner = user()
+        row = store(owner=owner)
+
+        def erased():
+            with transaction.atomic():
+                assert erase("account", owner.pk) is None
+                assert os.path.exists(row.original.path)
+
+        commit(erased)
+        assert not exists(row) and files_under(media_root) == []
+
+    def test_a_failure_repeats_the_delivery_and_sends_no_receipt(self, commit, receipts):
+        owner = user()
+        row = store(owner=owner)
+        with patch.object(OverwriteStorage, "delete", side_effect=OSError):
+            with pytest.raises(MediaErasureIncomplete):
+                commit(ask, owner)
+        assert exists(row) and receipts() == []
+        commit(ask, owner)
+        (receipt,) = receipts()
+        assert receipt["counts"]["objects_removed"] == 1 and not exists(row)
+
+
+class TestWhereAClaimIsRecorded:
+    def test_not_on_an_erased_accounts_row_when_there_is_another(self, commit, receipts, media_root):  # noqa: F811
+        """Else somebody else's message keeps the erasure open."""
+        owner, other = user("a"), user("b")
+        theirs = store(owner=owner, name="a.pdf")
+        claim(f"file/{HASH}", 1)
+        commit(ask, owner)
+        mine = store(owner=other, name="b.pdf")
+        claim(f"file/{HASH}", 2)
+        theirs.refresh_from_db()
+        mine.refresh_from_db()
+        assert theirs.refs == ["chat/message/1"] and mine.refs == ["chat/message/2"]
+        # Asserted again (cdn_claims_sync): stays where it is.
+        assert apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"])["added"] == 0
+        commit(release, f"file/{HASH}", 1)
+        assert not exists(theirs) and len(receipts()) == 1
+        assert exists(mine) and os.path.exists(mine.original.path)
 
 
 def test_apps_ready_subscribed_after_the_owner():

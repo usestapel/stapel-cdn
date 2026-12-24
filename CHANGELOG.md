@@ -26,10 +26,21 @@ Media that nothing ever claimed is not touched by any of this.
   releases its last reference.
 - **The `media` part of an erasure said done while those files existed.** The
   receipt is now sent when no object of the account is left, asked of the
-  database after the deletions. Until then the part stays open: no receipt over
-  comm (it follows by itself when the last file goes), and in process
+  database after the deletions, uploads that landed meanwhile included. Until
+  then the part stays open: no receipt over comm (it follows by itself when the
+  last file goes), and in process
   `CDNGDPRProvider.delete` raises `MediaStillReferenced`, a subclass of
   `MediaErasureIncomplete`, naming the holders.
+- **No file is deleted inside a transaction that can still roll back.** Core
+  runs an erasure in a transaction of its own; when that was rolled back (a
+  deadlock, a file that could not be deleted) the row came back and its file
+  did not. Files now go after the commit, and the receipt after the files.
+- **A claim that lands while a recording or a workspace is erased is kept**, and
+  so is its file. The references were edited on a row read without a lock.
+- **`user.merged` keeps a file nothing ever claimed out of the collection** when
+  the surviving account's copy had been released.
+- A new claim is not recorded on an erased account's row when somebody else has a
+  row over the same bytes, so it no longer keeps that erasure open.
 - **A deleted original is checked to be gone.** A storage whose `delete` neither
   deletes nor raises no longer counts as erased.
 - **Two uploads of the same bytes under two names left a file behind.** They are
@@ -48,15 +59,19 @@ Media that nothing ever claimed is not touched by any of this.
 
 - **The retained metadata copy no longer holds the location**
   (`Image.source_metadata`): the EXIF GPS directory, tags and comments that
-  embed another metadata block or mention a position, the whole XMP packet
+  embed another metadata block or mention a position, the maker note and every
+  other dump of bytes, the whole XMP packet
   (its size is kept), the IPTC datasets 26, 27, 90, 92, 95, 100 and 101, and
   `derived.gps`. Camera, capture time and its UTC offset, author, title and
   caption stay. `STAPEL_CDN["PRESERVE_SOURCE_LOCATION"] = True` keeps the full
   copy. This holds for `cdn_strip_location_metadata` too: **the coordinates of
   an old original are gone once it has run.**
-- The counts of an account's receipt gained `objects_retained`; a receipt that
-  followed later carries `objects_held` (0) and `objects_retained`.
-- `erasure.erase("account", ...)` returns `None` while something is left.
+- The counts of an account's receipt gained `objects_retained`.
+- `erasure.erase(...)` returns `None` while something is left. Inside a caller's
+  transaction that is always so when there is something to delete: the files go
+  after its commit. (The transaction of Django's `TestCase` does not count.)
+- `checks.W013` is silent when `collect_released` is scheduled, and its hint names
+  that entry instead of the sweep.
 
 ### Added
 
@@ -66,7 +81,7 @@ Media that nothing ever claimed is not touched by any of this.
 - `collection.collect_released`, the task of that name,
   `tasks.get_cdn_collect_beat_schedule()`, `manage.py cdn_collect_released`.
 - `manage.py cdn_audit_orphans`: files released before this version. Dry run
-  unless `--apply`.
+  unless `--apply --created-at-is-upload-time`.
 - `manage.py cdn_drop_source_location`: removes the location from copies stored
   before this version. Dry run unless `--apply`.
 - Settings `RELEASED_TTL_HOURS`, `COLLECT_RELEASED_SCHEDULE`,
@@ -78,32 +93,58 @@ Media that nothing ever claimed is not touched by any of this.
 
 ### Upgrade
 
-1. **Migrate before the new code runs.** Both migrations are expand-only and the
+1. **MANDATORY, before anything below deletes: run `manage.py cdn_claims_sync`
+   (the full scan) in every service that holds media.** A file in use whose claim
+   was lost looks released, and the steps below delete released files. Go on
+   only when a second run reports `added: 0` everywhere.
+2. **Migrate before the new code runs.** Both migrations are expand-only and the
    previous version works on the new schema. `0015` adds nullable columns
-   without a default and two tables (no rewrite; `ACCESS EXCLUSIVE` for the
+   without a default and three tables (no rewrite; `ACCESS EXCLUSIVE` for the
    catalogue change, so set a `lock_timeout` on a busy database). `0016` builds
    four partial indexes, `CONCURRENTLY` on PostgreSQL, and can be rerun after an
    interruption. With 300,000 images and 300,000 files on a local PostgreSQL:
    0.1 s and 0.2 s. To go back, deploy the old code first; the migrations may
    stay.
-2. **Before anything deletes, make sure the claims are complete:** run
-   `manage.py cdn_claims_sync` (the full scan) in every service that holds media.
-3. **Schedule the collection**: `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(),
-   **get_cdn_collect_beat_schedule(), ...}`, or `manage.py cdn_collect_released`
-   from cron. `--dry-run` counts first. Without it only erased accounts' files are
-   deleted. A host that schedules `sweep_unclaimed` needs nothing: the sweep
-   takes released objects after `UNCLAIMED_TTL_HOURS` (48 h), as before.
-4. **When every process runs this version**, `manage.py cdn_audit_orphans`, and
-   again with `--apply`: files released earlier, including those of accounts
-   erased earlier. They are not found by step 3, and neither is anything the old
-   code released during the rollout.
-5. **`manage.py cdn_drop_source_location --apply`**: existing copies keep their
-   coordinates until it has run. A host that needs them sets
-   `PRESERVE_SOURCE_LOCATION` before deploying.
-6. **Expect erasures to stay open** while a holder keeps a reference. Each holder
-   has to release its references in its own erasure. One that keeps files on
-   purpose goes in `ERASURE_RETAINED_REFS`; without that such an erasure never
-   completes and the orchestrator reports it as stuck.
+3. **Schedule the collection, and only it**: add `**get_cdn_collect_beat_schedule()`
+   to your `CELERY_BEAT_SCHEDULE`, or run `manage.py cdn_collect_released` from
+   cron (`--dry-run` counts first). **Do not add `get_cdn_beat_schedule()` for
+   this.** That one schedules `retry_unprocessed` and **`sweep_unclaimed`** (and
+   `purge_source_metadata` when `SOURCE_METADATA_RETENTION_DAYS` is set), and the
+   sweep deletes every upload **without a claim** after `UNCLAIMED_TTL_HOURS`
+   (48 h), files older than claims included. The sweep is a separate decision,
+   for hosts where every holder sends claims. For the retry alone take
+   `get_cdn_beat_schedule()["cdn-retry-unprocessed-images"]`. A host that already
+   runs the sweep needs no collection: the sweep takes released files too.
+4. **`cdn_strip_location_metadata` now destroys the coordinates of old originals
+   for good.** It re-encodes the original, and the copy it keeps in
+   `Image.source_metadata` no longer holds the location. A host that needs the
+   coordinates sets `PRESERVE_SOURCE_LOCATION = True` **before** it deploys, and
+   before any run of the command.
+5. **When every process runs this version**, `manage.py cdn_audit_orphans`: files
+   released earlier, including those of accounts erased earlier. Step 3 does not
+   find them, nor what the old code released during the rollout. The command
+   infers a release from a reference clock more than an hour younger than
+   `created_at`. **A host that wrote `created_at` itself (an import that kept the
+   original dates) breaks that inference: never-claimed files look released, and
+   `--apply` deletes them.** `--apply` therefore needs
+   `--created-at-is-upload-time`, by which you state that no row was imported
+   that way. If some were, do not apply.
+6. **`manage.py cdn_drop_source_location --apply`**: existing copies keep their
+   coordinates until it has run.
+7. **Expect erasures to stay open while a holder keeps a reference**, and plan
+   for the one that never lets go:
+   - the closure stays `deleting` with `erasure_last_error`
+     `media:MediaStillReferenced`. After the 10th attempt it is stuck and is not
+     retried. In a monolith the account's identity row is not erased either
+     until `media` is done;
+   - which holder it is: the CDN logs a warning with every attempt (`held by
+     chat/message (2)`), and `ErasedUpload` names the rows (`kind`, `object_id`),
+     whose `refs` name the content (`<service>/<entity_type>/<id>`);
+   - have the holder release the reference (delete the content, or save it
+     without the file). The CDN then deletes the file at once. **A stuck closure
+     does not resume by itself: run `manage.py gdpr_stuck_erasures --redrive <id>`;**
+   - a holder that keeps files on purpose (a workspace logo) goes in
+     `ERASURE_RETAINED_REFS`, before the first such erasure.
 
 ### Known limits
 
@@ -114,11 +155,13 @@ Media that nothing ever claimed is not touched by any of this.
 - A user deleted directly (admin, `user.delete()`) is not an erasure: private
   fields are cleared, the files stay until released and collected. Deleting a
   media row in the admin still leaves its files.
-- Requests that arrive as the deprecated `user.deleted` get no later receipt.
-- The marks use `stapel_core.gdpr.pseudonymize`, which depends on the secret key:
-  an erasure that is open while the key is rotated and asked for again after it
-  is reported as done although marked files are still held. They are still
-  deleted on release. Rotate when no erasure is open.
+- Files are deleted last, right before the commit of their row's deletion. If
+  that commit itself is lost (the connection breaks), the row stays without its
+  file until the next run; nothing references such a row.
+- When `user.merged` folds two rows over the same bytes, a file the guest had
+  under another name stays on disk without a row.
+- While an erasure is open, `PendingErasure` holds the account id next to its
+  salted name; the row is deleted with the receipt.
 - Before a deletion the library looks for other rows served from the same files.
   `original` has no index, so this scans the media tables, once a minute in a
   run and once for a single deletion (60 to 90 ms at 600,000 rows).

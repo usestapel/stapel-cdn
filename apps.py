@@ -64,8 +64,8 @@ class CdnConfig(AppConfig):
 
         register_gdpr_owner(OWNER, SUBJECT_TYPES, erase)
 
-        # After the owner: an account erasure that has to wait for a holder to
-        # release a file is remembered, and receipted when the file is gone.
+        # After the owner: files go after the commit of the request, or when a
+        # holder releases them; the receipt follows then.
         from django.db.models.signals import post_delete
 
         from stapel_core.comm import subscribe_action
@@ -75,6 +75,7 @@ class CdnConfig(AppConfig):
         from .erasure import media_models
 
         subscribe_action(ERASURE_REQUESTED, marks.note_open_request)
+        subscribe_action("user.deleted", marks.note_open_request)
         for media_model in media_models():
             post_delete.connect(
                 marks.forget_marks, sender=media_model,

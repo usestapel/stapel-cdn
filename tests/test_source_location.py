@@ -72,6 +72,29 @@ class TestCapture:
         assert "GPS" not in text and "Berlin" not in text and "52.52" not in text
         assert not has_location(meta)
 
+    def test_a_maker_note_is_not_stored(self, settings):
+        """A camera's own copy of the position, printed as a dump of bytes."""
+        from PIL import Image as PILImage
+
+        exif = PILImage.Exif()
+        exif[0x010F] = "AcmeCam"
+        note = b"GPS 52.5200,13.4050"
+        exif.get_ifd(0x8769)[0x927C] = note
+        meta = _make(_jpeg(exif=exif.tobytes())).source_metadata
+        text = json.dumps(meta)
+        assert "MakerNote" not in text and note.hex(" ") not in text and "52.52" not in text
+        assert meta["derived"]["camera"] == {"make": "AcmeCam"}
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "PRESERVE_SOURCE_LOCATION": True}
+        kept = _make(_jpeg(size=(30, 20), exif=exif.tobytes()), "k.jpg").source_metadata
+        assert "ifd2-MakerNote" in kept["exif"]
+
+    @pytest.mark.parametrize("value", ["47 50 53 20 35 32 (47 50 53, Undefined, 6 components, 6 bytes)",
+                                       "40 bytes undefined data (x, Undefined, 40 components, 40 bytes)"])
+    def test_no_dump_of_bytes_is_kept(self, value):
+        assert without_location({"v": 1, "exif": {"ifd2-0xa999": value, "ifd0-Make": "A"}}) == {
+            "v": 1, "exif": {"ifd0-Make": "A"},
+        }
+
     def test_an_explicit_setting_keeps_the_full_copy(self, settings):
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "PRESERVE_SOURCE_LOCATION": True}
         meta = _make(jpeg_with_gps(size=(64, 48))).source_metadata

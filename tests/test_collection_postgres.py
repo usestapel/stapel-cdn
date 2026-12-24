@@ -129,3 +129,87 @@ def test_the_partial_index_serves_the_queue():
         plan = File.objects.filter(collection.released_q()).explain()
         cursor.execute("RESET enable_seqscan")
     assert "cdn_file_released" in plan
+
+
+def test_an_entity_erasure_keeps_a_claim_that_lands_while_it_reads():
+    """The references are edited on the locked row, not on the one read first."""
+    from stapel_cdn import erasure
+
+    for others, survivors in (([], ["chat/message/2"]), (["rec/other/1"], ["chat/message/2", "rec/other/1"])):
+        File.objects.all().delete()
+        row = store()
+        File.objects.update(refs=["rec/recording/9", *others], unreferenced_since=None)
+        read, claimed = threading.Event(), threading.Event()
+        real = erasure._matches
+
+        def slow(*args):
+            found = real(*args)
+            if found and not read.is_set():
+                read.set()
+                claimed.wait(20)
+            return found
+
+        def claim_it():
+            read.wait(20)
+            apply_ref_sync("chat", "message", "2", [], [f"file/{HASH}"])
+            claimed.set()
+
+        with patch("stapel_cdn.erasure._matches", slow):
+            in_threads(lambda: erasure.erase("recording", "9") or {}, claim_it)
+        row.refresh_from_db()
+        assert sorted(row.refs) == survivors and os.path.exists(row.original.path)
+
+
+def test_no_row_without_its_file_under_deadlocks():
+    """Erasures in core's kind of transaction against claims, releases and
+    collectors that lock the same groups in other orders. Some of them deadlock
+    and are rolled back; no row may come back without its file."""
+    import random
+
+    from django.db import OperationalError
+
+    from stapel_cdn.erasure import erase
+
+    rolled_back = 0
+    for round_ in range(12):
+        File.objects.all().delete()
+        users = [user(f"r{round_}-{i}") for i in range(4)]
+        hashes = [f"{round_:032d}{i:032d}" for i in range(6)]
+        for i, digest in enumerate(hashes):
+            for n, owner in enumerate(users):
+                store(file_hash=digest, owner=owner, name=f"o{n}-{i}.pdf", data=digest.encode())
+        long_ago = timezone.now() - timedelta(days=30)
+        File.objects.update(released_at=long_ago, unreferenced_since=long_ago)
+        errors = []
+
+        def attempt(call):
+            for _ in range(6):
+                try:
+                    return call()
+                except OperationalError as exc:
+                    errors.append(exc)
+
+        def claimer(seed):
+            rnd = random.Random(round_ * 10 + seed)
+            for i in range(10):
+                refs = [f"file/{h}" for h in rnd.sample(hashes, 2)]
+                attempt(lambda: apply_ref_sync("chat", "message", f"{seed}-{i}", [], refs))
+                if i % 2:
+                    attempt(lambda: apply_ref_sync("chat", "message", f"{seed}-{i}", refs, []))
+            return True
+
+        def eraser(owner):
+            def go():
+                with transaction.atomic():
+                    erase("account", owner.pk)
+            attempt(go)
+            return True
+
+        in_threads(
+            *(lambda s=s: claimer(s) for s in range(3)),
+            *(lambda o=o: eraser(o) for o in users[:2]),
+            lambda: attempt(collection.collect_released),
+        )
+        rolled_back += len(errors)
+        missing = [r.pk for r in File.objects.all() if not os.path.exists(r.original.path)]
+        assert missing == [], (round_, rolled_back)

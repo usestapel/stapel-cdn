@@ -49,8 +49,6 @@ def handle_user_deletion_initiated(event):
     nothing anyone could see. Idempotent (a redelivery finds no orphans
     left and removes nothing).
     """
-    from django.db import transaction
-
     from .gdpr import CDNGDPRProvider
 
     user_id = event.payload.get("user_id")
@@ -59,8 +57,8 @@ def handle_user_deletion_initiated(event):
             "user.deletion_initiated event without user_id: %s", event.event_id
         )
         return
-    with transaction.atomic():
-        removed = CDNGDPRProvider().purge_unreferenced(user_id)
+    # Each file in a transaction of its own: see erasure._destroy.
+    removed = CDNGDPRProvider().purge_unreferenced(user_id)
     logger.info(
         "purged %d unreferenced media object(s) for user %s (deletion grace period)",
         removed, user_id,
@@ -102,16 +100,28 @@ def _fold_refs(keeper, duplicate) -> None:
     The two rows are one blob under two owners, so the references the guest
     accumulated name content the survivor is about to own; dropping them
     would make the object look unreferenced and eligible for the next purge.
+    And a duplicate nothing ever claimed may be in use by a holder that sends no
+    claims, so a keeper that was released becomes "never claimed" as well:
+    ``collect_released`` must not take it.
     """
     kept = keeper.refs if isinstance(keeper.refs, list) else []
-    extra = [
-        ref
-        for ref in (duplicate.refs if isinstance(duplicate.refs, list) else [])
-        if ref not in kept
-    ]
+    theirs = duplicate.refs if isinstance(duplicate.refs, list) else []
+    extra = [ref for ref in theirs if ref not in kept]
+    fields = []
     if extra:
         keeper.refs = kept + extra
-        keeper.save(update_fields=["refs", "updated_at"])
+        keeper.unreferenced_since = keeper.released_at = None
+        fields = ["refs", "unreferenced_since", "released_at"]
+    elif not kept:
+        if duplicate.released_at is None and keeper.released_at is not None:
+            keeper.released_at = None
+            fields = ["released_at"]
+        stamps = [t for t in (keeper.unreferenced_since, duplicate.unreferenced_since) if t]
+        if stamps and max(stamps) != keeper.unreferenced_since:
+            keeper.unreferenced_since = max(stamps)
+            fields.append("unreferenced_since")
+    if fields:
+        keeper.save(update_fields=[*fields, "updated_at"])
 
 
 def _carry_media(model, from_user_id, into_user_id) -> tuple:
@@ -125,6 +135,8 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
     duplicate row is dropped. The blob is never unlinked — the survivor's row
     still points at the same ``<type>/<hash>/`` path.
     """
+    from .ownership import lock_sibling_group
+
     folded = 0
     dedup_fields = _owner_dedup_fields(model)
     if dedup_fields:
@@ -139,10 +151,10 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
                 key = tuple(getattr(row, name) for name in dedup_fields)
                 if key not in held:
                     continue
-                keeper = model.objects.filter(
-                    uploaded_by_id=into_user_id, **dict(zip(dedup_fields, key))
-                ).first()
-                if keeper is None:  # pragma: no cover - read under one transaction
+                group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
+                row = next((r for r in group if r.pk == row.pk), None)
+                keeper = next((r for r in group if str(r.uploaded_by_id) == str(into_user_id)), None)
+                if row is None or keeper is None:  # deleted since they were read
                     continue
                 _fold_refs(keeper, row)
                 row.delete()

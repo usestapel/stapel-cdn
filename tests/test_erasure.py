@@ -93,6 +93,17 @@ def _audio(user=None, file_hash="d" * 64, refs=None, original=None):
     )
 
 
+def deliver(event, handler=MEDIA_OWNER.handle_erasure_requested):
+    """Core's handler and then this library's, as one fan-out runs them."""
+    from stapel_core.comm.delivery_scope import delivery_scope
+
+    from stapel_cdn.marks import note_open_request
+
+    with delivery_scope():
+        handler(event)
+        note_open_request(event)
+
+
 def _request(subject_type, subject_key, correlation_id="corr-1", **extra):
     """Deliver a gdpr.erasure.requested and return the emit mock."""
     event = MagicMock()
@@ -105,7 +116,7 @@ def _request(subject_type, subject_key, correlation_id="corr-1", **extra):
     }
     event.event_id = "evt-erasure"
     with patch("stapel_core.comm.emit") as emit:
-        MEDIA_OWNER.handle_erasure_requested(event)
+        deliver(event)
     return emit
 
 
@@ -329,7 +340,7 @@ class TestAccountSubject:
         event.payload = {"user_id": user.id, "correlation_id": "corr-42"}
 
         with patch("stapel_core.comm.emit") as emit:
-            MEDIA_OWNER.handle_user_deleted(event)
+            deliver(event, MEDIA_OWNER.handle_user_deleted)
 
         assert Image.objects.count() == 0
         args, _ = emit.call_args

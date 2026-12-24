@@ -13,6 +13,7 @@ from stapel_cdn.actions import handle_user_deletion_initiated
 from stapel_cdn.erasure import OWNER, SUBJECT_TYPES, erase
 from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced, _serialize_dates
 from stapel_cdn.models import File, Image, Video
+from stapel_cdn.tests.test_erasure import deliver
 from stapel_core.django.users.models import User
 
 #: The registration `apps.ready()` made — same terms, so this hands back
@@ -153,7 +154,7 @@ class TestHandleUserDeleted:
         _make_image(user, refs=[])
         event = MagicMock()
         event.payload = {'user_id': user.id}
-        MEDIA_OWNER.handle_user_deleted(event)
+        deliver(event, MEDIA_OWNER.handle_user_deleted)
         assert Image.objects.count() == 0
 
     def test_missing_user_id_logged(self, user):
@@ -161,7 +162,7 @@ class TestHandleUserDeleted:
         event = MagicMock()
         event.payload = {}
         event.event_id = 'evt-1'
-        MEDIA_OWNER.handle_user_deleted(event)
+        deliver(event, MEDIA_OWNER.handle_user_deleted)
         # Nothing deleted without a user_id
         assert Image.objects.count() == 1
 
@@ -177,7 +178,7 @@ class TestHandleUserDeletedConfirmation:
         event = MagicMock()
         event.payload = {'user_id': user.id, 'correlation_id': 'corr-42'}
         with patch('stapel_core.comm.emit') as m_emit:
-            MEDIA_OWNER.handle_user_deleted(event)
+            deliver(event, MEDIA_OWNER.handle_user_deleted)
         assert Image.objects.count() == 0
         m_emit.assert_called_once()
         args, kwargs = m_emit.call_args
@@ -203,7 +204,7 @@ class TestHandleUserDeletedConfirmation:
         event = MagicMock()
         event.payload = {'user_id': user.id}
         with patch('stapel_core.comm.emit') as m_emit:
-            MEDIA_OWNER.handle_user_deleted(event)
+            deliver(event, MEDIA_OWNER.handle_user_deleted)
         assert Image.objects.count() == 0
         m_emit.assert_not_called()
 
@@ -311,7 +312,7 @@ class TestErasureFailureIsNotAReceipt:
 
         with patch('stapel_core.comm.emit') as m_emit:
             with self._unlink_fails(), pytest.raises(Exception):
-                MEDIA_OWNER.handle_user_deleted(event)
+                deliver(event, MEDIA_OWNER.handle_user_deleted)
 
         m_emit.assert_not_called()
         assert Image.objects.count() == 1
