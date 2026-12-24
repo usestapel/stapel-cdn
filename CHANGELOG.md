@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.35.2] - 2026-12-24
 
 Patch. **Migrations `0013_location_strip_marks` and
 `0014_location_strip_queue_indexes`** (expand-only, see *Upgrade*). The command
@@ -115,8 +115,8 @@ the command with `--all` after such a change.
   one decoder process per stored file, up to 17 for an image with the default
   tiers: 3 to 4 seconds per image on a workstation, about 9 measured on a
   small host, clean or not, so 1000 images take one to 2.5 hours. A stored
-  document costs one read. Later
-  runs visit only what is new and unjudged, normally nothing.
+  document costs one read. Later runs visit only what is new and unjudged,
+  normally nothing.
 - **Dirty originals are replaced in place and the received bytes are not
   kept.** This now includes images stored as generic files. Run `--dry-run`
   first, take a backup if you need those bytes, or start with `--only images`.
@@ -143,6 +143,10 @@ the command with `--all` after such a change.
 - In a directory shared by several groups, a run stopped between the commit and
   the delete of a converted original leaves the previous file behind. Later runs
   do not remove it; delete it by hand.
+- On a volume that also treats different Unicode forms of a name as one file, a
+  row of another group that names a file in the same directory in another form
+  is not recognised by the check before a delete. Volumes that differ only in
+  letter case are covered.
 
 ### What a host has to do
 
