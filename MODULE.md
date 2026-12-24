@@ -69,7 +69,8 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   original with the sanitised one instead of reusing it (`stripping.bind_upload`).
   `manage.py cdn_strip_location_metadata` judges and repairs the NULL rows, their
   renditions, then marks them, so a second run has nothing to do. It deletes a file
-  only when no media row of any group points at it, and files that never had a row
+  only when no media row of any group points at it (names are compared as files, so
+  `IMG.JPG` and `IMG.jpg` on a case-insensitive volume are one), and files that never had a row
   (temporary ones, images with metadata) only in the group's own directory
   (`<type>/<hash>/`, protected and private forms included); a converted original never
   takes another file's name (the group fails instead). It is a **background or one-off deploy command, never a bootstrap step**: the

@@ -20,6 +20,7 @@ import logging
 import os
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from . import bounds
@@ -92,9 +93,25 @@ def unmark_group(model, file_hash: str, type: str | None = None) -> None:
     ).update(location_stripped_at=None)
 
 
-def names_in_use(names, *, besides=()) -> set:
-    """Those of ``names`` that any media row points at, whatever its model or
-    group; ``besides`` are rows (of one model) not to count.
+def same_file(storage, one: str, other: str) -> bool:
+    """Whether two stored names are one file. On a case-insensitive volume
+    ``IMG.JPG`` and ``IMG.jpg`` are, so names are not compared as strings
+    before a delete. A storage without local paths cannot be asked: there two
+    names that differ only in case count as one file, which at worst keeps a
+    file that could go."""
+    if one == other:
+        return True
+    try:
+        return os.path.samefile(storage.path(one), storage.path(other))
+    except FileNotFoundError:
+        return False
+    except (NotImplementedError, OSError):
+        return one.casefold() == other.casefold()
+
+
+def names_in_use(storage, names, *, besides=()) -> set:
+    """Those of ``names`` whose file any media row points at, whatever its
+    model or group; ``besides`` are rows (of one model) not to count.
 
     A stored name is usually ``<type>/<hash>/<file>``, but a host may have rows
     over paths of its own, several groups to a directory. ``original`` has no
@@ -103,10 +120,18 @@ def names_in_use(names, *, besides=()) -> set:
     from .models import Audio, File, Image, Video
 
     names, used = list(names), set()
-    for model in (Image, File, Video, Audio) if names else ():
-        rows = model.objects.filter(original__in=names)
+    if not names:
+        return used
+    spelled = Q()
+    for name in names:
+        spelled |= Q(original=name) | Q(original__iexact=name)
+    for model in (Image, File, Video, Audio):
         skip = [r.pk for r in besides if type(r) is model]
-        used.update(rows.exclude(pk__in=skip).values_list("original", flat=True))
+        for stored in model.objects.filter(spelled).exclude(pk__in=skip).values_list("original", flat=True):
+            used.update(
+                n for n in names
+                if n.casefold() == stored.casefold() and same_file(storage, n, stored)
+            )
     return used
 
 
@@ -117,18 +142,21 @@ def is_group_directory(directory: str, file_hash: str) -> bool:
 
 
 def unlink_unused(model, key: dict, storage, paths) -> None:
-    """Delete those of ``paths`` that no media row points at, deciding under
-    the lock of the group ``key``."""
+    """Delete those of ``paths`` that no media row points at under any
+    spelling (:func:`same_file`), deciding under the lock of the group ``key``."""
     from .ownership import lock_sibling_group
 
     named = {os.path.relpath(p, storage.location).replace(os.sep, "/"): p for p in paths}
     if not named:
         return
     with transaction.atomic():
-        lock_sibling_group(model, key["file_hash"], key.get("type"))
-        used = names_in_use(named)
+        rows = lock_sibling_group(model, key["file_hash"], key.get("type"))
+        own = {r.original.name for r in rows if r.original.name}
+        used = names_in_use(storage, named)
         for name, path in named.items():
-            if name not in used and os.path.exists(path):
+            if name in used or any(same_file(storage, name, n) for n in own):
+                continue
+            if os.path.exists(path):
                 os.unlink(path)
 
 
@@ -158,8 +186,9 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
 
     Must run inside a transaction that holds the group lock. Returns the new
     stored name and whether this call created that file; when the name changed
-    the old file is still there, and removing it is up to the caller, after
-    the commit. Raises ``OriginalNameTaken``, with nothing written, when the
+    the old file is still there (unless both names are one file, see
+    :func:`same_file`), and removing it with :func:`unlink_unused` is up to the
+    caller, after the commit. Raises ``OriginalNameTaken``, with nothing written, when the
     new name is another group's file or, in a shared directory, any other file.
     """
     from .models import Image
@@ -168,7 +197,7 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
     storage = group[0].original.storage
     new_name = os.path.splitext(name)[0] + clean.extension
     rows = [r for r in group if r.original.name in (name, new_name)]
-    if new_name != name and _is_taken(group, storage, new_name, clean.data):
+    if new_name != name and _is_taken(group, storage, new_name, name, clean.data):
         raise OriginalNameTaken()
     created = new_name != name and not storage.exists(new_name)
     try:
@@ -203,12 +232,14 @@ def replace_original(group: list, name: str, clean) -> tuple[str, bool]:
     return new_name, created
 
 
-def _is_taken(group: list, storage, name: str, data: bytes) -> bool:
-    if names_in_use([name], besides=group):
+def _is_taken(group: list, storage, name: str, replaced: str, data: bytes) -> bool:
+    if same_file(storage, name, replaced):
+        return False  # the original itself, spelled differently
+    if names_in_use(storage, [name], besides=group):
         return True
     if (
         not storage.exists(name)
-        or name in {r.original.name for r in group}
+        or any(same_file(storage, name, r.original.name) for r in group if r.original.name)
         or is_group_directory(os.path.dirname(name), group[0].file_hash)
     ):
         return False
@@ -301,6 +332,7 @@ __all__ = [
     "names_in_use",
     "needs_strip",
     "replace_original",
+    "same_file",
     "stored_filename",
     "stored_mime",
     "unlink_unused",

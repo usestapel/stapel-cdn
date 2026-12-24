@@ -21,7 +21,9 @@ not judged yet, and it is a background command, not a bootstrap step.
   are all work for the next run; and a re-encoded original is inspected before
   it replaces anything.
 - **The command deletes only what is the group's.** Before any delete it checks
-  that no media row of any group points at the file. Temporary files and images
+  that no media row of any group points at the file, under any spelling: on a
+  case-insensitive volume an original stored as `IMG.JPG` and rewritten as
+  `IMG.jpg` is one file, which 0.35.1 deleted for images. Temporary files and images
   with metadata that no row points at are deleted only in the group's own
   directory (`<type>/<hash>/` and its protected and private forms); in any
   other directory they are left alone. A converted original (`x.heic` to
@@ -138,6 +140,9 @@ the command with `--all` after such a change.
 - **`remaining` may not reach 0 by itself.** A stored image that cannot be
   decoded, one whose converted name is taken, and a row whose file is missing
   stay in it until the file is repaired or the row is deleted.
+- In a directory shared by several groups, a run stopped between the commit and
+  the delete of a converted original leaves the previous file behind. Later runs
+  do not remove it; delete it by hand.
 
 ### What a host has to do
 
@@ -149,7 +154,9 @@ the command with `--all` after such a change.
    or holds only groups that fail or are skipped every time, for example
    `manage.py cdn_strip_location_metadata --time-budget 1500 --fail-on-error`
    every 30 minutes. It needs the media volume and libvips. A group that keeps
-   failing is retried after all others and stays in `remaining`.
+   failing is retried after those never tried and stays in `remaining`; with
+   `--all --limit` at short intervals it can come up again before groups visited
+   within the last hour.
 5. If a script parses the output, read the `summary:` line.
 
 ## [0.35.1] - 2026-12-23

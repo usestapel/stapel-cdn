@@ -485,17 +485,22 @@ class Command(BaseCommand):
         """Files in the group's own directories that no row and no rendition
         accounts for. A directory other groups may share is not looked at."""
         from stapel_cdn.geostrip import LocationStripRefused, LocationStripUnavailable, metadata_fields
-        from stapel_cdn.stripping import TEMP_SUFFIX, is_group_directory, names_in_use
+        from stapel_cdn.stripping import TEMP_SUFFIX, is_group_directory, names_in_use, same_file
 
         storage = rows[0].original.storage
-        known = {storage.path(r.original.name) for r in rows if r.original.name}
-        known.update(self._variant_paths(rows[0]))
+        originals = {r.original.name for r in rows if r.original.name}
+        renditions = set(self._variant_paths(rows[0]))
         for directory in sorted({os.path.dirname(storage.path(r.original.name)) for r in rows if r.original.name}):
             if not is_group_directory(directory, rows[0].file_hash) or not os.path.isdir(directory):
                 continue
             for entry in sorted(os.listdir(directory)):
                 path = os.path.join(directory, entry)
-                if path in known or not os.path.isfile(path):
+                name = os.path.relpath(path, storage.location).replace(os.sep, "/")
+                if (
+                    path in renditions
+                    or not os.path.isfile(path)
+                    or any(same_file(storage, name, original) for original in originals)
+                ):
                     continue
                 if entry.endswith(TEMP_SUFFIX):
                     plan.leftovers.append(path)
@@ -509,8 +514,7 @@ class Command(BaseCommand):
                             f"  unreferenced file next to {rows[0].file_hash[:12]} cannot be decoded; left alone"
                         )
                         continue
-                    name = os.path.relpath(path, storage.location).replace(os.sep, "/")
-                    if dirty and not names_in_use([name]):
+                    if dirty and not names_in_use(storage, [name]):
                         plan.leftovers.append(path)
                         plan.leftover_metadata = True
 
@@ -672,8 +676,12 @@ class Command(BaseCommand):
     @staticmethod
     def _renditions(rows):
         """The group's rendition files; never a stored original, whatever its name."""
-        originals = {r.original.storage.path(r.original.name) for r in rows if r.original.name}
-        return [p for p in Command._variant_paths(rows[0]) if p not in originals]
+        originals = {r.original.path for r in rows if r.original.name}
+        originals = [p for p in originals if os.path.exists(p)]
+        return [
+            p for p in Command._variant_paths(rows[0])
+            if not any(p == o or os.path.samefile(p, o) for o in originals)
+        ]
 
     @staticmethod
     def _variant_paths(image):

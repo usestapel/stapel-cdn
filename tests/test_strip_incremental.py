@@ -27,6 +27,7 @@ from stapel_cdn.geostrip import metadata_fields
 from stapel_cdn.management.commands.cdn_strip_location_metadata import CLAIM_SECONDS, Command
 from stapel_cdn.models import File, Image
 from stapel_cdn.services import ImageProcessingService
+from stapel_cdn.storage import OverwriteStorage
 from stapel_cdn.tests.test_strip_location import (  # noqa: F401 -- fixture
     _exif,
     _legacy,
@@ -915,3 +916,110 @@ class TestSharedDirectories:
         )])
         assert counts("--only", "images")["stripped"] == 1
         assert os.path.exists(image.original.storage.path("legacy/a.heic"))
+
+
+@pytest.fixture(params=["folding storage", "native"])
+def case_insensitive(request, tmp_path):
+    """``IMG.JPG`` and ``IMG.jpg`` are one file: on the volume itself where it
+    is so, and everywhere through a storage that folds the case of file names."""
+    if request.param == "native":
+        (tmp_path / "Case").touch()
+        if not (tmp_path / "cASE").exists():
+            pytest.skip("this volume is case-sensitive")
+        yield
+        return
+    real = OverwriteStorage.path
+
+    def folded(self, name):
+        directory, base = os.path.split(real(self, name))
+        return os.path.join(directory, base.lower())
+
+    with patch.object(OverwriteStorage, "path", folded):
+        yield
+
+
+@pytest.mark.usefixtures("case_insensitive")
+class TestCaseInsensitiveVolumes:
+    def _stored_as(self, row, name="IMG.JPG"):
+        """The row's spelling, which the folding storage lowers on a save."""
+        name = f"{os.path.dirname(row.original.name)}/{name}"
+        type(row).objects.filter(pk=row.pk).update(original=name)
+        row.refresh_from_db()
+        assert os.path.exists(row.original.path)
+        return row
+
+    def _check(self, row, name="IMG.jpg"):
+        row.refresh_from_db()
+        assert os.path.basename(row.original.name) == name
+        assert os.path.exists(row.original.path)
+        assert_no_location(content(row))
+
+    def test_the_command_on_a_file(self):
+        row = self._stored_as(legacy_file(jpeg_with_gps(**SMALL), "IMG.JPG"))
+        result = counts()
+        assert (result["stripped"], result["failed"], result["remaining"]) == (1, 0, 0)
+        self._check(row)
+
+    def test_the_command_on_an_image(self, settings):
+        image = self._stored_as(legacy(settings, jpeg_with_gps(**SMALL), "IMG.JPG"))
+        result = counts()
+        assert (result["stripped"], result["failed"], result["remaining"]) == (1, 0, 0)
+        self._check(image)
+        assert counts("--all")["clean"] == 1
+        self._check(image)
+
+    @pytest.mark.parametrize("model", [Image, File])
+    def test_an_upload_of_the_same_bytes(self, settings, model, django_capture_on_commit_callbacks):
+        data = jpeg_with_gps(**SMALL)
+        row = legacy(settings, data, "IMG.JPG") if model is Image else legacy_file(data, "IMG.JPG")
+        self._stored_as(row)
+        model.objects.filter(pk=row.pk).update(uploaded_by=user())
+        with django_capture_on_commit_callbacks(execute=True):
+            response = (
+                post("upload/avatar/", data, "IMG.JPG") if model is Image
+                else post("upload/file/", data, "scan.pdf", "application/pdf")
+            )
+        assert response.status_code == 200
+        self._check(row)
+
+    def test_in_a_shared_directory_the_name_is_free(self):
+        row = legacy_file(jpeg_with_gps(**SMALL), "x.jpg")
+        move(row, "legacy/IMG.JPG")
+        result = counts()
+        assert (result["stripped"], result["failed"]) == (1, 0)
+        self._check(row)
+
+    def test_a_failure_after_the_write_keeps_the_file(self):
+        """The rows go back to the old spelling, which is the file just written."""
+        row = self._stored_as(legacy_file(jpeg_with_gps(**SMALL), "IMG.JPG"))
+        real = stripping.replace_original
+
+        def failing(*args):
+            real(*args)
+            raise OSError(5, "x")
+
+        with patch("stapel_cdn.stripping.replace_original", failing):
+            assert counts()["failed"] == 1
+        self._check(row, "IMG.JPG")
+        assert counts()["failed"] == 0
+        self._check(row, "IMG.JPG")
+
+    def test_another_rows_spelling_protects_a_file(self):
+        """Same directory, another group, another spelling."""
+        image = _make(jpeg_with_gps(**SMALL), "p.jpg")
+        guest = legacy_file(jpeg_with_gps(size=(40, 30)), "g.jpg")
+        directory = f"{image.type}/{image.file_hash}"
+        move(guest, f"{directory}/g.jpg")
+        File.objects.filter(pk=guest.pk).update(original=f"{directory}/G.JPG")
+        Image.objects.update(location_stripped_at=None)
+        assert counts("--only", "images")["failed"] == 0
+        guest.refresh_from_db()
+        assert os.path.exists(guest.original.path)
+
+
+def test_same_file_without_local_paths():
+    from django.core.files.storage import Storage
+
+    storage = Storage()  # path() raises NotImplementedError
+    assert stripping.same_file(storage, "a/IMG.JPG", "a/IMG.jpg")
+    assert not stripping.same_file(storage, "a/IMG.JPG", "a/IMG2.jpg")
