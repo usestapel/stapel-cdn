@@ -95,10 +95,11 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
 
     eligible = released_q(now)
     report = _run(
-        # Left behind by a deletion that failed after an erasure: no grace.
-        [(lambda model: marked_rows(model).filter(refs=[]), Q(refs=[])),
-         (lambda model: model.objects.filter(eligible).exclude(pk__in=marked_rows(model).values("pk")),
-          eligible)],
+        # Interrupted deletions, then what an erasure left unreferenced: no grace.
+        [(lambda model: model.objects.filter(deleting_since__isnull=False), Q(refs=[])),
+         (lambda model: marked_rows(model).filter(refs=[], deleting_since__isnull=True), Q(refs=[])),
+         (lambda model: model.objects.filter(eligible, deleting_since__isnull=True)
+          .exclude(pk__in=marked_rows(model).values("pk")), eligible)],
         dry_run=dry_run, limit=limit, time_budget=time_budget,
     )
     if report.candidates:
@@ -136,6 +137,15 @@ def claims_recorded_since():
     )
 
 
+def looks_never_claimed(row) -> bool:
+    """Nothing held ``row`` as far as its stamps show: neither ``released_at``
+    nor a clock restarted after the upload."""
+    if row.refs or row.released_at is not None:
+        return False
+    clock = row.unreferenced_since
+    return clock is None or clock <= row.created_at + UPLOAD_SKEW
+
+
 def released_before_upgrade_q(since, now=None) -> Q:
     cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("RELEASED_TTL_HOURS"))
     return Q(
@@ -151,8 +161,9 @@ def find_released_before_upgrade(*, since=None, now=None):
 
     ``released``: the clock was restarted after the upload. In this library only
     a release does that, but a host that sets ``created_at`` back (an import with
-    original dates) makes an untouched upload look the same. ``undecided``: unreferenced, and nothing shows it ever was
-    referenced; these are never deleted by the audit.
+    original dates) makes an untouched upload look the same. ``undecided``:
+    unreferenced, and nothing shows it ever was referenced; these are never
+    deleted by the audit.
     """
     from .erasure import media_models
 
@@ -242,6 +253,7 @@ __all__ = [
     "collect_released",
     "collect_released_before_upgrade",
     "find_released_before_upgrade",
+    "looks_never_claimed",
     "released_q",
     "ttl_hours",
 ]

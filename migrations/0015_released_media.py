@@ -1,9 +1,9 @@
-"""``released_at`` on the four media tables, and the tables of an erasure
+"""``released_at`` and ``deleting_since`` on the four media tables, and the tables of an erasure
 that waits for a commit or for a reference to be released (``stapel_cdn.marks``).
 
 Expand-only and safe for a rolling deploy: nullable columns without a default,
 so an INSERT from the previous release omits them and gets NULL ("held, or
-never claimed", which the collector does not touch). On PostgreSQL no table is
+never claimed" and "not being deleted"). On PostgreSQL no table is
 rewritten; the migration takes ``ACCESS EXCLUSIVE`` on the four tables for a
 catalogue change (milliseconds), but it queues behind any transaction already
 using them, and everything else queues behind it. Run it with a
@@ -121,6 +121,46 @@ class Migration(migrations.Migration):
                 blank=True,
                 editable=False,
                 help_text="When the last reference was released; null = held, or never claimed",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="audio",
+            name="deleting_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When the deletion of this object started; a later run finishes it",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="file",
+            name="deleting_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When the deletion of this object started; a later run finishes it",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="image",
+            name="deleting_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When the deletion of this object started; a later run finishes it",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="video",
+            name="deleting_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When the deletion of this object started; a later run finishes it",
                 null=True,
             ),
         ),

@@ -122,7 +122,7 @@ def disown(row, subject: str, counts: dict) -> None:
         row = next((r for r in group if r.pk == row.pk), None)
         if row is None:
             return
-        others = [r for r in group if r.pk != row.pk]
+        others = [r for r in group if r.pk != row.pk and r.deleting_since is None]
         marks.mark(row, subject)
         if row.refs and not others:
             row.uploaded_by = None
@@ -380,66 +380,101 @@ def _resolve_ref(ref: str):
 def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     """Delete one row, unlinking its blob when nothing else holds those bytes.
 
+    Two transactions. The first commits ``deleting_since``, from where on no
+    claim and no upload uses the row; the second deletes files and row. If it
+    fails anywhere, its commit included, the row is left in that state and any
+    later call finishes it; a file already gone is no error.
+
     Same fail-closed rule as the account path: a blob that cannot be unlinked
     keeps its row, because the row is the only record of where the file is —
     deleting it would turn a failed erasure into personal data nobody can
     ever find again.
 
-    The whole decision runs under the sibling-group lock
-    (``ownership.lock_sibling_group``): an upload of the same bytes cannot
-    land between "no sibling holds this blob" and the unlink. ``recheck`` is a
-    ``Q`` the row must STILL satisfy once the lock is held (the sweep passes
-    "zero refs and past the cutoff"); a row that was claimed or removed in the
-    meantime is left alone and ``False`` is returned.
+    Both take the sibling-group lock (``ownership.lock_sibling_group``): an
+    upload of the same bytes cannot land between "no sibling holds this blob"
+    and the unlink. ``recheck`` is a ``Q`` the row must STILL satisfy when the
+    deletion starts (the sweep passes "zero refs and past the cutoff"); a row
+    that was claimed or removed in the meantime is left alone and ``False`` is
+    returned.
 
-    The transaction is this function's own and touches the files last, so
-    nothing but the commit itself can fail once a file is gone. **Inside a
-    caller's transaction it therefore does nothing yet**: it returns ``False``
-    and runs, and counts, after that transaction has committed.
+    **Inside a caller's transaction nothing happens yet**: a rollback would
+    undo the state and not the unlink. It returns ``False`` and runs, and
+    counts, after that transaction has committed.
     """
-    import copy
-
     from django.db import transaction
+    from django.utils import timezone
 
-    from .ownership import lock_sibling_group, shared_binary_exists
-    from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
-    from .stripping import names_around, same_file
+    from .ownership import lock_sibling_group
 
     model, pk = type(row), row.pk
     if in_callers_transaction():
         transaction.on_commit(lambda: _destroy_after_commit(model, pk, recheck, counts))
         return False
+    group = (model, row.file_hash, getattr(row, "type", None))
+    rows = model.objects.filter(pk=pk)
     with transaction.atomic():
-        lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
-        rows = model.objects.filter(pk=pk)
-        row = (rows if recheck is None else rows.filter(recheck)).first()
+        lock_sibling_group(*group)
+        row = rows.first()
         if row is None:
             return False
-        last = not shared_binary_exists(row)
-        # Rows over the same bytes share the directory, not always the file:
-        # each upload is stored under the name its client sent. And a host may
-        # have rows of its own over paths in it.
-        others = names_around(row, derived_dirs(row) if last else [], strays)
-        storage, name = row.original.storage, row.original.name
-        own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
-        copy.copy(row).delete()  # a copy: the instance loses its pk
-        renditions = 0
-        try:
-            if last:
-                # Every derived file goes with the original: thumbnails, preview
-                # branches, clean copies, the poster (stapel_cdn.renditions).
-                # Before it, so that a failure here leaves a row that serves.
-                renditions = remove_derived(row, keep={*others, name} if own_file else others)
-            if own_file:
-                _unlink(row, storage, name)
-                if last:
-                    remove_derived(row, keep=others)  # its directory
-        except RenditionRemovalFailed as exc:
-            raise _incomplete(row, "still has derived files on disk") from exc
-    counts["objects_removed"] += 1
-    counts["renditions_removed"] += renditions
-    counts["blobs_unlinked"] += int(last and own_file)
+        if row.deleting_since is None:
+            if recheck is not None and not rows.filter(recheck).exists():
+                return False
+            rows.update(deleting_since=timezone.now())
+    with transaction.atomic():
+        lock_sibling_group(*group)
+        row = rows.first()
+        if row is None:
+            return False  # another run finished it
+        if row.refs and recheck is not None:
+            # Only a process of the previous release, which does not know the
+            # state, can have claimed it.
+            rows.update(deleting_since=None)
+            return False
+        done = finish_deletion(row, strays)
+    for key, value in done.items():
+        counts[key] += value
     return True
+
+
+def finish_deletion(row, strays=None) -> dict:
+    """Delete the files and the row of an object whose ``deleting_since`` is
+    committed; the counts. The caller holds the group's lock, in a transaction.
+
+    That transaction may be anybody's: rolled back, it leaves a row in the
+    state it had, which is the one that may be without files.
+    """
+    import copy
+
+    from .ownership import shared_binary_exists
+    from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
+    from .stripping import names_around, same_file
+
+    last = not shared_binary_exists(row)
+    # Rows over the same bytes share the directory, not always the file:
+    # each upload is stored under the name its client sent. And a host may
+    # have rows of its own over paths in it.
+    others = names_around(row, derived_dirs(row) if last else [], strays)
+    storage, name = row.original.storage, row.original.name
+    own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
+    copy.copy(row).delete()  # a copy: the instance loses its pk
+    renditions = 0
+    try:
+        if last:
+            # Every derived file goes with the original: thumbnails, preview
+            # branches, clean copies, the poster (stapel_cdn.renditions).
+            renditions = remove_derived(row, keep={*others, name} if own_file else others)
+        if own_file:
+            _unlink(row, storage, name)
+            if last:
+                remove_derived(row, keep=others)  # its directory
+    except RenditionRemovalFailed as exc:
+        raise _incomplete(row, "still has derived files on disk") from exc
+    return {
+        "objects_removed": 1,
+        "renditions_removed": renditions,
+        "blobs_unlinked": int(last and own_file),
+    }
 
 
 def _destroy_after_commit(model, pk, recheck, counts) -> None:
@@ -487,6 +522,7 @@ __all__ = [
     "erase_account",
     "erase_entity",
     "erase_file",
+    "finish_deletion",
     "in_callers_transaction",
     "rows_of_entity",
     "rows_of_ref",

@@ -31,10 +31,13 @@ Media that nothing ever claimed is not touched by any of this.
   last file goes), and in process
   `CDNGDPRProvider.delete` raises `MediaStillReferenced`, a subclass of
   `MediaErasureIncomplete`, naming the holders.
-- **No file is deleted inside a transaction that can still roll back.** Core
+- **No file is deleted inside a transaction whose rollback could bring back a row in
+  use.** Core
   runs an erasure in a transaction of its own; when that was rolled back (a
   deadlock, a file that could not be deleted) the row came back and its file
-  did not. Files now go after the commit, and the receipt after the files.
+  did not. Files now go after the commit, and the receipt after the files. A
+  deletion first commits `deleting_since` on the row, and from there on no claim
+  and no upload uses it.
 - **A claim that lands while a recording or a workspace is erased is kept**, and
   so is its file. The references were edited on a row read without a lock.
 - **`user.merged` keeps a file nothing ever claimed out of the collection** when
@@ -77,7 +80,7 @@ Media that nothing ever claimed is not touched by any of this.
 
 - `released_at` on the four media models: when the last reference was released;
   NULL while something holds the object and on one nothing ever claimed. Not in
-  any API answer.
+  any API answer. `deleting_since`, likewise: the deletion has started.
 - `collection.collect_released`, the task of that name,
   `tasks.get_cdn_collect_beat_schedule()`, `manage.py cdn_collect_released`.
 - `manage.py cdn_audit_orphans`: files released before this version. Dry run
@@ -96,14 +99,18 @@ Media that nothing ever claimed is not touched by any of this.
 1. **MANDATORY, before anything below deletes: run `manage.py cdn_claims_sync`
    (the full scan) in every service that holds media.** A file in use whose claim
    was lost looks released, and the steps below delete released files. Go on
-   only when a second run reports `added: 0` everywhere.
+   only when a second run reports `added: 0` everywhere. **`unmeasured` is not
+   `added: 0`**: the command prints it where the service cannot reach the
+   `cdn.refs_sync` Function, and then nothing was checked. Do not schedule the
+   collection, and do not run step 5, until every service reports a measured
+   result.
 2. **Migrate before the new code runs.** Both migrations are expand-only and the
    previous version works on the new schema. `0015` adds nullable columns
    without a default and three tables (no rewrite; `ACCESS EXCLUSIVE` for the
    catalogue change, so set a `lock_timeout` on a busy database). `0016` builds
    four partial indexes, `CONCURRENTLY` on PostgreSQL, and can be rerun after an
    interruption. With 300,000 images and 300,000 files on a local PostgreSQL:
-   0.1 s and 0.2 s. To go back, deploy the old code first; the migrations may
+   0.1 s each. To go back, deploy the old code first; the migrations may
    stay.
 3. **Schedule the collection, and only it**: add `**get_cdn_collect_beat_schedule()`
    to your `CELERY_BEAT_SCHEDULE`, or run `manage.py cdn_collect_released` from
@@ -155,9 +162,24 @@ Media that nothing ever claimed is not touched by any of this.
 - A user deleted directly (admin, `user.delete()`) is not an erasure: private
   fields are cleared, the files stay until released and collected. Deleting a
   media row in the admin still leaves its files.
-- Files are deleted last, right before the commit of their row's deletion. If
-  that commit itself is lost (the connection breaks), the row stays without its
-  file until the next run; nothing references such a row.
+- A deletion that is interrupted (the connection breaks, a file cannot be
+  removed) leaves its row with `deleting_since` set, possibly without files. The
+  next `collect_released`, `sweep_unclaimed` or erasure finishes it. Until then
+  the object counts as gone: a claim answers "not found" and the same bytes
+  uploaded again are stored anew. A process still running the previous version
+  does not know the state and can claim such a row.
+- **If the row of `cdn_erasure_salt` is lost while an erasure is open**, no erasure
+  is answered any more (`ErasureSaltMissing`), because its files could not be
+  found again. Restore that row (id 1) from a backup. Without a backup: open
+  erasures still complete when their files are released, so have the holders in
+  `ErasedUpload` (`kind`, `object_id`) release them. Marks on files kept by an
+  `ERASURE_RETAINED_REFS` holder do not go that way; delete those `ErasedUpload`
+  rows by hand. When it and `PendingErasure` are both empty, a new salt is
+  created and the refused erasures can be asked for again.
+- When `user.merged` folds two uploads of the same bytes and nothing ever claimed
+  one of them, the row that stays may be left without a clock
+  (`unreferenced_since` NULL). No job deletes it, the sweep included, until
+  something claims it and lets go.
 - When `user.merged` folds two rows over the same bytes, a file the guest had
   under another name stays on disk without a row.
 - While an erasure is open, `PendingErasure` holds the account id next to its

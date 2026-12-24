@@ -50,17 +50,45 @@ def kind_of(model) -> str:
     return model._meta.model_name
 
 
+class ErasureSaltMissing(RuntimeError):
+    """The salt row is gone while erasures are open.
+
+    Under a new salt their marks would not be found and an erasure would be
+    reported done over files that are still there, so none is created.
+    """
+
+
+def _salt() -> str:
+    """The stored salt; created only while nothing was named under one."""
+    import secrets
+
+    from .models import ErasedUpload, ErasureSalt, PendingErasure
+
+    stored = ErasureSalt.objects.filter(pk=1)
+    row = stored.first()
+    if row is None and (ErasedUpload.objects.exists() or PendingErasure.objects.exists()):
+        row = stored.first()  # another process may just have created both
+        if row is None:
+            raise ErasureSaltMissing(
+                "cdn_erasure_salt is empty but cdn_erased_upload or cdn_pending_erasure is "
+                "not: open erasures cannot be found again. No erasure is answered until the "
+                "salt row (id 1) is restored from a backup; see Known limits in CHANGELOG 0.36.0."
+            )
+    if row is None:
+        row, _ = ErasureSalt.objects.get_or_create(
+            pk=1, defaults={"salt": secrets.token_hex(32)}
+        )
+    return row.salt
+
+
 def subject_name(subject_type: str, subject_key) -> str:
     """The stored name of one subject: HMAC-SHA256 under the stored salt."""
     import hashlib
     import hmac
-    import secrets
 
-    from .models import ErasureSalt
-
-    row, _ = ErasureSalt.objects.get_or_create(pk=1, defaults={"salt": secrets.token_hex(32)})
+    salt = _salt()
     text = f"{subject_type}:{normalised_key(subject_type, subject_key)}"
-    return hmac.new(row.salt.encode(), text.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(salt.encode(), text.encode(), hashlib.sha256).hexdigest()
 
 
 def normalised_key(subject_type: str, subject_key) -> str:
@@ -390,6 +418,7 @@ def settle(subject: str) -> int:
 
 
 __all__ = [
+    "ErasureSaltMissing",
     "SUBJECT_ACCOUNT",
     "account_pseudonym",
     "as_entries",

@@ -370,6 +370,14 @@ class Image(models.Model):
         editable=False,
         help_text="When the last reference was released; null = held, or never claimed",
     )
+    # Committed before the first file goes (``erasure._destroy``), never undone.
+    # The files may already be gone, so nothing may claim or reuse such a row.
+    deleting_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the deletion of this object started; a later run finishes it",
+    )
 
     class Meta:
         db_table = "cdn_image"
@@ -812,6 +820,14 @@ class Video(models.Model):
         editable=False,
         help_text="When the last reference was released; null = held, or never claimed",
     )
+    # Committed before the first file goes (``erasure._destroy``), never undone.
+    # The files may already be gone, so nothing may claim or reuse such a row.
+    deleting_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the deletion of this object started; a later run finishes it",
+    )
 
     class Meta:
         db_table = "cdn_video"
@@ -1004,6 +1020,14 @@ class File(models.Model):
         blank=True,
         editable=False,
         help_text="When the last reference was released; null = held, or never claimed",
+    )
+    # Committed before the first file goes (``erasure._destroy``), never undone.
+    # The files may already be gone, so nothing may claim or reuse such a row.
+    deleting_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the deletion of this object started; a later run finishes it",
     )
 
     class Meta:
@@ -1226,6 +1250,14 @@ class Audio(models.Model):
         blank=True,
         editable=False,
         help_text="When the last reference was released; null = held, or never claimed",
+    )
+    # Committed before the first file goes (``erasure._destroy``), never undone.
+    # The files may already be gone, so nothing may claim or reuse such a row.
+    deleting_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the deletion of this object started; a later run finishes it",
     )
 
     class Meta:

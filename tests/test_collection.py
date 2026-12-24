@@ -419,3 +419,65 @@ class TestAudit:
         for bad in ("yesterday", "2026-13-45T00:00:00"):
             with pytest.raises(CommandError, match="ISO-8601"):
                 call_command("cdn_audit_orphans", "--claims-since", bad)
+
+
+class TestAnInterruptedDeletion:
+    """The files went and the commit of the row's deletion was lost."""
+
+    def _interrupted(self, **fields):
+        from stapel_cdn import erasure
+
+        real = erasure._unlink
+
+        def then_lost(*args):
+            real(*args)
+            raise OSError("connection lost")
+
+        row = released(**fields)
+        with patch("stapel_cdn.erasure._unlink", then_lost), pytest.raises(OSError):
+            collection.collect_released()
+        row.refresh_from_db()
+        assert not os.path.exists(row.original.path)
+        return row
+
+    def test_a_claim_does_not_land_on_it(self):
+        from stapel_cdn.services import apply_ref_sync
+
+        row = self._interrupted()
+        ref = f"file/{HASH}"
+        assert apply_ref_sync("chat", "message", "1", [], [ref])["errors"] == [ref]
+        other = store(owner=user("other"), name="other.pdf")
+        assert apply_ref_sync("chat", "message", "1", [], [ref])["added"] == 1
+        other.refresh_from_db()
+        assert other.refs == ["chat/message/1"]
+        row.refresh_from_db()
+        assert row.refs == []
+
+    def test_the_same_bytes_uploaded_again_are_stored(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from stapel_cdn.ownership import create_media, still_there
+
+        owner = user("again")
+        row = self._interrupted(owner=owner)
+        assert still_there(row) is None
+        new = create_media(
+            File, original=SimpleUploadedFile("again.pdf", b"bytes"), file_hash=HASH,
+            uploaded_by=owner, original_filename="again.pdf",
+        )
+        assert not File.objects.filter(pk=row.pk).exists()
+        assert new.deleting_since is None and os.path.exists(new.original.path)
+
+    @pytest.mark.parametrize("job", ["collect", "sweep", "erasure"])
+    def test_a_later_run_finishes_it(self, job, media_root):
+        from stapel_cdn.gdpr import CDNGDPRProvider
+        from stapel_cdn.services import sweep_unclaimed
+
+        owner = user("later")
+        self._interrupted(owner=owner)
+        run = {
+            "collect": collection.collect_released, "sweep": sweep_unclaimed,
+            "erasure": lambda: CDNGDPRProvider().delete(owner.pk),
+        }[job]
+        assert run()["objects_removed"] == 1
+        assert not File.objects.exists() and files_under(media_root) == []

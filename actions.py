@@ -100,28 +100,32 @@ def _fold_refs(keeper, duplicate) -> None:
     The two rows are one blob under two owners, so the references the guest
     accumulated name content the survivor is about to own; dropping them
     would make the object look unreferenced and eligible for the next purge.
-    And a duplicate nothing ever claimed may be in use by a holder that sends no
-    claims, so a keeper that was released becomes "never claimed" as well:
-    ``collect_released`` must not take it.
+    When nothing ever claimed one of them, it may be in use by a holder that
+    sends no claims, so the row that stays must not look released to anybody:
+    not to ``collect_released`` (``released_at``), nor to the audit, which takes
+    a clock later than ``created_at`` for a release. The later clock is kept
+    where that is no contradiction; otherwise there is none, and the object
+    stays until something claims it and lets go.
     """
+    from .collection import looks_never_claimed
+
     kept = keeper.refs if isinstance(keeper.refs, list) else []
     theirs = duplicate.refs if isinstance(duplicate.refs, list) else []
     extra = [ref for ref in theirs if ref not in kept]
-    fields = []
+    before = (keeper.unreferenced_since, keeper.released_at)
     if extra:
         keeper.refs = kept + extra
         keeper.unreferenced_since = keeper.released_at = None
-        fields = ["refs", "unreferenced_since", "released_at"]
     elif not kept:
-        if duplicate.released_at is None and keeper.released_at is not None:
+        never_claimed = looks_never_claimed(keeper) or looks_never_claimed(duplicate)
+        clocks = (keeper.unreferenced_since, duplicate.unreferenced_since)
+        keeper.unreferenced_since = max(clocks) if all(clocks) else None
+        if never_claimed or duplicate.released_at is None:
             keeper.released_at = None
-            fields = ["released_at"]
-        stamps = [t for t in (keeper.unreferenced_since, duplicate.unreferenced_since) if t]
-        if stamps and max(stamps) != keeper.unreferenced_since:
-            keeper.unreferenced_since = max(stamps)
-            fields.append("unreferenced_since")
-    if fields:
-        keeper.save(update_fields=[*fields, "updated_at"])
+        if never_claimed and not looks_never_claimed(keeper):
+            keeper.unreferenced_since = None
+    if extra or before != (keeper.unreferenced_since, keeper.released_at):
+        keeper.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
 
 
 def _carry_media(model, from_user_id, into_user_id) -> tuple:
@@ -135,6 +139,7 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
     duplicate row is dropped. The blob is never unlinked — the survivor's row
     still points at the same ``<type>/<hash>/`` path.
     """
+    from .erasure import finish_deletion
     from .ownership import lock_sibling_group
 
     folded = 0
@@ -155,6 +160,11 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
                 row = next((r for r in group if r.pk == row.pk), None)
                 keeper = next((r for r in group if str(r.uploaded_by_id) == str(into_user_id)), None)
                 if row is None or keeper is None:  # deleted since they were read
+                    continue
+                ending = [r for r in (keeper, row) if r.deleting_since and not r.refs]
+                for interrupted in ending:  # finished here, not folded: its files may be gone
+                    finish_deletion(interrupted)
+                if ending:
                     continue
                 _fold_refs(keeper, row)
                 row.delete()

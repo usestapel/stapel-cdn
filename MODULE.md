@@ -606,8 +606,11 @@ overridable listing seam.
 | ... and its last reference is released | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
 
 **No file is deleted inside a caller's transaction**: a rollback would bring the row
-back without it. `erasure._destroy` deletes the row and then the files in a
-transaction of its own, and puts itself off to the caller's commit when there is one.
+back without it. `erasure._destroy` commits `deleting_since` first and deletes files
+and row in a second transaction; when there is a caller's transaction, it puts itself
+off to that one's commit. A row with `deleting_since` may be without files: claims,
+dedup and merges avoid it, and the next collection, sweep or erasure finishes it.
+**A query of your own that picks a row to reuse has to exclude it.**
 Core's comm handler is such a caller, so `erase` returns `None` there and
 `marks.note_open_request`, the next subscriber of the same event, sends the receipt.
 
@@ -623,7 +626,8 @@ is stuck after the orchestrator's last attempt, and after the release somebody h
 run `gdpr_stuck_erasures --redrive <id>`.
 
 Marks and open requests name the subject by HMAC-SHA256 under a random salt stored in
-the database (`ErasureSalt`), so rotating `SECRET_KEY` loses none. An open
+the database (`ErasureSalt`), so rotating `SECRET_KEY` loses none. A lost salt is not
+replaced while marks or requests exist: `marks.ErasureSaltMissing`. An open
 `PendingErasure` also holds the raw key, which the receipt has to repeat.
 
 A holder that rightly keeps a file after its uploader is gone (the logo of a

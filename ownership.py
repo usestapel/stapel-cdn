@@ -129,13 +129,17 @@ def still_there(row):
     A released object may be past its grace period, with the collector about to
     delete it before the new claim arrives, so reusing it restarts the clock.
     None when it was deleted meanwhile: the caller then stores it like new.
+    None as well for one whose deletion has started: its files may be gone, and
+    :func:`create_media` finishes that before it stores the bytes.
     An object nothing ever claimed is returned as it is.
     """
     from django.utils import timezone
 
+    if row is not None and row.deleting_since is not None:
+        return None
     if row is None or row.refs or row.released_at is None:
         return row
-    kept = type(row).objects.filter(pk=row.pk).update(unreferenced_since=timezone.now())
+    kept = type(row).objects.filter(pk=row.pk, deleting_since__isnull=True).update(unreferenced_since=timezone.now())
     return row if kept else None
 
 
@@ -162,13 +166,21 @@ def create_media(model, **fields):
     The create-or-reuse path of every upload: the file write and the row
     insert happen while the group is locked, so a sweep that is deciding
     whether to unlink the shared blob either finishes first (the upload then
-    rewrites the bytes) or sees the new row and keeps the file.
+    rewrites the bytes) or sees the new row and keeps the file. A row of the
+    same owner whose deletion was interrupted is finished first; it would
+    violate the unique constraint.
     """
     from django.db import IntegrityError, transaction
 
+    from .erasure import finish_deletion
+
     try:
         with transaction.atomic():
-            lock_sibling_group(model, fields["file_hash"], fields.get("type"))
+            group = lock_sibling_group(model, fields["file_hash"], fields.get("type"))
+            owner = getattr(fields.get("uploaded_by"), "pk", None)
+            for row in group:
+                if row.deleting_since and not row.refs and owner and row.uploaded_by_id == owner:
+                    finish_deletion(row)
             return model.objects.create(**fields)
     except IntegrityError:
         # Two identical uploads at the same moment: the other one won the

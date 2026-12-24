@@ -839,6 +839,13 @@ def describe_refs(refs, viewer=None) -> dict:
     }
 
 
+def _usable(row) -> bool:
+    """Not being deleted. Asked of rows already read, not in their query: a
+    claim that locked only a part of a sibling group would deadlock with
+    ``erasure._destroy``, which locks all of it."""
+    return row.deleting_since is None
+
+
 def _batch_resolve_media(ref_strings, for_update=False):
     """
     Batch-resolve ref strings to Image/Video/File/Audio instances.
@@ -881,7 +888,7 @@ def _batch_resolve_media(ref_strings, for_update=False):
         qs = Image.objects.filter(q).order_by("created_at", "pk")
         if for_update:
             qs = qs.select_for_update()
-        for obj in qs:
+        for obj in filter(_usable, qs):
             key = (obj.type, obj.file_hash)
             if key in image_lookups and image_lookups[key] not in result:
                 result[image_lookups[key]] = obj
@@ -892,7 +899,7 @@ def _batch_resolve_media(ref_strings, for_update=False):
         )
         if for_update:
             qs = qs.select_for_update()
-        for obj in qs:
+        for obj in filter(_usable, qs):
             if obj.file_hash in video_lookups and video_lookups[obj.file_hash] not in result:
                 result[video_lookups[obj.file_hash]] = obj
 
@@ -902,7 +909,7 @@ def _batch_resolve_media(ref_strings, for_update=False):
         )
         if for_update:
             qs = qs.select_for_update()
-        for obj in qs:
+        for obj in filter(_usable, qs):
             if obj.file_hash in file_lookups and file_lookups[obj.file_hash] not in result:
                 result[file_lookups[obj.file_hash]] = obj
 
@@ -912,7 +919,7 @@ def _batch_resolve_media(ref_strings, for_update=False):
         )
         if for_update:
             qs = qs.select_for_update()
-        for obj in qs:
+        for obj in filter(_usable, qs):
             if obj.file_hash in audio_lookups and audio_lookups[obj.file_hash] not in result:
                 result[audio_lookups[obj.file_hash]] = obj
 
@@ -931,7 +938,10 @@ def _row_for_claim(obj, ref_key: str):
     for row in rows:
         if ref_key in (row.refs or []):
             return row
-    return next((r for r in rows if r.pk != obj.pk and not is_marked(r)), obj)
+    return next((
+        r for r in rows
+        if r.pk != obj.pk and _usable(r) and not is_marked(r)
+    ), obj)
 
 
 def _siblings_holding(obj, ref_key: str) -> list:
@@ -1116,7 +1126,8 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
         # stale through some path outside apply_ref_sync is still never
         # reaped while anything references it.
         eligible = Q(refs=[], unreferenced_since__lt=cutoff)
-        rows = model.objects.filter(eligible)
+        # And what an interrupted deletion left (_destroy).
+        rows = model.objects.filter(eligible | Q(deleting_since__isnull=False))
         for row in rows.iterator():
             candidates += 1
             if dry_run:

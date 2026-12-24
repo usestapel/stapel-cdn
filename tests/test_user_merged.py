@@ -343,3 +343,71 @@ class TestAFoldAndTheCollector:
         kept, alive = self._merge(keeper, guest)
         assert alive is survives
         assert (kept.released_at is None) is survives
+
+    #: (created, clock) in days ago, and released_at, of a row nothing holds.
+    STATES = {
+        "never, old": (100, 100, None), "never, newer": (20, 20, None),
+        "never, fresh": (0, 0, None),
+        "released": (100, 30, 30), "released by 0.35": (100, 30, None),
+    }
+
+    @pytest.mark.parametrize("keeper", STATES)
+    @pytest.mark.parametrize("guest", STATES)
+    def test_no_job_takes_a_fold_of_something_never_claimed(self, keeper, guest):
+        """Collector and audit; and the sweep not before the fresher clock."""
+        import os
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released, collect_released_before_upgrade
+        from stapel_cdn.services import sweep_unclaimed
+        from stapel_cdn.tests.test_collection import store, user
+
+        now = timezone.now()
+        owners = {"keeper": user("s-keeper"), "guest": user("s-guest")}
+        rows = {}
+        for who, state in (("keeper", keeper), ("guest", guest)):
+            created, clock, released = self.STATES[state]
+            row = rows[who] = store(owner=owners[who])
+            type(row).objects.filter(pk=row.pk).update(
+                created_at=now - timedelta(days=created),
+                unreferenced_since=now - timedelta(days=clock),
+                released_at=None if released is None else now - timedelta(days=released),
+            )
+        handle_user_merged(MagicMock(payload={
+            "from_user_id": str(owners["guest"].pk), "into_user_id": str(owners["keeper"].pk),
+        }))
+        if "never, fresh" in (keeper, guest):
+            assert sweep_unclaimed()["objects_removed"] == 0
+        collect_released()
+        collect_released_before_upgrade(since=now - timedelta(days=4000), dry_run=False)
+        kept = type(row).objects.filter(pk=rows["keeper"].pk).first()
+        never = "never" in keeper or "never" in guest
+        assert (kept is not None) is never
+        assert os.path.exists(rows["keeper"].original.path) is never
+
+    def test_a_fold_with_an_interrupted_deletion(self):
+        """Either row may be without its files already."""
+        import os
+
+        from django.utils import timezone
+
+        from stapel_cdn.tests.test_collection import store, user
+
+        for ending in ("guest", "keeper"):
+            owners = {who: user(f"i-{ending}-{who}") for who in ("guest", "keeper")}
+            rows = {
+                who: store(owner=o, name=f"{who}.pdf", file_hash=str(len(ending)) * 64)
+                for who, o in owners.items()
+            }
+            type(rows[ending]).objects.filter(pk=rows[ending].pk).update(
+                deleting_since=timezone.now()
+            )
+            os.remove(rows[ending].original.path)
+            handle_user_merged(MagicMock(payload={
+                "from_user_id": str(owners["guest"].pk),
+                "into_user_id": str(owners["keeper"].pk),
+            }))
+            (left,) = File.objects.filter(uploaded_by=owners["keeper"])
+            assert left.pk != rows[ending].pk and os.path.exists(left.original.path)

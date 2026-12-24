@@ -7,7 +7,7 @@ import pytest
 
 from stapel_cdn import marks
 from stapel_cdn.gdpr import CDNGDPRProvider, MediaErasureIncomplete, MediaStillReferenced
-from stapel_cdn.models import ErasedUpload, File, Image, PendingErasure
+from stapel_cdn.models import ErasedUpload, ErasureSalt, File, Image, PendingErasure
 from stapel_cdn.services import apply_ref_sync
 from stapel_cdn.storage import OverwriteStorage
 from stapel_cdn.tests.test_erasure import deliver
@@ -258,6 +258,25 @@ class TestTheSubjectsName:
         commit(release, f"file/{HASH}")
         assert not exists(row)
         assert sorted(r["correlation_id"] for r in receipts()) == ["one", "two"]
+
+
+    def test_a_lost_salt_is_not_replaced_while_an_erasure_is_open(self, commit, receipts):
+        """Under a new one the marks are not found: "done" over the file."""
+        owner, row = self._open(commit)
+        commit(ask, owner)
+        salt = ErasureSalt.objects.get()
+        ErasureSalt.objects.all().delete()
+        with pytest.raises(marks.ErasureSaltMissing):
+            CDNGDPRProvider().delete(owner.pk)
+        with pytest.raises(marks.ErasureSaltMissing):
+            commit(ask, owner)
+        assert receipts() == [] and exists(row) and not ErasureSalt.objects.exists()
+        salt.save()  # restored
+        commit(release, f"file/{HASH}")
+        assert not exists(row) and len(receipts()) == 1
+        ErasureSalt.objects.all().delete()  # nothing is open: a new one is no loss
+        commit(ask, user("later"), "later")
+        assert len(receipts()) == 2 and ErasureSalt.objects.count() == 1
 
 
 class TestNothingIsMissed:

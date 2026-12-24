@@ -113,13 +113,15 @@ class Command(BaseCommand):
 
         return (
             Image.objects.filter(
-                type=dst, file_hash=image.file_hash, uploaded_by=image.uploaded_by_id
+                type=dst, file_hash=image.file_hash, uploaded_by=image.uploaded_by_id,
+                deleting_since__isnull=True,
             )
             .exclude(pk=image.pk)
             .first()
             if image.uploaded_by_id is not None
             else Image.objects.filter(
-                type=dst, file_hash=image.file_hash, uploaded_by__isnull=True
+                type=dst, file_hash=image.file_hash, uploaded_by__isnull=True,
+                deleting_since__isnull=True,
             ).first()
         )
 
