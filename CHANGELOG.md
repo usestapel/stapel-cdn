@@ -84,7 +84,7 @@ Media that nothing ever claimed is not touched by any of this.
    catalogue change, so set a `lock_timeout` on a busy database). `0016` builds
    four partial indexes, `CONCURRENTLY` on PostgreSQL, and can be rerun after an
    interruption. With 300,000 images and 300,000 files on a local PostgreSQL:
-   0.05 s and 0.1 s. To go back, deploy the old code first; the migrations may
+   0.1 s and 0.2 s. To go back, deploy the old code first; the migrations may
    stay.
 2. **Before anything deletes, make sure the claims are complete:** run
    `manage.py cdn_claims_sync` (the full scan) in every service that holds media.
@@ -121,7 +121,7 @@ Media that nothing ever claimed is not touched by any of this.
   deleted on release. Rotate when no erasure is open.
 - Before a deletion the library looks for other rows served from the same files.
   `original` has no index, so this scans the media tables, once a minute in a
-  run and once for a single deletion (60 to 70 ms at 600,000 rows).
+  run and once for a single deletion (60 to 90 ms at 600,000 rows).
 - Tested on a local disk, SQLite and PostgreSQL. Renditions are deleted under
   `MEDIA_ROOT`; no object store was tested.
 
