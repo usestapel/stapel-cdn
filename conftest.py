@@ -168,7 +168,8 @@ def pytest_configure(config):
                     "stapel_core.django.api.errors.stapel_exception_handler"
                 ),
             },
-            MEDIA_ROOT="/tmp/stapel_cdn_test_media",
+            # One per xdist worker: the same file must not come and go under two tests.
+            MEDIA_ROOT="/tmp/stapel_cdn_test_media" + os.environ.get("PYTEST_XDIST_WORKER", ""),
             # Skip migrations — create tables directly from models
             MIGRATION_MODULES={
                 "users": None,

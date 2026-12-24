@@ -47,6 +47,8 @@ class Report:
     objects_removed: int = 0
     blobs_unlinked: int = 0
     failed: int = 0
+    #: Of ``failed``: this process does not see the storage they are served from.
+    deferred: int = 0
     remaining: int = 0
     stopped: str = ""
 
@@ -108,6 +110,22 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
     if report.candidates:
         logger.info("cdn: collect_released %s", report.as_dict())
     return report.as_dict()
+
+
+def deletes_deferred() -> int:
+    """Objects whose deletion was asked for or begun and that are still there.
+
+    Near zero where a process that sees the storage runs :func:`collect_released`.
+    """
+    from .erasure import media_models
+    from .marks import marked_rows
+
+    return sum(
+        model.objects.filter(
+            Q(deleting_since__isnull=False) | Q(refs=[], pk__in=marked_rows(model).values("pk"))
+        ).count()
+        for model in media_models()
+    )
 
 
 # -- released before 0.36 --------------------------------------------------
@@ -219,7 +237,7 @@ def collect_released_before_upgrade(
 
 def _run(passes, *, dry_run, limit, time_budget) -> Report:
     from .erasure import _destroy, _zero_counts, media_models
-    from .gdpr import MediaErasureIncomplete
+    from .gdpr import MediaErasureIncomplete, StorageNotVerified
     from .stripping import StrayNames
 
     report, counts, clock = Report(), _zero_counts(), time.monotonic()
@@ -245,8 +263,9 @@ def _run(passes, *, dry_run, limit, time_budget) -> Report:
                     continue
                 try:
                     _destroy(row, counts, recheck=recheck, strays=strays)
-                except MediaErasureIncomplete:
+                except MediaErasureIncomplete as exc:
                     report.failed += 1  # logged by _destroy; row and file stay
+                    report.deferred += isinstance(exc, StorageNotVerified)
             if report.stopped:
                 break
         if report.stopped:
@@ -275,6 +294,7 @@ __all__ = [
     "ClaimsStartUnknown",
     "Report",
     "claims_recorded_since",
+    "deletes_deferred",
     "collect_released",
     "collect_released_before_upgrade",
     "find_released_before_upgrade",

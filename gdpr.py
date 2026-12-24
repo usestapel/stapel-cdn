@@ -24,6 +24,18 @@ class MediaErasureIncomplete(RuntimeError):
     """
 
 
+class StorageNotVerified(MediaErasureIncomplete):
+    """This process does not see the storage the files are served from.
+
+    Nothing was deleted: from here a missing file proves nothing
+    (``stapel_cdn.storage_identity``). A process that sees the storage finishes
+    it, by ``collect_released`` or by the repeated request. The class name is
+    what the orchestrator records as the reason.
+    """
+
+    reason = "storage_not_verified"
+
+
 class MediaStillReferenced(MediaErasureIncomplete):
     """Files the erased account uploaded are still referenced by other content.
 
@@ -139,6 +151,7 @@ class CDNGDPRProvider(GDPRProvider):
         # file stays findable (raised here as stranded, after the pass).
         counts, strays = _zero_counts() if counts is None else counts, StrayNames()
         stranded: list[str] = []
+        held = 0
         for model in media_models():
             # Only delete files that have no refs from other content
             for obj in model.objects.filter(uploaded_by_id=user_id):
@@ -147,10 +160,18 @@ class CDNGDPRProvider(GDPRProvider):
                     try:
                         # Asked again under the lock: it may be claimed by now.
                         _destroy(obj, counts, recheck=Q(refs=[]), strays=strays)
-                    except MediaErasureIncomplete:
+                    except MediaErasureIncomplete as exc:
                         stranded.append(f"{model.__name__}:{obj.pk}")
+                        held += isinstance(exc, StorageNotVerified)
 
         removed = counts["objects_removed"]
+        if held:
+            raise StorageNotVerified(
+                f"{len(stranded)} media object(s) for user {user_id} were not deleted "
+                f"({', '.join(stranded)}), {held} of them because this process does not see "
+                f"the storage they are served from (storage_not_verified). This section is "
+                f"NOT erased."
+            )
         if stranded:
             raise MediaErasureIncomplete(
                 f"{len(stranded)} media object(s) for user {user_id} still "
@@ -192,7 +213,8 @@ class CDNGDPRProvider(GDPRProvider):
             for model in media_models():
                 for row in model.objects.filter(uploaded_by_id=user_id).order_by("pk"):
                     marks.mark(row, subject)
-        counts, strays = {**_zero_counts(), "objects_anonymized": 0}, StrayNames()
+        counts, strays = _zero_counts(), StrayNames()
+        counts["objects_anonymized"] = 0
         self.purge_unreferenced(user_id, counts)
         for model in media_models():
             for row in list(model.objects.filter(uploaded_by_id=user_id).order_by("pk")):

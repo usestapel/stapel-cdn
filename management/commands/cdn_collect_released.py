@@ -17,6 +17,9 @@ line on stdout is stable::
     remaining=0 dry_run=0
 
 (one line). ``failed``: the file could not be deleted; row and file are kept.
+``deferred=N`` follows it when N of those failed because this process does not
+see the storage the files are served from (``cdn_probe_storage``); run the
+command where the uploads are stored.
 """
 from django.core.management.base import BaseCommand
 

@@ -312,15 +312,23 @@ def in_callers_transaction() -> bool:
     )
 
 
-def _zero_counts() -> dict:
-    return {
-        "objects_removed": 0,
-        "blobs_unlinked": 0,
-        "refs_removed": 0,
-        "refs_stranded": 0,
-        "objects_kept_referenced": 0,
-        "renditions_removed": 0,
-    }
+class Counts(dict):
+    """The counts of a receipt; ``removed`` names the media rows for the log."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.removed: list[str] = []
+
+
+def _zero_counts() -> Counts:
+    return Counts(
+        objects_removed=0,
+        blobs_unlinked=0,
+        refs_removed=0,
+        refs_stranded=0,
+        objects_kept_referenced=0,
+        renditions_removed=0,
+    )
 
 
 def media_models() -> tuple:
@@ -412,7 +420,9 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     Two transactions. The first commits ``deleting_since``, from where on no
     claim and no upload uses the row; the second deletes files and row. If it
     fails anywhere, its commit included, the row is left in that state and any
-    later call finishes it; a file already gone is no error.
+    later call finishes it; a file already gone is no error, provided this
+    process sees the storage the files are served from. Otherwise nothing is
+    deleted and :class:`~stapel_cdn.gdpr.StorageNotVerified` is raised.
 
     Same fail-closed rule as the account path: a blob that cannot be unlinked
     keeps its row, because the row is the only record of where the file is —
@@ -433,6 +443,8 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     from django.db import transaction
     from django.utils import timezone
 
+    from .gdpr import StorageNotVerified
+    from .marks import is_marked
     from .ownership import lock_sibling_group
 
     model, pk = type(row), row.pk
@@ -449,6 +461,12 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
         if row.deleting_since is None:
             if recheck is not None and not rows.filter(recheck).exists():
                 return False
+            try:
+                require_served_storage(row)
+            except StorageNotVerified:
+                if not is_marked(row):
+                    raise  # nobody waits for it: it stays as it is, claims included
+                # An erasure waits: no claim may land on it until it is finished.
             rows.update(deleting_since=timezone.now())
     with transaction.atomic():
         lock_sibling_group(*group)
@@ -470,6 +488,7 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
         done = finish_deletion(row, strays)
     for key, value in done.items():
         counts[key] += value
+    getattr(counts, "removed", []).append(f"{model._meta.model_name} {pk}")
     return True
 
 
@@ -493,6 +512,8 @@ def finish_deletion(row, strays=None) -> dict:
     others = names_around(row, derived_dirs(row) if last else [], strays)
     storage, name = row.original.storage, row.original.name
     own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
+    if last or own_file:
+        require_served_storage(row)
     copy.copy(row).delete()  # a copy: the instance loses its pk
     renditions = 0
     try:
@@ -513,14 +534,32 @@ def finish_deletion(row, strays=None) -> dict:
     }
 
 
+def require_served_storage(row) -> None:
+    """Raise unless this process can tell whether ``row``'s files are gone."""
+    from .gdpr import StorageNotVerified
+    from .storage_identity import report_held, unverified
+
+    why = unverified(row)
+    if why:
+        report_held(row, why)
+        raise StorageNotVerified(
+            f"{type(row).__name__} {row.pk} was not deleted: storage_not_verified ({why}). "
+            "This subject is NOT erased."
+        )
+
+
 def _destroy_after_commit(model, pk, recheck, counts) -> None:
     """The deletion :func:`_destroy` put off. Never raises, so that it cannot
     keep other callbacks of that commit from running; a failure is logged and
     leaves the row."""
+    from .gdpr import StorageNotVerified
+
     try:
         row = model.objects.filter(pk=pk).first()
         if row is not None:
             _destroy(row, counts, recheck=recheck)
+    except StorageNotVerified:
+        pass  # reported; the row waits for a process that sees the storage
     except Exception:
         logger.exception("cdn: %s %s could not be deleted after the commit", model.__name__, pk)
 
@@ -559,6 +598,7 @@ __all__ = [
     "erase_entity",
     "erase_file",
     "finish_deletion",
+    "require_served_storage",
     "in_callers_transaction",
     "rows_of_entity",
     "rows_of_ref",

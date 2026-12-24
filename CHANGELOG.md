@@ -1,5 +1,92 @@
 # Changelog
 
+## [Unreleased]
+
+Patch. **An erasure is confirmed only against the storage the files are served
+from.** Migration `0017_storage_identity` (one new, empty table).
+
+### Upgrade
+
+1. **Every process that records references or erases needs the media volume at
+   `MEDIA_ROOT`, writable:** the web process, celery workers, and the event
+   consumers `consume_cdn_events`, `consume_actions` and `serve_functions`. Since
+   0.36.0 the process that receives the release of a last reference deletes the
+   files of an erased account; the notes of 0.36.0 did not say so.
+2. **Migrate before the new code runs.** `0017` creates one table and touches no
+   other; the previous version ignores it and keeps working on the new schema. To
+   go back, deploy the old code; the migration may stay.
+3. **Nothing to do for the marker.** The first process of this version that finds the
+   stored files (at an upload, a deletion, a collection, or the start of a worker)
+   writes `.stapel-cdn-storage` into `MEDIA_ROOT` and its id into the database. A
+   process that does not see the files cannot. Until then a file that was there
+   before the delete and is not after it is confirmed as before; one that was
+   missing to begin with waits.
+4. **Processes of the previous version do not have this rule.** They act as before until they are
+   replaced, so give the consumers the volume before or with this version, and do
+   step 6 after the last of them is gone.
+5. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
+   storage is not the served one; `deletes_deferred` counts what waits. Such a
+   process keeps consuming and logs an ERROR at start and one per object. What
+   it leaves is finished by `cdn_collect_released` (schedule it where the volume
+   is, see 0.36.0) or by the repeated request, and the receipt follows.
+6. **Once, on every host that erased accounts with an earlier version:** look for
+   files without a row, in a process that passes the probe:
+   `manage.py cdn_audit_orphans` prints `rowless` (directories), `rowless_files`,
+   `rowless_bytes`, `stray_files`, `stray_bytes`, and names the first 20. It
+   deletes nothing. Then
+   `manage.py cdn_audit_orphans --delete-rowless`. Not on a database restored
+   from a backup older than the files.
+7. A new system check, `stapel_cdn.storage.E006`, is an Error when `MEDIA_ROOT` is empty or is
+   not a directory. A directory that does not exist yet is fine.
+
+Good to know: **a replaced avatar is not deleted at once.** Its files wait for
+`collect_released`, `RELEASED_TTL_HOURS` after the release (192 hours, 8 days, by
+default). `cdn_collect_released --dry-run` counts 0 until then.
+`cdn_audit_orphans` never lists them: it covers what was released before 0.36 and
+files without a row, and these have one.
+
+### Fixed
+
+- **The row of an object is deleted only after its files are confirmed gone from
+  the storage they are served from.** A missing file proves that only where the
+  storage is the right one. Otherwise nothing is deleted, the row and the
+  erasure stay open with the reason `storage_not_verified`, and no receipt is
+  sent. In process stapel-gdpr shows `media:StorageNotVerified`; over events it
+  can only show that the owner has not answered, so look at `cdn_probe_storage`
+  and the log.
+- The receipt of an erasure that had to wait counts the objects deleted meanwhile
+  in `objects_removed`; it said 0.
+- The log line of a completed erasure names the objects (`image 12`) and their
+  number.
+
+### Added
+
+- `manage.py cdn_probe_storage [--json] [--adopt]`, usable as a health check.
+- `cdn_audit_orphans` counts files without a row on every run, and deletes them with
+  `--delete-rowless` only. Its summary gained `deletes_deferred`, `rowless*` and
+  `stray_*`.
+- `deferred` in the report of `collect_released`, and in its summary line when it is not 0.
+- Checks `stapel_cdn.storage.E006` and `stapel_cdn.storage.W026` (a consumer starts, or
+  `check --database default`, and does not see the served storage).
+
+### Known limits
+
+- The marker says "the same storage", not "this URL is dead". **A copy of the whole
+  volume carries it too**, and a cache in front of the storage is not asked.
+- Two processes that both store files on disks of their own have no common served
+  storage. The one that holds at least half of a sample of the stored files gets the
+  marker; the probe fails in the other.
+- Files moved without the marker (a copy that skips dot files) hold every deletion
+  until `cdn_probe_storage --adopt` has run where they are now.
+- `Video.original` in a default storage without local paths is confirmed when it was
+  seen before the delete, or against a marker written there. Tested with an
+  in-memory storage; no object store was tested. Files without a row are looked
+  for under `MEDIA_ROOT` only.
+- The answer over events carries no reason: the event `gdpr.section.erased` has no
+  field for it.
+- `cdn_audit_orphans` asks four tables without an index for each directory without a
+  row; use `--limit` and `--time-budget`.
+
 ## [0.36.0] - 2026-12-24
 
 Minor. **Files are deleted that were kept before, and an account erasure is

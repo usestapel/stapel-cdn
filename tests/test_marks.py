@@ -77,7 +77,7 @@ class TestReleaseDeletes:
         assert receipt["owner"] == "media" and receipt["correlation_id"] == "corr-1"
         assert receipt["subject_type"] == "account" and receipt["subject_key"] == str(owner.pk)
         assert receipt["counts"] == {
-            "objects_removed": 0, "objects_anonymized": 1, "objects_retained": 0,
+            "objects_removed": 1, "objects_anonymized": 1, "objects_retained": 0,
         }
         assert not ErasedUpload.objects.exists() and not PendingErasure.objects.exists()
 

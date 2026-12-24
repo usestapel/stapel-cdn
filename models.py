@@ -1427,6 +1427,26 @@ class PendingErasure(models.Model):
         return f"Pending erasure {self.correlation_id}"
 
 
+class StorageIdentity(models.Model):
+    """The id the marker file of a storage must carry (``stapel_cdn.storage_identity``).
+
+    A process whose storage has another one, or none, does not see the storage
+    the files are served from, and deletes nothing.
+    """
+
+    key = models.CharField(
+        max_length=16, primary_key=True, help_text="media (MEDIA_ROOT) / default"
+    )
+    marker = models.CharField(max_length=32, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "cdn_storage_identity"
+
+    def __str__(self):
+        return f"Identity of the {self.key} storage"
+
+
 def enqueue_image_processing(image_id) -> None:
     """Queue the rendition pipeline for one image; a dead broker is logged."""
     try:

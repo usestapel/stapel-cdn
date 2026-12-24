@@ -84,6 +84,10 @@ of at ``manage.py check`` / boot-smoke time.
   ``Image.source_metadata`` (``PRESERVE_SOURCE_LOCATION``).
 * **erasure** (``W025``) — an ``ERASURE_RETAINED_REFS`` entry that is not
   ``<service>/<entity_type>`` and therefore matches no reference.
+* **storage** (``E006``) — ``MEDIA_ROOT`` is empty or is not a directory.
+  ``W026`` — this process does not see the storage the files are served from
+  (:mod:`stapel_cdn.storage_identity`); it runs when a consumer starts and with
+  ``check --database``.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -121,6 +125,8 @@ W022_RETRY_NOT_SCHEDULED = "stapel_cdn.tasks.W022"
 W023_COLLECT_NOT_SCHEDULED = "stapel_cdn.tasks.W023"
 W024_SOURCE_LOCATION_KEPT = "stapel_cdn.images.W024"
 W025_RETAINED_REFS_INVALID = "stapel_cdn.erasure.W025"
+E006_MEDIA_ROOT_UNUSABLE = "stapel_cdn.storage.E006"
+W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
 
 
 @checks.register("stapel_cdn")
@@ -550,6 +556,81 @@ def check_retained_refs(app_configs=None, **kwargs):
 
 
 @checks.register("stapel_cdn")
+def check_media_root(app_configs=None, **kwargs):
+    """E006 — ``MEDIA_ROOT`` cannot be a media directory.
+
+    Empty means the working directory of whatever process reads it. A directory
+    that does not exist yet is no error: the first upload creates it.
+    """
+    import os
+
+    from django.conf import settings
+
+    root = str(settings.MEDIA_ROOT or "")
+    if root and (os.path.isdir(root) or not os.path.lexists(root)):
+        return []
+    return [
+        checks.Error(
+            "MEDIA_ROOT is empty." if not root else "MEDIA_ROOT is not a directory.",
+            hint="Set it to the directory the media files are served from, the same volume "
+                 "in every process of this service (web, workers, event consumers).",
+            id=E006_MEDIA_ROOT_UNUSABLE,
+        )
+    ]
+
+
+#: Commands that receive claims and erasures; none has a start hook of its own.
+CONSUMER_COMMANDS = ("consume_actions", "consume_cdn_events", "serve_functions")
+
+
+def _served_storage_messages(process: str) -> list:
+    from .storage_identity import MISMATCH, UNREADABLE, UNPINNED
+    from .storage_identity import nothing_stored, report_states, storages
+
+    where = storages()
+    bad = [
+        f"{key}: {state}" for key, state in report_states(process).items()
+        if state in (MISMATCH, UNREADABLE) or (state == UNPINNED and not nothing_stored(where[key]))
+    ]
+    if not bad:
+        return []
+    return [
+        checks.Warning(
+            f"This process does not see the storage media files are served from "
+            f"({', '.join(bad)}). It deletes no file, and an erasure it handles stays open "
+            "until a process that does see it runs cdn_collect_released.",
+            hint="Mount the media volume of the web process here at MEDIA_ROOT; verify with "
+                 "`manage.py cdn_probe_storage`.",
+            id=W026_STORAGE_NOT_VERIFIED,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_consumer_storage(app_configs=None, **kwargs):
+    """W026 when a consumer starts: this process does not see the storage the
+    files are served from.
+
+    It reads the database, so it does so for :data:`CONSUMER_COMMANDS` only.
+    It cannot see the other processes: run ``cdn_probe_storage`` in each.
+    """
+    import sys
+
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    return _served_storage_messages(command) if command in CONSUMER_COMMANDS else []
+
+
+@checks.register(checks.Tags.database)
+def check_served_storage(app_configs=None, databases=None, **kwargs):
+    """W026 with ``manage.py check --database default``."""
+    import sys
+
+    # Not tagged "stapel_cdn": `check --tag stapel_cdn` reads no database.
+    # `migrate` runs the database checks too, in a job that needs no media.
+    return _served_storage_messages("manage.py check") if databases and "check" in sys.argv[:2] else []
+
+
+@checks.register("stapel_cdn")
 def check_retry_beat_schedule(app_configs=None, **kwargs):
     """W022 — ``CELERY_BEAT_SCHEDULE`` has entries, none for the retry.
 
@@ -843,6 +924,8 @@ __all__ = [
     "W023_COLLECT_NOT_SCHEDULED",
     "W024_SOURCE_LOCATION_KEPT",
     "W025_RETAINED_REFS_INVALID",
+    "E006_MEDIA_ROOT_UNUSABLE",
+    "W026_STORAGE_NOT_VERIFIED",
     "check_collect_beat_schedule",
     "check_retained_refs",
     "check_source_location",

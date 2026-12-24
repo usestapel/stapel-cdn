@@ -122,7 +122,7 @@ jobs:
 
       - name: Sweep/upload and collection races, variant-task race and source-metadata JSONB and the strip command on Postgres
         # -vv: pyproject's addopts carry -q, and one -v only cancels it.
-        run: pytest tests/test_sweep_race_postgres.py tests/test_variant_race_postgres.py tests/test_source_metadata_postgres.py tests/test_strip_postgres.py tests/test_collection_postgres.py -vv -rs
+        run: pytest tests/test_sweep_race_postgres.py tests/test_variant_race_postgres.py tests/test_source_metadata_postgres.py tests/test_strip_postgres.py tests/test_collection_postgres.py tests/test_storage_identity_postgres.py -vv -rs
         env:
           STAPEL_TEST_PG_HOST: localhost
           # This job exists to run these tests: a skip is a failure (conftest.py).

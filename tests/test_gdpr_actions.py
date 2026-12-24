@@ -329,6 +329,9 @@ class TestErasureFailureIsNotAReceipt:
 
     def test_an_already_missing_blob_is_erased_not_stranded(self, user):
         """Idempotence: a retry meets files the first attempt already removed."""
+        other = User.objects.create_user(username='stays', email='stays@example.com', password='x')
+        for i in range(2):  # stored files by which this storage is recognised
+            _make_image(other, file_hash=f'{i:064d}', original=SimpleUploadedFile('o.jpg', b'other'))
         image = self._image_with_bytes(user)
         Path(image.original.path).unlink()
 

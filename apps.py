@@ -82,6 +82,25 @@ class CdnConfig(AppConfig):
                 dispatch_uid=f"stapel_cdn.forget_marks:{media_model._meta.label}",
             )
 
+        # Whether this process sees the storage the files are served from.
+        from django.db.models.signals import post_save
+
+        from . import storage_identity
+
+        for media_model in media_models():
+            post_save.connect(
+                storage_identity.after_upload, sender=media_model,
+                dispatch_uid=f"stapel_cdn.storage_identity:{media_model._meta.label}",
+            )
+        try:
+            from celery.signals import worker_ready
+        except ImportError:
+            pass
+        else:
+            worker_ready.connect(
+                storage_identity.on_worker_ready, dispatch_uid="stapel_cdn.storage_identity"
+            )
+
         # A user deleted outside the GDPR protocol (admin, shell, queryset
         # delete): media rows survive ownerless (SET_NULL), so their private
         # fields go first. Connected per user class (the model and its

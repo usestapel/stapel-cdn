@@ -36,6 +36,7 @@ def write_report(command, name: str, report: dict, dry: bool, as_json: bool, **e
     fields = {
         "candidates": report["candidates"], "removed": report["objects_removed"],
         "blobs": report["blobs_unlinked"], "failed": report["failed"],
+        **({"deferred": report["deferred"]} if report.get("deferred") else {}),
         "remaining": report["remaining"], **extra, "dry_run": int(dry),
     }
     command.stdout.write(f"{name} summary: " + " ".join(f"{k}={v}" for k, v in fields.items()))

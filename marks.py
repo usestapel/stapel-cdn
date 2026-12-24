@@ -41,6 +41,17 @@ SUBJECT_ACCOUNT = "account"
 _put_off: ContextVar = ContextVar("stapel_cdn_erasure_put_off", default=None)
 
 
+#: In ``PendingErasure.counts``: the media rows deleted so far, for the log line.
+#: Not part of a receipt.
+REMOVED = "removed"
+#: At most so many of them are named.
+NAMED = 50
+
+
+def _named(rows) -> list[str]:
+    return list(rows)[:NAMED]
+
+
 def put_off(subject: str, counts: dict) -> None:
     _put_off.set((subject, counts))
 
@@ -253,10 +264,13 @@ def delete_if_unreferenced(model, pk) -> bool:
     from django.db.models import Q
 
     from .erasure import _destroy, _zero_counts
+    from .gdpr import StorageNotVerified
 
     try:
         row = model.objects.filter(pk=pk).first()
         return row is not None and _destroy(row, _zero_counts(), recheck=Q(refs=[]))
+    except StorageNotVerified:
+        return False  # reported; collect_released finishes it where the files are
     except Exception:
         logger.exception(
             "cdn: %s %s is no longer referenced but could not be deleted; an erasure "
@@ -267,14 +281,21 @@ def delete_if_unreferenced(model, pk) -> bool:
 
 def forget_marks(sender, instance, **kwargs) -> None:
     """``post_delete`` of every media model: the marks go with the row, and the
-    erasures that waited for it are completed after the commit."""
-    from .models import ErasedUpload
+    erasures that waited for it count it and are completed after the commit."""
+    from .models import ErasedUpload, PendingErasure
 
     marks = ErasedUpload.objects.filter(kind=kind_of(sender), object_id=instance.pk)
     subjects = list(marks.values_list("subject", flat=True))
     if not subjects:
         return
     marks.delete()
+    for waiting in (
+        PendingErasure.objects.select_for_update().filter(subject__in=subjects).order_by("pk")
+    ):
+        counts = waiting.counts
+        counts["objects_removed"] = counts.get("objects_removed", 0) + 1
+        counts[REMOVED] = _named([*counts.get(REMOVED, ()), f"{kind_of(sender)} {instance.pk}"])
+        waiting.save(update_fields=["counts"])
     for subject in subjects:
         transaction.on_commit(lambda subject=subject: settle(subject))
 
@@ -293,7 +314,10 @@ def note_open_request(event) -> None:
     nothing is left, or when the last object goes.
 
     Raises :class:`~stapel_cdn.gdpr.MediaErasureIncomplete` when files could not
-    be deleted, so that the delivery is repeated.
+    be deleted, so that the delivery is repeated. Not when the only reason is that
+    this process does not see the storage they are served from: a repetition
+    would come back here. The rows are marked and the request is recorded, so
+    ``collect_released`` finishes both in a process that does.
     """
     from django.core.exceptions import ValidationError
     from django.db.models import Q
@@ -310,7 +334,7 @@ def note_open_request(event) -> None:
         media_models,
         rows_of_ref,
     )
-    from .gdpr import MediaErasureIncomplete
+    from .gdpr import MediaErasureIncomplete, StorageNotVerified
     from .models import PendingErasure
 
     payload = getattr(event, "payload", None) or {}
@@ -345,13 +369,25 @@ def note_open_request(event) -> None:
             for row in list(marked_rows(model, subject).filter(refs=[])):
                 try:
                     _destroy(row, counts, recheck=Q(refs=[]))
+                except StorageNotVerified:
+                    pass  # reported
                 except MediaErasureIncomplete:
                     failed += 1  # logged by _destroy
     if correlation_id:  # without one (user.deleted) nobody waits for a receipt
-        PendingErasure.objects.update_or_create(
-            correlation_id=correlation_id, subject=subject,
-            defaults={"subject_type": subject_type, "subject_key": key, "counts": counts},
-        )
+        with transaction.atomic():
+            waiting, created = PendingErasure.objects.select_for_update().get_or_create(
+                correlation_id=correlation_id, subject=subject,
+                defaults={
+                    "subject_type": subject_type, "subject_key": key,
+                    "counts": {**counts, REMOVED: _named(getattr(counts, "removed", ()))},
+                },
+            )
+            if not created:  # asked again; what went meanwhile is counted (forget_marks)
+                waiting.counts = {
+                    **waiting.counts,
+                    **{k: v + waiting.counts.get(k, 0) for k, v in counts.items() if k != "objects_removed"},
+                }
+                waiting.save(update_fields=["counts"])
     if waits:
         transaction.on_commit(lambda: settle(subject))
     else:
@@ -386,8 +422,10 @@ def settle(subject: str) -> int:
             open_, retained, _holders = remains(subject_type, key, subject)
             if open_:
                 return 0
+            done = []
             for request in waiting:
                 counts = dict(request.counts)
+                removed = counts.pop(REMOVED, [])
                 if request.subject_type == SUBJECT_ACCOUNT:  # as CDNGDPRProvider.delete reports
                     counts = {
                         "objects_removed": counts.get("objects_removed", 0),
@@ -407,10 +445,15 @@ def settle(subject: str) -> int:
                 if request.subject_type == SUBJECT_ACCOUNT:
                     payload["user_id"] = request.subject_key
                 request.delete()
+                done.append((counts.get("objects_removed", 0), removed))
                 emit(SECTION_ERASED, payload, key=request.subject_key)
             if subject_type != SUBJECT_ACCOUNT:
                 drop_marks(subject)  # on rows something else claimed meanwhile
-        logger.info("cdn: %d open media erasure(s) completed", len(waiting))
+        for number, removed in done:
+            logger.info(
+                "cdn: open media erasure completed, %d object(s) removed: %s%s", number,
+                ", ".join(removed) or "none", ", ..." if number > len(removed) else "",
+            )
         return len(waiting)
     except Exception:
         logger.exception("cdn: could not receipt a completed media erasure")

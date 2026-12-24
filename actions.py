@@ -49,7 +49,7 @@ def handle_user_deletion_initiated(event):
     nothing anyone could see. Idempotent (a redelivery finds no orphans
     left and removes nothing).
     """
-    from .gdpr import CDNGDPRProvider
+    from .gdpr import CDNGDPRProvider, StorageNotVerified
 
     user_id = event.payload.get("user_id")
     if not user_id:
@@ -58,7 +58,12 @@ def handle_user_deletion_initiated(event):
         )
         return
     # Each file in a transaction of its own: see erasure._destroy.
-    removed = CDNGDPRProvider().purge_unreferenced(user_id)
+    try:
+        removed = CDNGDPRProvider().purge_unreferenced(user_id)
+    except StorageNotVerified:
+        # Reported per object. A redelivery would come back to this process, and
+        # the erasure itself takes them at the end of the grace period.
+        return
     logger.info(
         "purged %d unreferenced media object(s) for user %s (deletion grace period)",
         removed, user_id,

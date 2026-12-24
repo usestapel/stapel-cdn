@@ -69,8 +69,10 @@ def exists(row):
 
 
 def files_under(root):
+    """Media files; not the storage's marker (``storage_identity.MARKER_NAME``)."""
     return sorted(
-        os.path.relpath(os.path.join(d, f), root) for d, _s, names in os.walk(root) for f in names
+        os.path.relpath(os.path.join(d, f), root)
+        for d, _s, names in os.walk(root) for f in names if f != ".stapel-cdn-storage"
     )
 
 
