@@ -377,7 +377,7 @@ def sanitize_image(
     ``timeout`` overrides ``SANITIZE_TIMEOUT_S`` (an import's remaining
     deadline); ``want_metadata`` overrides ``PRESERVE_SOURCE_METADATA``.
     """
-    from .source_metadata import validate_report, validate_source_metadata
+    from .source_metadata import for_storage, validate_report, validate_source_metadata
 
     kind = _kind(data)
     budget = stored_size_budget() if stored_size_policy else _NO_BUDGET
@@ -430,7 +430,7 @@ def sanitize_image(
         raise LocationStripTooLarge(f"re-encoded image is {len(body)} bytes, over the {budget} cap")
     return Sanitized(
         body, extension, width, height,
-        source_metadata=validate_source_metadata(raw_meta) if want_meta else None,
+        source_metadata=for_storage(validate_source_metadata(raw_meta)) if want_meta else None,
         report=validate_report(report) if report is not None else None,
     )
 

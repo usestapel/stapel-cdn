@@ -17,7 +17,7 @@ from PIL import Image as PILImage
 from stapel_cdn.models import Image
 from stapel_cdn.source_metadata import META_CAP, validate_source_metadata
 from stapel_cdn.tests.test_source_metadata import _iptc_segment, _jpeg, _make, _seg
-from stapel_cdn.tests.test_source_metadata import admin_site, audit  # noqa: F401 -- fixtures
+from stapel_cdn.tests.test_source_metadata import admin_site, audit, location_kept  # noqa: F401 -- fixtures
 
 pytestmark = [
     pytest.mark.django_db,
@@ -82,7 +82,7 @@ def test_hostile_worker_documents_store_or_drop(raw):
     assert Image.objects.get(pk=row.pk).source_metadata == meta
 
 
-def test_the_has_location_lookup_runs_on_jsonb(audit):  # noqa: F811
+def test_the_has_location_lookup_runs_on_jsonb(audit, location_kept):  # noqa: F811
     from stapel_cdn.tests.test_strip_location import jpeg_with_gps
 
     from stapel_cdn.admin import HasLocationFilter

@@ -361,6 +361,15 @@ class Image(models.Model):
             "references it. The sweep TTL counts from here."
         ),
     )
+    # When the LAST ref was released; NULL while something holds the object and
+    # on one nothing ever claimed. ``collection.collect_released`` deletes only
+    # rows that have it, so uploads from before claims existed are safe.
+    released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the last reference was released; null = held, or never claimed",
+    )
 
     class Meta:
         db_table = "cdn_image"
@@ -382,6 +391,12 @@ class Image(models.Model):
                 fields=["id"],
                 name="cdn_image_unstripped",
                 condition=models.Q(location_stripped_at__isnull=True),
+            ),
+            # The released-object collector's queue.
+            models.Index(
+                fields=["unreferenced_since"],
+                name="cdn_image_released",
+                condition=models.Q(released_at__isnull=False),
             ),
         ]
         constraints = [
@@ -788,6 +803,15 @@ class Video(models.Model):
             "references it. The sweep TTL counts from here."
         ),
     )
+    # When the LAST ref was released; NULL while something holds the object and
+    # on one nothing ever claimed. ``collection.collect_released`` deletes only
+    # rows that have it, so uploads from before claims existed are safe.
+    released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the last reference was released; null = held, or never claimed",
+    )
 
     class Meta:
         db_table = "cdn_video"
@@ -798,6 +822,11 @@ class Video(models.Model):
             models.Index(fields=["file_hash"]),
             models.Index(fields=["created_at"]),
             models.Index(fields=["is_processed"]),
+            models.Index(
+                fields=["unreferenced_since"],
+                name="cdn_video_released",
+                condition=models.Q(released_at__isnull=False),
+            ),
         ]
         # Per-owner uniqueness, for the reason spelled out on Image.Meta:
         # owner-scoped dedup means two principals may hold the same bytes.
@@ -967,6 +996,15 @@ class File(models.Model):
             "references it. The sweep TTL counts from here."
         ),
     )
+    # When the LAST ref was released; NULL while something holds the object and
+    # on one nothing ever claimed. ``collection.collect_released`` deletes only
+    # rows that have it, so uploads from before claims existed are safe.
+    released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the last reference was released; null = held, or never claimed",
+    )
 
     class Meta:
         db_table = "cdn_file"
@@ -981,6 +1019,12 @@ class File(models.Model):
                 fields=["id"],
                 name="cdn_file_unstripped",
                 condition=models.Q(location_stripped_at__isnull=True),
+            ),
+            # The released-object collector's queue.
+            models.Index(
+                fields=["unreferenced_since"],
+                name="cdn_file_released",
+                condition=models.Q(released_at__isnull=False),
             ),
         ]
         # Per-owner uniqueness, for the reason spelled out on Image.Meta.
@@ -1174,6 +1218,15 @@ class Audio(models.Model):
             "references it. The sweep TTL counts from here."
         ),
     )
+    # When the LAST ref was released; NULL while something holds the object and
+    # on one nothing ever claimed. ``collection.collect_released`` deletes only
+    # rows that have it, so uploads from before claims existed are safe.
+    released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the last reference was released; null = held, or never claimed",
+    )
 
     class Meta:
         db_table = "cdn_audio"
@@ -1183,6 +1236,11 @@ class Audio(models.Model):
         indexes = [
             models.Index(fields=["file_hash"]),
             models.Index(fields=["created_at"]),
+            models.Index(
+                fields=["unreferenced_since"],
+                name="cdn_audio_released",
+                condition=models.Q(released_at__isnull=False),
+            ),
         ]
         # Per-owner uniqueness, for the reason spelled out on Image.Meta:
         # owner-scoped dedup means two principals may hold the same bytes.
@@ -1231,6 +1289,53 @@ class Audio(models.Model):
             if self.original_size is None:
                 self.original_size = self.original.size
         super().save(*args, **kwargs)
+
+
+class ErasedUpload(models.Model):
+    """An object an erased account uploaded that could not be deleted yet,
+    because something still references it (``stapel_cdn.marks``).
+
+    A table rather than a column: one object can be what two erased accounts
+    left behind.
+    """
+
+    kind = models.CharField(max_length=10, help_text="image / video / file / audio")
+    object_id = models.BigIntegerField(help_text="Primary key of the media row")
+    subject = models.CharField(
+        max_length=64, db_index=True,
+        help_text="Pseudonym of the erased account (stapel_core.gdpr.pseudonymize)",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "cdn_erased_upload"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["kind", "object_id", "subject"], name="cdn_erased_upload_unique"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.kind} {self.object_id} of an erased account"
+
+
+class PendingErasure(models.Model):
+    """An erasure request whose receipt waits for the subject's last object
+    (``stapel_cdn.marks.settle``). Deleted when the receipt is sent."""
+
+    correlation_id = models.CharField(max_length=255, unique=True)
+    subject = models.CharField(max_length=64, db_index=True, help_text="Pseudonym, as in ErasedUpload")
+    subject_type = models.CharField(max_length=32)
+    subject_key = models.CharField(
+        max_length=255, help_text="The key the request named; the receipt has to repeat it"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "cdn_pending_erasure"
+
+    def __str__(self):
+        return f"Pending erasure {self.correlation_id}"
 
 
 def enqueue_image_processing(image_id) -> None:

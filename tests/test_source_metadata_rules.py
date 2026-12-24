@@ -151,7 +151,7 @@ class TestRetention:
         _age(image, 10_000)
         assert purge_expired_source_metadata() == 0
         image.refresh_from_db()
-        assert image.source_metadata["derived"]["gps"]
+        assert image.source_metadata["derived"]["camera"]
 
     def test_older_rows_lose_it_newer_keep_it_and_the_image_stays(self, settings):
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "SOURCE_METADATA_RETENTION_DAYS": 30}
@@ -172,7 +172,7 @@ class TestRetention:
         old.refresh_from_db()
         new.refresh_from_db()
         assert old.source_metadata is None and old.reencode_report is not None
-        assert new.source_metadata["derived"]["gps"]["lat"] == 52.52
+        assert new.source_metadata["derived"]["camera"]["make"] == "AcmeCam"
         assert purge_source_metadata() == 0  # idempotent
 
     def test_the_command_without_the_setting_says_so(self):
@@ -285,9 +285,9 @@ class TestChildBounds:
         exif = PILImage.Exif()
         exif[0x010F] = "Acme\u202eCam\u2028X".encode()  # UTF-8 in an ASCII tag, as phones write
         exif[0x0110] = "Mo\u2066del\u2069".encode()
-        segments = _iptc_segment((90, "Ber\u202elin".encode()))
+        segments = _iptc_segment((120, "Ber\u202elin".encode()))
         meta = _make(_jpeg(exif=exif.tobytes(), segments=segments)).source_metadata
-        assert meta["iptc"]["90:City"] == "Berlin"
+        assert meta["iptc"]["120:Caption"] == "Berlin"
         text = json.dumps(meta, ensure_ascii=False)
         assert not any(c in text for c in self.BIDI), meta
         assert meta["derived"]["camera"] == {"make": "AcmeCamX", "model": "Model"}

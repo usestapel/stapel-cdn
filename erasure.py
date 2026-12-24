@@ -53,13 +53,14 @@ SUBJECT_TYPES = ("account", "workspace", "file", "recording")
 _ENTITY_TYPES = {"recording": "recording", "workspace": "workspace"}
 
 
-def erase(subject_type: str, subject_key, workspace_id=None) -> dict:
+def erase(subject_type: str, subject_key, workspace_id=None) -> dict | None:
     """Erase everything this module owns about one subject; return the counts.
 
     The shape :func:`stapel_core.gdpr.register_gdpr_owner` calls, which is
     what reaches this module over comm. ``workspace_id`` is a partition hint
     for owners that need one; a workspace subject is named by its key here,
-    so it is accepted and ignored.
+    so it is accepted and ignored. ``None`` (an account whose media is still
+    referenced) means "not erased yet" and is not receipted.
 
     An unclaimed subject type raises :class:`ValueError` — a typo must not
     receipt as an empty success, which would certify an erasure nobody
@@ -75,20 +76,68 @@ def erase(subject_type: str, subject_key, workspace_id=None) -> dict:
     raise ValueError(f"stapel-cdn does not own subject type {subject_type!r}")
 
 
-def erase_account(user_id) -> dict:
-    """Destroy the user's unreferenced media and un-own the rest.
+def erase_account(user_id) -> dict | None:
+    """Destroy the user's media, or return ``None`` while some of it remains.
 
     Delegates to the GDPR provider, which is the account policy of record:
-    orphan objects are destroyed (rows + bytes), objects other content still
-    references keep serving with ``uploaded_by`` nulled, and a blob that
-    could not be unlinked raises ``MediaErasureIncomplete`` rather than
-    reporting an erasure that did not happen.
+    unreferenced objects are destroyed (rows + bytes), referenced ones lose
+    their uploader and are destroyed when the last reference is released. As
+    long as one is left this returns ``None``, which core's protocol answers
+    with no receipt, so the part stays open; ``marks.settle`` sends the receipt
+    when the last one goes. Raising instead would roll back the marks that make
+    that happen. A blob that could not be unlinked still raises
+    ``MediaErasureIncomplete``, and the delivery is retried.
     """
-    from .gdpr import CDNGDPRProvider
+    from .gdpr import CDNGDPRProvider, MediaStillReferenced
 
-    counts = CDNGDPRProvider().delete(user_id)
+    try:
+        counts = CDNGDPRProvider().delete(user_id)
+    except MediaStillReferenced as exc:
+        logger.warning("cdn: media erasure of account %s stays open: %s", user_id, exc)
+        return None
     logger.info("cdn: media erased for account %s (%s)", user_id, counts)
     return counts
+
+
+def disown(row, subject: str, counts: dict, strays=None) -> None:
+    """Take an erased account off one of its uploads that is still referenced.
+
+    When somebody else holds the same bytes as an upload of their own, the
+    references move to that row and this one is destroyed: the oldest row of a
+    group carries every claim, so without this another person's message would
+    keep the erased account's row. Otherwise the row stays, ownerless and
+    marked (``stapel_cdn.marks``), until its last reference goes.
+    """
+    from django.db import transaction
+
+    from . import marks
+    from .ownership import lock_sibling_group
+
+    model = type(row)
+    with transaction.atomic():
+        group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
+        row = next((r for r in group if r.pk == row.pk), None)
+        if row is None:
+            return
+        others = [r for r in group if r.pk != row.pk]
+        if row.refs and not others:
+            marks.mark(row, subject)
+            row.uploaded_by = None
+            fields = ["uploaded_by", *getattr(model, "PRIVATE_FIELDS", ())]
+            for field in fields[1:]:
+                setattr(row, field, None)
+            row.save(update_fields=fields)
+            counts["objects_anonymized"] += 1
+            return
+        if row.refs:
+            keeper = min(others, key=lambda r: (r.created_at, r.pk))
+            keeper.refs = list(dict.fromkeys([*(keeper.refs or []), *row.refs]))
+            keeper.unreferenced_since = keeper.released_at = None
+            keeper.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+            if marks.subjects_of(keeper):
+                # Not somebody's own copy: another erased account left it.
+                marks.mark(keeper, subject)
+        _destroy(row, counts, strays=strays)
 
 
 def erase_file(ref: str) -> dict:
@@ -253,7 +302,7 @@ def _resolve_ref(ref: str):
     )
 
 
-def _destroy(row, counts: dict, *, recheck=None) -> bool:
+def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     """Delete one row, unlinking its blob when nothing else holds those bytes.
 
     Same fail-closed rule as the account path: a blob that cannot be unlinked
@@ -270,9 +319,9 @@ def _destroy(row, counts: dict, *, recheck=None) -> bool:
     """
     from django.db import transaction
 
-    from .gdpr import MediaErasureIncomplete
     from .ownership import lock_sibling_group, shared_binary_exists
-    from .renditions import RenditionRemovalFailed, remove_derived
+    from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
+    from .stripping import names_around, same_file
 
     model = type(row)
     with transaction.atomic():
@@ -281,37 +330,49 @@ def _destroy(row, counts: dict, *, recheck=None) -> bool:
             row = model.objects.filter(pk=row.pk).filter(recheck).first()
             if row is None:
                 return False
-        if not shared_binary_exists(row):
-            try:
-                row.original.delete(save=False)
-            except Exception as exc:
-                logger.error(
-                    "erasure incomplete: could not unlink %s %s (%s) — the row is "
-                    "kept so the file stays findable: %s",
-                    type(row).__name__, row.pk, row.original.name, exc,
-                )
-                raise MediaErasureIncomplete(
-                    f"{type(row).__name__} {row.pk} still holds its bytes on disk; "
-                    f"its row was kept so the file remains findable. This subject "
-                    f"is NOT erased."
-                ) from exc
-            counts["blobs_unlinked"] += 1
+        last = not shared_binary_exists(row)
+        # Rows over the same bytes share the directory, not always the file:
+        # each upload is stored under the name its client sent. And a host may
+        # have rows of its own over paths in it.
+        others = names_around(row, derived_dirs(row) if last else [], strays)
+        storage, name = row.original.storage, row.original.name
+        if name and not any(same_file(storage, name, other) for other in others):
+            _unlink(row, storage, name)
+            counts["blobs_unlinked"] += int(last)
+        if last:
             # Every derived file goes with the original: thumbnails, preview
             # branches, clean copies, the poster (stapel_cdn.renditions).
             try:
-                counts["renditions_removed"] += remove_derived(row)
+                counts["renditions_removed"] += remove_derived(row, keep=others)
             except RenditionRemovalFailed as exc:
-                logger.error(
-                    "erasure incomplete: %s — the row is kept so the files stay "
-                    "findable", exc,
-                )
-                raise MediaErasureIncomplete(
-                    f"{type(row).__name__} {row.pk} still has derived files on "
-                    f"disk; its row was kept. This subject is NOT erased."
-                ) from exc
+                raise _incomplete(row, "still has derived files on disk") from exc
         row.delete()
     counts["objects_removed"] += 1
     return True
+
+
+def _unlink(row, storage, name: str) -> None:
+    """Delete one stored original and look that it is gone."""
+    try:
+        storage.delete(name)
+        survived = storage.exists(name)
+    except Exception as exc:
+        raise _incomplete(row, "still holds its bytes on disk") from exc
+    if survived:
+        raise _incomplete(row, "still holds its bytes on disk")
+
+
+def _incomplete(row, what: str):
+    from .gdpr import MediaErasureIncomplete
+
+    logger.error(
+        "erasure incomplete: %s %s %s; the row is kept so the files stay findable",
+        type(row).__name__, row.pk, what,
+    )
+    return MediaErasureIncomplete(
+        f"{type(row).__name__} {row.pk} {what}; its row was kept so the files "
+        f"remain findable. This subject is NOT erased."
+    )
 
 
 __all__ = [
@@ -319,6 +380,7 @@ __all__ = [
     "media_models",
     "SUBJECT_TYPES",
     "erase",
+    "disown",
     "erase_account",
     "erase_entity",
     "erase_file",

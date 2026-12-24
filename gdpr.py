@@ -24,6 +24,16 @@ class MediaErasureIncomplete(RuntimeError):
     """
 
 
+class MediaStillReferenced(MediaErasureIncomplete):
+    """Files the erased account uploaded are still referenced by other content.
+
+    Not a failure of this module: whoever holds them releases them in its own
+    erasure. The rows are already ownerless and marked, and each one is deleted
+    when its last reference goes (``stapel_cdn.marks``). The class name is what
+    the orchestrator records as the reason; the message counts the holders.
+    """
+
+
 class CDNGDPRProvider(GDPRProvider):
     section = 'media'
 
@@ -112,14 +122,17 @@ class CDNGDPRProvider(GDPRProvider):
         their own account erasure because the model was added after the loop
         was written and nothing named the set in one place.
         """
+        from django.db.models import Q
+
         from .erasure import _destroy, _zero_counts, media_models
+        from .stripping import StrayNames
 
         # Deletion is erasure._destroy — the one loop this module shares
         # with subject erasure and services.sweep_unclaimed: the blob is
         # unlinked only when no other row serves those content-addressed
         # bytes, and a blob that cannot be unlinked keeps its row so the
         # file stays findable (raised here as stranded, after the pass).
-        counts = _zero_counts()
+        counts, strays = _zero_counts(), StrayNames()
         stranded: list[str] = []
         for model in media_models():
             # Only delete files that have no refs from other content
@@ -127,7 +140,8 @@ class CDNGDPRProvider(GDPRProvider):
                 refs = obj.refs if isinstance(obj.refs, list) else []
                 if not refs:
                     try:
-                        _destroy(obj, counts)
+                        # Asked again under the lock: it may be claimed by now.
+                        _destroy(obj, counts, recheck=Q(refs=[]), strays=strays)
                     except MediaErasureIncomplete:
                         stranded.append(f"{model.__name__}:{obj.pk}")
 
@@ -145,36 +159,52 @@ class CDNGDPRProvider(GDPRProvider):
         """Erase this user's media, or raise. Returns what was removed.
 
         Returning normally is the receipt stapel-gdpr's orchestrator acts on,
-        so it must mean the bytes are gone. If :meth:`purge_unreferenced`
-        could not unlink something, that exception propagates *before* the
-        anonymisation pass below — which would otherwise strip
-        ``uploaded_by`` off objects whose bytes are still on disk, destroying
-        the last link between the file and the person it belongs to.
+        so it means that no object of this user is left, asked of the database
+        after the deletions and not derived from them. The order:
 
-        The counts are what the ``gdpr.section.erased`` receipt carries for an
-        ``account`` subject (``erasure.erase_account``) — "it says what it
-        did", not "it says it ran". The base :class:`GDPRProvider` ignores a
-        return value, so the orchestrator's in-process path is unaffected.
+        1. unreferenced uploads are deleted (:meth:`purge_unreferenced`, which
+           raises before anything loses its owner);
+        2. referenced ones lose their uploader and private fields and get a
+           mark (``erasure.disown``), so that the last release deletes them;
+        3. objects marked by an earlier attempt and released since are deleted;
+        4. if marked objects remain, :class:`MediaStillReferenced` is raised.
+           Everything above stays committed; a repeated call is cheap.
+
+        ``objects_retained`` counts what a holder declared in
+        ``STAPEL_CDN["ERASURE_RETAINED_REFS"]`` keeps.
         """
-        from .erasure import media_models
+        from django.db import transaction
+        from django.db.models import Q
+
+        from . import marks
+        from .erasure import _destroy, _zero_counts, disown, media_models
+        from .stripping import StrayNames
 
         removed = self.purge_unreferenced(user_id)
-        anonymized = 0
+        subject = marks.account_pseudonym(user_id)
+        counts, strays = {**_zero_counts(), "objects_anonymized": 0}, StrayNames()
         for model in media_models():
-            # Files still referenced by other content — anonymise ownership,
-            # and drop what the upload carried about its owner (an image's
-            # source metadata holds the place it was taken).
-            private = [f for f in getattr(model, 'PRIVATE_FIELDS', ())]
-            for obj in model.objects.filter(uploaded_by_id=user_id):
-                obj.uploaded_by = None
-                for field in private:
-                    setattr(obj, field, None)
-                obj.save(update_fields=['uploaded_by', *private])
-                anonymized += 1
-        return {'objects_removed': removed, 'objects_anonymized': anonymized}
+            for row in list(model.objects.filter(uploaded_by_id=user_id)):
+                disown(row, subject, counts, strays)
+            for row in list(marks.marked_rows(model, subject).filter(refs=[])):
+                _destroy(row, counts, recheck=Q(refs=[]), strays=strays)
+        open_, retained, holders = marks.still_held(subject)
+        if open_:
+            raise MediaStillReferenced(
+                f"{open_} media object(s) of this account are still referenced by "
+                + ", ".join(f"{kind} ({n})" for kind, n in sorted(holders.items()))
+                + "; each is deleted when its last reference is released. This "
+                "section is NOT erased yet."
+            )
+        transaction.on_commit(lambda: marks.settle(subject))
+        return {
+            "objects_removed": removed + counts["objects_removed"],
+            "objects_anonymized": counts["objects_anonymized"],
+            "objects_retained": retained,
+        }
 
     def anonymize(self, user_id: int) -> None:
-        # Handled in delete() — files still referenced lose uploaded_by link.
+        # Handled in delete() — files still referenced lose the uploaded_by link.
         pass
 
 

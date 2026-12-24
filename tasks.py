@@ -71,6 +71,7 @@ PREVIEWS_TASK_NAME = "stapel_cdn.tasks.generate_previews"
 RETRY_TASK_NAME = "stapel_cdn.tasks.retry_unprocessed"
 SWEEP_TASK_NAME = "stapel_cdn.tasks.sweep_unclaimed"
 PURGE_SOURCE_METADATA_TASK_NAME = "stapel_cdn.tasks.purge_source_metadata"
+COLLECT_TASK_NAME = "stapel_cdn.tasks.collect_released"
 
 #: Setting key per variant-generation task (checks.W008 reads this map, so
 #: the check and the routing can never disagree about which keys exist).
@@ -143,6 +144,40 @@ def get_cdn_beat_schedule() -> dict:
             "schedule": crontab(**purge_schedule),
         }
     return entries
+
+
+def get_cdn_collect_beat_schedule(*, limit: int = 5000, time_budget: float = 900) -> dict:
+    """The beat entry for ``collect_released``.
+
+    Apart from :func:`get_cdn_beat_schedule`, so that upgrading starts no new
+    deletion: a host adds this one itself::
+
+        CELERY_BEAT_SCHEDULE = {
+            **get_cdn_beat_schedule(), **get_cdn_collect_beat_schedule(), ...
+        }
+
+    One run deletes at most ``limit`` objects and starts none after
+    ``time_budget`` seconds. ``checks.W023`` warns when this process runs beat
+    without it.
+    """
+    try:
+        from celery.schedules import crontab
+    except ImportError as exc:
+        raise ImportError(
+            "get_cdn_collect_beat_schedule() builds a celery crontab entry and needs "
+            "celery installed. Without celery, run `manage.py cdn_collect_released` "
+            "from cron or a timer."
+        ) from exc
+
+    from .conf import cdn_settings
+
+    return {
+        "cdn-collect-released": {
+            "task": COLLECT_TASK_NAME,
+            "schedule": crontab(**dict(cdn_settings.COLLECT_RELEASED_SCHEDULE or {})),
+            "kwargs": {"limit": limit, "time_budget": time_budget},
+        },
+    }
 
 
 def _append_log(image, log_text: str):
@@ -400,6 +435,21 @@ def sweep_unclaimed():
     return run_sweep()
 
 
+@background_task(name=COLLECT_TASK_NAME)
+def collect_released(limit=None, time_budget=None):
+    """Delete objects whose last reference was released more than
+    ``RELEASED_TTL_HOURS`` ago; never one that nothing ever claimed.
+
+    A thin wrapper over ``collection.collect_released``, as the command
+    ``cdn_collect_released`` is. Scheduled by
+    ``get_cdn_collect_beat_schedule()`` on
+    ``STAPEL_CDN["COLLECT_RELEASED_SCHEDULE"]``.
+    """
+    from .collection import collect_released as run
+
+    return run(limit=limit, time_budget=time_budget)
+
+
 @background_task(name=PURGE_SOURCE_METADATA_TASK_NAME)
 def purge_source_metadata():
     """Clear ``Image.source_metadata`` older than ``SOURCE_METADATA_RETENTION_DAYS``.
@@ -422,9 +472,11 @@ __all__ = [
     "RETRY_TASK_NAME",
     "SWEEP_TASK_NAME",
     "PURGE_SOURCE_METADATA_TASK_NAME",
+    "COLLECT_TASK_NAME",
     "QUEUE_SETTINGS",
     "queue_options",
     "get_cdn_beat_schedule",
+    "get_cdn_collect_beat_schedule",
     "generate_thumbnails",
     "generate_previews",
     "process_audio_async",
@@ -432,5 +484,6 @@ __all__ = [
     "process_video_async",
     "retry_unprocessed",
     "purge_source_metadata",
+    "collect_released",
     "sweep_unclaimed",
 ]

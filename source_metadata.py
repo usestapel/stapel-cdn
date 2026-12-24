@@ -199,6 +199,100 @@ def for_row(meta: dict | None, *, owned: bool) -> dict | None:
     return {"v": 1, "import": provenance} if provenance else None
 
 
+# ----------------------------------------------------------------- location
+
+#: IPTC-IIM datasets (record 2) that name a place: content location code and
+#: name, city, sub-location, province/state, country code and name.
+IPTC_LOCATION_DATASETS = frozenset({26, 27, 90, 92, 95, 100, 101})
+#: EXIF tags whose value is another metadata block (XMP, IPTC, Photoshop).
+EXIF_EMBEDDED_BLOCKS = frozenset({"XMLPacket", "IPTC/NAA", "ImageResources"})
+#: A PNG/GIF comment that is such a block: ``XML:com.adobe.xmp``,
+#: ``Raw profile type exif`` / ``xmp`` / ``iptc`` / ``8bim`` / ``APP1``.
+_EMBEDDED_COMMENT = re.compile(r"xmp|exif|iptc|8bim|app1|raw profile|photoshop", re.I)
+#: Text that talks about a position, in a tag name or in free text.
+_PLACE_WORDS = re.compile(r"gps|latitude|longitude|geo:|geotag|geolocation|location", re.I)
+#: A pair of decimal degrees, as in ISO 6709 (``+52.5200+013.4050``) or
+#: ``52.5200, 13.4050``.
+_DEGREES = re.compile(r"[+-]?\d{1,3}\.\d{3,}\s*[,; ]?\s*[+-]?\d{1,3}\.\d{3,}")
+
+
+def _names_place(key: str, value) -> bool:
+    if _PLACE_WORDS.search(key):
+        return True
+    values = value if isinstance(value, list) else [value]
+    return any(
+        isinstance(v, str) and (_PLACE_WORDS.search(v) or _DEGREES.search(v)) for v in values
+    )
+
+
+def _exif_is_location(key: str, value) -> bool:
+    ifd, _, tag = key.partition("-")
+    return ifd == "ifd3" or tag in EXIF_EMBEDDED_BLOCKS or _names_place(tag, value)
+
+
+def _iptc_is_location(key: str, value) -> bool:
+    dataset = key.partition(":")[0]
+    return (dataset.isdigit() and int(dataset) in IPTC_LOCATION_DATASETS) or _names_place("", value)
+
+
+def _comment_is_location(key: str, value) -> bool:
+    return bool(_EMBEDDED_COMMENT.search(key)) or _names_place(key, value)
+
+
+def without_location(meta: dict | None) -> dict | None:
+    """``meta`` without what says where the picture was taken.
+
+    Removed:
+
+    * ``derived.gps``;
+    * EXIF: the whole GPS directory (every ``ifd3-*`` key), and in any other
+      directory a tag that is an embedded block (:data:`EXIF_EMBEDDED_BLOCKS`)
+      or whose name or text mentions a position;
+    * XMP: the whole packet, replaced by its size. It has no fixed set of
+      location names (``exif:GPS*``, ``photoshop:City``, ``Iptc4xmpExt:
+      LocationCreated``, a vendor's own), and it is an attacker's XML;
+    * IPTC: the datasets in :data:`IPTC_LOCATION_DATASETS`, and a value that
+      mentions a position;
+    * PNG/GIF comments that are an embedded EXIF/XMP/IPTC block, or whose name
+      or text mentions a position.
+
+    Kept: camera, capture time and its UTC offset, author, title, caption and
+    other free text. A caption may name a place in words this cannot know.
+    Returns ``meta`` itself when nothing had to go. Idempotent.
+    """
+    if not isinstance(meta, dict):
+        return meta
+    out = dict(meta)
+    for section, is_location in (
+        ("exif", _exif_is_location), ("iptc", _iptc_is_location), ("comments", _comment_is_location),
+    ):
+        entries = out.get(section)
+        if not isinstance(entries, dict):
+            continue
+        kept = {k: v for k, v in entries.items() if not is_location(k, v)}
+        if kept:
+            out[section] = kept
+        else:
+            out.pop(section)
+    if isinstance(out.get("xmp"), str):
+        out["xmp"] = {"omitted": f"{len(out['xmp'].encode('utf-8'))} bytes"}
+    if isinstance(out.get("derived"), dict) and "gps" in out["derived"]:
+        derived = {k: v for k, v in out["derived"].items() if k != "gps"}
+        if derived:
+            out["derived"] = derived
+        else:
+            out.pop("derived")
+    return meta if out == meta else out
+
+
+def for_storage(meta: dict | None) -> dict | None:
+    """What of an upload's metadata this deployment keeps: without the location
+    unless ``STAPEL_CDN["PRESERVE_SOURCE_LOCATION"]`` is on."""
+    from .conf import cdn_settings
+
+    return meta if cdn_settings.PRESERVE_SOURCE_LOCATION else without_location(meta)
+
+
 # ---------------------------------------------------------------- retention
 
 
@@ -362,7 +456,9 @@ __all__ = [
     "record_source_metadata_filter",
     "ReencodeReport",
     "SourceMetadata",
+    "IPTC_LOCATION_DATASETS",
     "for_row",
+    "for_storage",
     "has_location",
     "import_provenance_only",
     "purge_expired_source_metadata",
@@ -370,4 +466,5 @@ __all__ = [
     "retention_days",
     "validate_report",
     "validate_source_metadata",
+    "without_location",
 ]

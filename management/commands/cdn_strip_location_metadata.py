@@ -27,8 +27,9 @@ transaction open and no lock held:
    ``CLAIM_SECONDS`` have passed;
 2. inspect every stored original, rendition and unreferenced image file of the
    group; re-encode the dirty originals and inspect the result;
-3. short transaction under the group lock: copy what a dirty original carries
-   into ``Image.source_metadata`` where a row may keep it and has none
+3. short transaction under the group lock: copy what a dirty original carries,
+   without the location unless ``PRESERVE_SOURCE_LOCATION`` is on, into
+   ``Image.source_metadata`` where a row may keep it and has none
    (``PRESERVE_SOURCE_METADATA``), drop the mark, and set ``is_processed`` to
    False when renditions have to be rendered again;
 4. short transaction under the group lock: check that the originals are still

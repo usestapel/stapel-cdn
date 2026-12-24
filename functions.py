@@ -358,7 +358,7 @@ def _import_from_url(payload: dict) -> dict:
         sanitize_upload,
     )
     from .models import Image
-    from .ownership import create_media, service_scope_q
+    from .ownership import create_media, service_scope_q, still_there
     from .stripping import bind_upload, needs_strip
     from .validators import validate_image_file
 
@@ -395,9 +395,9 @@ def _import_from_url(payload: dict) -> dict:
     # Content-addressed dedup, scoped to the service-owned pool (CDN-02):
     # this path runs for an opaque caller id with no user row behind it, so it
     # must not read — or hand back — an object some end user uploaded.
-    existing = Image.objects.filter(
+    existing = still_there(Image.objects.filter(
         service_scope_q(), file_hash=file_hash, type=image_type
-    ).first()
+    ).first())
     content = ContentFile(data, name=f"import_{file_hash[:16]}{ext}")
     if existing and not needs_strip(existing, content):
         return {"ref": f"{image_type}/{file_hash}"}

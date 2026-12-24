@@ -130,6 +130,7 @@ class Command(BaseCommand):
         return "copy" if others else "retype"
 
     def _apply(self, image, mode, src, dst, prefix, site_key):
+        from stapel_cdn.marks import carry
         from stapel_cdn.services import ImageProcessingService
         from stapel_cdn.stripping import unmark_group
 
@@ -140,8 +141,11 @@ class Command(BaseCommand):
             target = self._existing(image, dst)
             with transaction.atomic():
                 target.refs = list(dict.fromkeys([*(target.refs or []), *claimed]))
-                target.unreferenced_since = None
-                target.save(update_fields=["refs", "unreferenced_since", "updated_at"])
+                target.unreferenced_since = target.released_at = None
+                target.save(
+                    update_fields=["refs", "unreferenced_since", "released_at", "updated_at"]
+                )
+                carry(image, target)
                 self._drop_refs(image, kept)
             return target
 
@@ -171,6 +175,7 @@ class Command(BaseCommand):
                 target.original.save(basename, DjangoFile(handle), save=False)
             with transaction.atomic():
                 target.save()
+                carry(image, target)
                 self._drop_refs(image, kept)
         else:
             target = image
@@ -205,9 +210,13 @@ class Command(BaseCommand):
 
     @staticmethod
     def _drop_refs(image, kept):
+        from stapel_cdn.marks import release_marked
+
         image.refs = kept
         fields = ["refs", "updated_at"]
         if not kept:
-            image.unreferenced_since = timezone.now()
-            fields.append("unreferenced_since")
+            image.unreferenced_since = image.released_at = timezone.now()
+            fields += ["unreferenced_since", "released_at"]
         image.save(update_fields=fields)
+        if not kept:
+            release_marked(image)

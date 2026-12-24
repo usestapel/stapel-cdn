@@ -108,14 +108,37 @@ def possible_renditions(row) -> list[str]:
     return []
 
 
+def _remove_all_but(directory: str, keep, failures: list) -> int:
+    """Delete the files under ``directory`` except those ``keep`` names, under
+    any spelling (``stripping.same_file``)."""
+    from .storage import cdn_storage
+    from .stripping import same_file
+
+    removed = 0
+    for root, _dirs, files in os.walk(directory):
+        for filename in files:
+            path = os.path.join(root, filename)
+            name = os.path.relpath(path, settings.MEDIA_ROOT).replace(os.sep, "/")
+            if any(same_file(cdn_storage, name, other) for other in keep):
+                continue
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                failures.append(path)
+    return removed
+
+
 class RenditionRemovalFailed(OSError):
     """A derived file of an object being destroyed is still on disk."""
 
 
-def remove_derived(row) -> int:
+def remove_derived(row, keep=()) -> int:
     """Delete every file derived from ``row``; return how many were removed.
 
-    The caller decides that no other row holds these bytes (``_destroy`` asks
+    ``keep`` are stored names inside those directories that another row is
+    served from (a host with paths of its own): they stay, and so does the
+    directory. The caller decides that no other row holds these bytes (``_destroy`` asks
     ``ownership.shared_binary_exists`` first). Raises
     :class:`RenditionRemovalFailed` when anything survives — a public
     rendition left behind after an erasure is the same personal data the
@@ -126,6 +149,9 @@ def remove_derived(row) -> int:
     for rel in derived_dirs(row):
         path = absolute(rel)
         if not os.path.lexists(path):
+            continue
+        if keep:
+            removed += _remove_all_but(path, keep, failures)
             continue
         for _root, _dirs, files in os.walk(path):
             removed += len(files)

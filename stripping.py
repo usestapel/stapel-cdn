@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from . import bounds
@@ -133,6 +134,76 @@ def names_in_use(storage, names, *, besides=()) -> set:
                 if n.casefold() == stored.casefold() and same_file(storage, n, stored)
             )
     return used
+
+
+class StrayNames:
+    """Rows whose stored name is not under their own content hash, for a run
+    that deletes many rows.
+
+    Finding them scans the four media tables, once here instead of once per
+    deletion. Read again after ``REFRESH`` seconds. Usually none: the library
+    stores every upload under its hash, only a host's own rows differ.
+    """
+
+    REFRESH = 60
+
+    def __init__(self):
+        self._rows, self._read = [], None
+
+    def rows(self) -> list:
+        """``(model, pk, name)`` of each."""
+        if self._read is None or time.monotonic() - self._read > self.REFRESH:
+            self._rows = [
+                (model, pk, name)
+                for model in _media_models()
+                for pk, name in model.objects.exclude(original="")
+                .exclude(original__contains=F("file_hash")).values_list("pk", "original")
+            ]
+            self._read = time.monotonic()
+        return self._rows
+
+
+def _media_models():
+    from .models import Audio, File, Image, Video
+
+    return (Image, File, Video, Audio)
+
+
+def names_around(row, directories, strays: StrayNames | None = None) -> set:
+    """Stored names, of any media row but ``row``, that are ``row``'s own file
+    or lie under ``directories`` (relative to the storage), in any spelling.
+
+    What deleting ``row``'s files could take away from somebody else. Without
+    ``strays`` this scans, like :func:`names_in_use`. With it only rows over
+    the same hash are asked for: a file under ``row``'s hash is named by those
+    and by strays, by nobody else.
+    """
+    name = row.original.name or ""
+    own = (type(row), row.pk)
+    if strays is not None and row.file_hash and row.file_hash in name:
+        found = [
+            (model, pk, other)
+            for model in _media_models()
+            for pk, other in model.objects.filter(file_hash=row.file_hash)
+            .values_list("pk", "original")
+        ] + strays.rows()
+        folded = name.casefold()
+        prefixes = tuple(d.rstrip("/").casefold() + "/" for d in directories)
+        return {
+            other for model, pk, other in found
+            if other and (model, pk) != own
+            and (other.casefold() == folded or other.casefold().startswith(prefixes))
+        }
+    around = Q(original=name) | Q(original__iexact=name)
+    for directory in directories:
+        around |= Q(original__istartswith=directory.rstrip("/") + "/")
+    names = set()
+    for model in _media_models():
+        rows = model.objects.filter(around)
+        if type(row) is model:
+            rows = rows.exclude(pk=row.pk)
+        names.update(n for n in rows.values_list("original", flat=True) if n)
+    return names
 
 
 def is_group_directory(directory: str, file_hash: str) -> bool:
@@ -329,6 +400,8 @@ __all__ = [
     "group_filter",
     "is_group_directory",
     "mark_for",
+    "StrayNames",
+    "names_around",
     "names_in_use",
     "needs_strip",
     "replace_original",

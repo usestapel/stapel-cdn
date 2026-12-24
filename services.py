@@ -919,6 +919,15 @@ def _batch_resolve_media(ref_strings, for_update=False):
     return result
 
 
+def _siblings_holding(obj, ref_key: str) -> list:
+    """The other rows over ``obj``'s bytes that record ``ref_key``. Runs in the
+    caller's transaction and locks the group."""
+    from .ownership import lock_sibling_group
+
+    rows = lock_sibling_group(type(obj), obj.file_hash, getattr(obj, "type", None))
+    return [r for r in rows if r.pk != obj.pk and ref_key in (r.refs or [])]
+
+
 def apply_ref_sync(
     service: str,
     entity_type: str,
@@ -933,6 +942,8 @@ def apply_ref_sync(
     Returns {"added": int, "removed": int, "errors": list[str]}.
     Errors contain ref strings that could not be resolved (asset not found in CDN).
     """
+    from .marks import release_marked
+
     ref_key = f"{service}/{entity_type}/{entity_id}"
     to_remove = set(old_hashes) - set(new_hashes)
     to_add = set(new_hashes) - set(old_hashes)
@@ -952,17 +963,23 @@ def apply_ref_sync(
             if obj is None:
                 errors.append(ref_str)
                 continue
-            if ref_key in obj.refs:
+            # Usually `obj` alone. Merges and erasures move references between
+            # the rows of a group, and one left behind would hold it forever.
+            holders = [obj] if ref_key in obj.refs else []
+            holders += _siblings_holding(obj, ref_key)
+            for obj in holders:
                 obj.refs = [r for r in obj.refs if r != ref_key]
                 update_fields = ["refs", "updated_at"]
                 if not obj.refs:
                     # The LAST ref just went: the unclaimed clock restarts
                     # NOW, not at created_at — a year-old object detached
                     # this morning gets the full TTL again.
-                    obj.unreferenced_since = timezone.now()
-                    update_fields.append("unreferenced_since")
+                    obj.unreferenced_since = obj.released_at = timezone.now()
+                    update_fields += ["unreferenced_since", "released_at"]
                 obj.save(update_fields=update_fields)
-                removed += 1
+                if not obj.refs:
+                    release_marked(obj)
+            removed += bool(holders)
 
         for ref_str in to_add:
             obj = resolved.get(ref_str)
@@ -974,8 +991,8 @@ def apply_ref_sync(
                 update_fields = ["refs", "updated_at"]
                 if obj.unreferenced_since is not None:
                     # Claimed: the object is off the sweeper's clock.
-                    obj.unreferenced_since = None
-                    update_fields.append("unreferenced_since")
+                    obj.unreferenced_since = obj.released_at = None
+                    update_fields += ["unreferenced_since", "released_at"]
                 obj.save(update_fields=update_fields)
                 added += 1
 
@@ -1063,26 +1080,13 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
 
     from django.db.models import Q
 
+    from .collection import ttl_hours
     from .erasure import _destroy, _zero_counts, media_models
     from .gdpr import MediaErasureIncomplete
+    from .stripping import StrayNames
 
-    raw_ttl = cdn_settings.UNCLAIMED_TTL_HOURS
-    try:
-        ttl_hours = float(raw_ttl)
-        if ttl_hours <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        from .conf import DEFAULTS
-
-        ttl_hours = float(DEFAULTS["UNCLAIMED_TTL_HOURS"])
-        logger.warning(
-            "STAPEL_CDN['UNCLAIMED_TTL_HOURS'] is %r, not a positive number "
-            "of hours — sweeping with the shipped default %s instead",
-            raw_ttl, ttl_hours,
-        )
-
-    cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours)
-    counts = _zero_counts()
+    cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("UNCLAIMED_TTL_HOURS"))
+    counts, strays = _zero_counts(), StrayNames()
     candidates = 0
     stranded = 0
     candidate_refs: list[str] = []
@@ -1103,7 +1107,7 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
             try:
                 # Re-checked under the sibling-group lock: a claim or an
                 # upload of the same bytes may have landed since the filter.
-                _destroy(row, counts, recheck=eligible)
+                _destroy(row, counts, recheck=eligible, strays=strays)
             except MediaErasureIncomplete:
                 # _destroy logged the row; keep sweeping — a janitor that
                 # aborts on the first bad blob never reaps anything again.

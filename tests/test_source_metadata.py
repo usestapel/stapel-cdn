@@ -103,7 +103,14 @@ def _sentinel_jpeg():
 # ----------------------------------------------------------------- capture
 
 
+@pytest.fixture
+def location_kept(settings):
+    """The host keeps the location in the copy (default: it does not)."""
+    settings.STAPEL_CDN = {**settings.STAPEL_CDN, "PRESERVE_SOURCE_LOCATION": True}
+
+
 class TestCapture:
+    @pytest.mark.usefixtures("location_kept")
     def test_upload_keeps_metadata_on_the_row_and_none_in_the_file(self):
         image = _make(jpeg_with_gps(size=(64, 48)))
         meta = image.source_metadata
@@ -143,6 +150,7 @@ class TestCapture:
         meta = _make(_jpeg(exif=exif.tobytes())).source_metadata
         assert meta["exif"]["ifd2-MakerNote"] == {"omitted": "5000 bytes"}
 
+    @pytest.mark.usefixtures("location_kept")
     def test_xmp_gps_is_derived_when_exif_has_none(self):
         xmp = b"http://ns.adobe.com/xap/1.0/\x00" + XMP
         exif = PILImage.Exif()
@@ -168,6 +176,7 @@ class TestCapture:
         assert any(isinstance(v, dict) and "omitted" in v for v in meta["iptc"].values())
         assert len(json.dumps(meta).encode()) <= META_CAP
 
+    @pytest.mark.usefixtures("location_kept")
     def test_nul_and_invalid_utf8_never_reach_the_row(self):
         exif = PILImage.Exif()
         exif[0x010F] = b"Ac\x00me\xff\xfeCam"
@@ -452,6 +461,7 @@ class TestAdmin:
     def _change_page(self, user, image):
         return self._client(user).get(f"/admin/cdn/image/{image.pk}/change/")
 
+    @pytest.mark.usefixtures("location_kept")
     def test_superuser_sees_it_escaped_and_the_view_is_audited(self, audit):
         image = _make(_sentinel_jpeg())
         root = _user("root", is_staff=True, is_superuser=True)
@@ -491,6 +501,7 @@ class TestAdmin:
         assert SENTINEL in self._change_page(staff, image).content.decode()
         assert len(audit) == 1
 
+    @pytest.mark.usefixtures("location_kept")
     def test_has_location_filter_and_no_search_over_it(self, audit):
         from stapel_cdn.admin import ImageAdmin
 
@@ -544,7 +555,7 @@ class TestErasure:
 
         counts = erasure.erase("account", user.pk)
 
-        assert counts["objects_removed"] == 1
+        assert counts is None  # held is still there: no receipt (tests/test_marks.py)
         assert not Image.objects.filter(pk=orphan.pk).exists()
         held.refresh_from_db()
         assert held.uploaded_by_id is None
@@ -624,6 +635,7 @@ class TestErasure:
         assert keys
         assert {sender_id for _, sender_id in keys} == {id(get_user_model())}
 
+    @pytest.mark.usefixtures("location_kept")
     def test_the_subjects_export_carries_it(self, tmp_path):
         from stapel_cdn.gdpr import CDNGDPRProvider
 
@@ -656,6 +668,7 @@ class TestStripCommandCaptures:
         call_command("cdn_strip_location_metadata", *args, stdout=out, stderr=StringIO())
         return out.getvalue()
 
+    @pytest.mark.usefixtures("location_kept")
     def test_dry_run_counts_then_capture_then_idempotent(self, django_capture_on_commit_callbacks):
         old = _legacy(jpeg_with_gps(size=(64, 48)), "old.jpg")
         assert old.source_metadata is None
@@ -676,6 +689,7 @@ class TestStripCommandCaptures:
         old.refresh_from_db()
         assert old.source_metadata == captured
 
+    @pytest.mark.usefixtures("location_kept")
     def test_captured_metadata_survives_a_failed_rewrite(self):
         old = _legacy(jpeg_with_gps(size=(64, 48)), "old.jpg")
         with patch(

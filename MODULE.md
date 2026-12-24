@@ -46,7 +46,8 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   JPEG `shrink=8`), optional watermark via a pluggable engine (off by default). Runs
   async on Celery queues `thumbnails` (high priority) and `previews`;
   `retry_unprocessed` task re-queues stuck images, videos and recordings;
-  `sweep_unclaimed` reaps media left zero-ref past its TTL (see *Background work*).
+  `collect_released` deletes media whose last reference was released, `sweep_unclaimed`
+  reaps anything left zero-ref past its TTL (see *Background work*).
   `manage.py regenerate_media` wipes generated variants and re-runs the pipeline
   (the operational relaunch step — no compatibility file layouts are kept);
   narrow it with `--type`, `--ids 1,2 --ids 3`, `--uploaded-by <user id>` and
@@ -85,8 +86,8 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   claimed for an hour (`CLAIM_SECONDS`): other runs skip it. Stopped anywhere, a run
   after that finishes the group; a failed group is released when its run ends. It
   replaces originals irreversibly, an animated PNG by its first frame, and by default
-  copies what it removes to `Image.source_metadata` first
-  (`PRESERVE_SOURCE_METADATA`). Code that writes `original` with `QuerySet.update()` must
+  copies what it removes, except the location, to `Image.source_metadata` first
+  (`PRESERVE_SOURCE_METADATA`, `PRESERVE_SOURCE_LOCATION`). Code that writes `original` with `QuerySet.update()` must
   set `location_stripped_at=None` in the same update; code that writes an unjudged file
   into a group's directory calls `stripping.unmark_group` first. Bounds:
   `SANITIZE_TIMEOUT_S`, `SANITIZE_MAX_CONCURRENCY`, `SANITIZE_PYTHON` (set it under
@@ -117,9 +118,16 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   before such a delete.
 
   *Privacy posture, plainly.* With the defaults (`PRESERVE_SOURCE_METADATA` on,
-  `SOURCE_METADATA_RETENTION_DAYS` unset) this library **keeps the place and time every
-  owned photo was taken, and the camera, for as long as the image exists**, so that
-  operators can answer for content. The served file never carries it. Readers: holders
+  `PRESERVE_SOURCE_LOCATION` off, `SOURCE_METADATA_RETENTION_DAYS` unset) this library
+  **keeps the time every owned photo was taken, the camera, author and caption, for as
+  long as the image exists**, so that operators can answer for content, **and not the
+  place** (0.36; `source_metadata.without_location` is the exact list: the EXIF GPS
+  directory, tags and comments that embed another metadata block or mention a position,
+  the whole XMP packet, the IPTC place datasets 26, 27, 90, 92, 95, 100, 101,
+  `derived.gps`). Free text such as a caption may still name a place. Copies stored
+  before 0.36 hold the place until `manage.py cdn_drop_source_location --apply` has
+  run. `PRESERVE_SOURCE_LOCATION=true` keeps it (`checks.W024`). The served file never
+  carries any of it. Readers: holders
   of `cdn.view_image_source_metadata` (superusers implicitly) on the image change page
   and through the "location in source metadata" list filter — both audited to
   `STAPEL_ACCESS["AUDIT_SINK"]` (`cdn.source_metadata_viewed`,
@@ -397,6 +405,9 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `RETRY_UNPROCESSED_SCHEDULE` | `{"minute": "*/5"}` | Crontab kwargs for the `retry_unprocessed` safety net, consumed by `tasks.get_cdn_beat_schedule()`. |
 | `UNCLAIMED_TTL_HOURS` | `48` | Hours an upload may stay claimed by nothing before `services.sweep_unclaimed` reaps it (bytes + row). The clock is `unreferenced_since` (stamped at upload, cleared by a claim, restamped when the last ref detaches) — never `created_at`; referenced media is never swept. |
 | `SWEEP_UNCLAIMED_SCHEDULE` | `{"minute": "0"}` | Crontab kwargs for the unclaimed-media sweep, consumed by `tasks.get_cdn_beat_schedule()`. See *Background work* below. |
+| `RELEASED_TTL_HOURS` | `192` (8 days) | Hours an object is kept after its last reference was released, before `collection.collect_released` deletes it. Longer than the week between two full `cdn_claims_sync` scans, so a claim lost in delivery is asserted again first. Not applied to files of an erased account. |
+| `COLLECT_RELEASED_SCHEDULE` | `{"minute": "30"}` | Crontab kwargs for that collection, consumed by `tasks.get_cdn_collect_beat_schedule()`. |
+| `ERASURE_RETAINED_REFS` | `()` | Holders (`"<service>/<entity_type>"`) that may keep a file after its uploader's erasure. See *Erasure of an account*. |
 | `MAX_IMAGE_SIZE` | `20 * 1024 * 1024` (20 MiB) | Upload size cap, checked before hashing. |
 | `ALLOWED_IMAGE_EXTENSIONS` | `.jpg .jpeg .png .gif .webp .avif .heic .heif` | Image extension allowlist in views, serializers and `validate_image_file`. The default is exactly what a stock `pip install stapel-cdn[images]` decodes (the pyvips[binary] wheel carries jpeg/png/gif/webp/libheif), so it never trips `E004` out of the box — `.bmp` was in it until 0.17.1 and libvips has no native BMP reader at all. Widening it (`.bmp` via ImageMagick, `.tif`, `.svg`, `.jxl`, `.jp2`) is exactly what `E004` probes. |
 | `ALLOWED_VIDEO_EXTENSIONS` | `.mp4 .webm .mov .avi .mkv .3gp .m4v` | Video extension allowlist (`FileUploadSerializer`, `VideoUploadView`). A describe snapshot's `mime` comes from `metadata.VIDEO_MIME_TYPES` (`.3gp` `video/3gpp`, `.m4v` `video/mp4`), not from the host's `mime.types`; an extension added here outside that table falls back to `mimetypes`. |
@@ -565,6 +576,10 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `checks.W013` (`stapel_cdn.tasks.W013`) | Warns when this process runs a `CELERY_BEAT_SCHEDULE` for other work and it carries no `stapel_cdn.tasks.sweep_unclaimed` entry — unclaimed media then accumulates forever behind a TTL setting that says otherwise. Silent when no beat schedule exists at all (a host may sweep from cron via `manage.py cdn_sweep_unclaimed`). |
 | `checks.W022` (`stapel_cdn.tasks.W022`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but none for `stapel_cdn.tasks.retry_unprocessed`: an upload whose processing message was lost then never gets its variants. Silent with no schedule at all and with django-celery-beat, whose schedule it cannot read. |
 | `tasks.generate_thumbnails` / `tasks.generate_previews` | **No-ops when their result exists**, because `retry_unprocessed` may duplicate messages that are still queued. To force a re-render run `manage.py regenerate_media`, use the admin action, or before sending them reset `is_processed` (previews) and drop the `branch: null` entries of `variants_meta` (thumbnails). Known limits: two workers holding duplicates at the same moment both render; a lost thumbnail message is not noticed by `retry_unprocessed` once previews succeeded; an admin regeneration queued while the same image is rendering can end as a no-op. |
+| `tasks.get_cdn_collect_beat_schedule(limit=5000, time_budget=900)` | `CELERY_BEAT_SCHEDULE = {**get_cdn_beat_schedule(), **get_cdn_collect_beat_schedule(), ...}` — schedules `collect_released`. A separate function, so that an upgrade starts no deletion the host did not ask for. |
+| `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects whose **last reference was released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `released_at` is set only when a recorded reference is removed, so an object nothing ever claimed is never touched, and the task is safe in a deployment older than claims. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
+| `checks.W023` (`stapel_cdn.tasks.W023`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but neither `collect_released` nor `sweep_unclaimed`. It cannot see whether claims are in use; they are sent by other processes. |
+| `manage.py cdn_audit_orphans [--apply] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. |
 | `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
@@ -578,6 +593,33 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 Error keys: `errors.py` registers `error.400.*` / `error.413.*` / `error.404.*` keys via
 `stapel_core` `register_service_errors`; `CdnErrorKeysView.get_service_errors()` is an
 overridable listing seam.
+
+## Erasure of an account
+
+`gdpr.erasure.requested` for an account (or `CDNGDPRProvider.delete` in process):
+
+| The upload | What happens | When |
+|---|---|---|
+| nothing references it | row, original and renditions deleted | at once |
+| referenced, and somebody else uploaded the same bytes | the references move to their row, this row and its own file are deleted | at once |
+| referenced | `uploaded_by` and `PRIVATE_FIELDS` cleared, an `ErasedUpload` mark written; the file goes on serving its holder | at once |
+| ... and its last reference is released | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
+
+**The `media` part is done when nothing is left**, asked of the database after the
+deletions. Until then there is no `gdpr.section.erased` receipt; the request is kept
+in `PendingErasure` and receipted when the last marked object goes. In process,
+`delete` raises `MediaStillReferenced`, whose message counts the holders
+(`chat/message (2)`); the orchestrator records the class name and retries, and the
+marks already written stay. The holder has to release its references in its own
+erasure (a claim field emptied or its row deleted does that) and must not wait for
+`media` to be done first.
+
+A holder that rightly keeps a file after its uploader is gone (the logo of a
+workspace) goes in `STAPEL_CDN["ERASURE_RETAINED_REFS"]`: its files stay, ownerless
+and with their file name, do not keep the part open and are counted as
+`objects_retained` in the receipt.
+
+`collect_released` also retries marked objects whose deletion failed.
 
 ## Proving a holder's media survives the sweep
 

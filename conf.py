@@ -360,6 +360,23 @@ DEFAULTS = {
     # cron). checks.W013 warns when this process runs beat for other work
     # and the sweep entry is absent. Hourly is plenty against a 48 h TTL.
     "SWEEP_UNCLAIMED_SCHEDULE": {"minute": "0"},
+    # --- released media (`collection.collect_released`) -------------------
+    # Hours an object is kept after its LAST reference was released. Unlike
+    # the sweep above, the collector never touches an object nothing ever
+    # claimed, so it is safe in a deployment older than claims. 8 days: longer
+    # than the 7 between two full `cdn_claims_sync` scans, so a claim lost in
+    # delivery is asserted again before the file goes. Files of an erased
+    # account do not wait for it. An unusable value falls back to this default.
+    "RELEASED_TTL_HOURS": 192,
+    # Cadence of the collector, as crontab kwargs, consumed by
+    # `tasks.get_cdn_collect_beat_schedule()`. Nothing schedules itself;
+    # checks.W023 warns when this process runs beat without it.
+    "COLLECT_RELEASED_SCHEDULE": {"minute": "30"},
+    # Holders ("<service>/<entity_type>", as in `refs`) that legitimately keep
+    # a file after the account that uploaded it is erased, e.g. a workspace
+    # logo. Such a file loses its uploader and stays, and does not keep the
+    # account's erasure open. Empty: every reference does, until it is released.
+    "ERASURE_RETAINED_REFS": (),
     # --- location privacy ------------------------------------------------
     # Re-encode every image original BEFORE it is written so no metadata of
     # the upload (EXIF incl. GPS, XMP, IPTC, ...) reaches storage
@@ -370,12 +387,18 @@ DEFAULTS = {
     # Existing originals: `manage.py cdn_strip_location_metadata` (background).
     "STRIP_LOCATION_METADATA": True,
     # Keep what the upload carried (EXIF/GPS/XMP/IPTC, read in the sanitiser
-    # child, bounded to 64 KiB of JSON) on `Image.source_metadata` for
+    # child, bounded to 64 KiB of JSON; without the location, see the next
+    # key) on `Image.source_metadata` for
     # operators: admin only, behind the `cdn.view_image_source_metadata`
     # permission, never in a file or an API response. Erased with the row and
     # cleared when the owner is erased. False keeps nothing. Only effective
     # while STRIP_LOCATION_METADATA is on (otherwise the file keeps it).
     "PRESERVE_SOURCE_METADATA": True,
+    # Keep the location in that copy as well: GPS tags, the XMP packet, IPTC
+    # places (`source_metadata.without_location` is the exact list).
+    # checks.W024 warns while it is on. Copies stored earlier are cleaned by
+    # `manage.py cdn_drop_source_location --apply`, not by this setting.
+    "PRESERVE_SOURCE_LOCATION": False,
     # Days a row keeps its source metadata. None keeps it while the image
     # exists. Once set, `tasks.purge_source_metadata` (beat entry from
     # `get_cdn_beat_schedule()`, cadence SOURCE_METADATA_PURGE_SCHEDULE) or

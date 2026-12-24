@@ -85,7 +85,7 @@ from stapel_cdn.errors import (
     ERR_503_IMAGE_DECODER_UNAVAILABLE,
     ERR_503_IMAGE_SANITIZER_BUSY,
 )
-from stapel_cdn.ownership import dedup_scope_q, quota_exceeded
+from stapel_cdn.ownership import dedup_scope_q, quota_exceeded, still_there
 from stapel_cdn.stripping import bind_upload, needs_strip
 from stapel_cdn.validators import sniff_is_active_content, validate_image_file
 from stapel_cdn.watermarks import request_site_key
@@ -423,9 +423,9 @@ absent from `ASSET_TYPES` is a misconfiguration: this endpoint answers 400 and
 
         # Owner-scoped dedup (CDN-02): "have these bytes been seen before?"
         # is answered only about objects this caller already owns.
-        existing_image = Image.objects.filter(
+        existing_image = still_there(Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type=upload_type
-        ).first()
+        ).first())
         if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
@@ -568,9 +568,9 @@ Enforced before the body is hashed; over it the answer is 413.
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Owner-scoped dedup (CDN-02) — see ImageUploadView.
-        existing_video = Video.objects.filter(
+        existing_video = still_there(Video.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash
-        ).first()
+        ).first())
         if existing_video:
             return StapelResponse(
                 response_serializer_class(
@@ -708,9 +708,9 @@ object; over them the answer is 403.
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Owner-scoped dedup (CDN-02) — see ImageUploadView.
-        existing_audio = Audio.objects.filter(
+        existing_audio = still_there(Audio.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash
-        ).first()
+        ).first())
         if existing_audio:
             return StapelResponse(
                 response_serializer_class(
@@ -786,7 +786,9 @@ class FileExistsView(SerializerSeamMixin, APIView):
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Check if image exists
-        image = Image.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        image = still_there(
+            Image.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        )
         if image:
             return StapelResponse(
                 response_serializer_class(
@@ -798,7 +800,9 @@ class FileExistsView(SerializerSeamMixin, APIView):
             )
 
         # Check if video exists
-        video = Video.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        video = still_there(
+            Video.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        )
         if video:
             return StapelResponse(
                 response_serializer_class(
@@ -814,7 +818,9 @@ class FileExistsView(SerializerSeamMixin, APIView):
         # kinds it is meant to precede sends the caller to re-upload bytes
         # it already holds, which is the exact cost this endpoint exists to
         # avoid.
-        audio = Audio.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        audio = still_there(
+            Audio.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        )
         if audio:
             return StapelResponse(
                 response_serializer_class(
@@ -826,7 +832,9 @@ class FileExistsView(SerializerSeamMixin, APIView):
             )
 
         # Check if generic file exists
-        file_obj = File.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        file_obj = still_there(
+            File.objects.filter(file_hash=file_hash, uploaded_by=request.user).first()
+        )
         if file_obj:
             return StapelResponse(
                 response_serializer_class(
@@ -996,9 +1004,9 @@ Enforced before the body is hashed; over it the answer is 413.
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Owner-scoped dedup (CDN-02) — see ImageUploadView.
-        existing_image = Image.objects.filter(
+        existing_image = still_there(Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type="avatar"
-        ).first()
+        ).first())
         if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
@@ -1131,9 +1139,9 @@ Enforced before the body is hashed; over it the answer is 413.
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Owner-scoped dedup (CDN-02) — see ImageUploadView.
-        existing_image = Image.objects.filter(
+        existing_image = still_there(Image.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash, type=image_type
-        ).first()
+        ).first())
         if existing_image and not needs_strip(existing_image, uploaded_file):
             return StapelResponse(
                 response_serializer_class(
@@ -1463,9 +1471,9 @@ class GenericFileUploadView(SerializerSeamMixin, APIView):
         response_serializer_class = _for_caller(self.get_response_serializer_class(), request)
 
         # Owner-scoped dedup (CDN-02) — see ImageUploadView.
-        existing = File.objects.filter(
+        existing = still_there(File.objects.filter(
             dedup_scope_q(request.user), file_hash=file_hash
-        ).first()
+        ).first())
         if existing and not needs_strip(existing, uploaded_file):
             return StapelResponse(
                 response_serializer_class(

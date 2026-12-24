@@ -284,7 +284,7 @@ class TestEntitySubjects:
 
 
 class TestAccountSubject:
-    def test_erases_orphans_anonymizes_the_rest_and_receipts_counts(self, user):
+    def test_erases_orphans_disowns_the_rest_and_sends_no_receipt_yet(self, user):
         _image(user, refs=[])
         referenced = _video(user, refs=["shop/product/1"])
 
@@ -293,8 +293,7 @@ class TestAccountSubject:
         assert Image.objects.count() == 0
         referenced.refresh_from_db()
         assert referenced.uploaded_by is None
-        counts = _receipt(emit)["counts"]
-        assert counts == {"objects_removed": 1, "objects_anonymized": 1}
+        emit.assert_not_called()  # the video is still there (tests/test_marks.py)
 
     def test_audio_is_erased_too(self, user):
         """Audio was added after the provider's model loop was written, so an
@@ -312,7 +311,9 @@ class TestAccountSubject:
         second = _receipt(_request("account", user.id))
 
         assert first["counts"]["objects_removed"] == 1
-        assert second["counts"] == {"objects_removed": 0, "objects_anonymized": 0}
+        assert second["counts"] == {
+            "objects_removed": 0, "objects_anonymized": 0, "objects_retained": 0,
+        }
 
     def test_user_deleted_still_erases_and_still_receipts(self, user):
         """The deprecated event keeps working for one minor, routed through
@@ -339,7 +340,7 @@ class TestAccountSubject:
             "subject_key": str(user.id),
             "correlation_id": "corr-42",
             "receipt_id": f"media:account:{user.id}:corr-42",
-            "counts": {"objects_removed": 1, "objects_anonymized": 0},
+            "counts": {"objects_removed": 1, "objects_anonymized": 0, "objects_retained": 0},
             "user_id": str(user.id),
         }
 

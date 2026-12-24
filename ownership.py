@@ -123,6 +123,22 @@ def shared_binary_exists(instance) -> bool:
     return siblings.exists()
 
 
+def still_there(row):
+    """``row`` for a caller about to reuse it instead of storing the bytes again.
+
+    A released object may be past its grace period, with the collector about to
+    delete it before the new claim arrives, so reusing it restarts the clock.
+    None when it was deleted meanwhile: the caller then stores it like new.
+    An object nothing ever claimed is returned as it is.
+    """
+    from django.utils import timezone
+
+    if row is None or row.refs or row.released_at is None:
+        return row
+    kept = type(row).objects.filter(pk=row.pk).update(unreferenced_since=timezone.now())
+    return row if kept else None
+
+
 def lock_sibling_group(model, file_hash: str, type: str | None = None) -> list:
     """Row-lock every row serving one content-addressed blob (Postgres).
 
@@ -255,4 +271,5 @@ __all__ = [
     "quota_exceeded",
     "service_scope_q",
     "shared_binary_exists",
+    "still_there",
 ]

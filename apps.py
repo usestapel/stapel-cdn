@@ -64,6 +64,23 @@ class CdnConfig(AppConfig):
 
         register_gdpr_owner(OWNER, SUBJECT_TYPES, erase)
 
+        # After the owner: an account erasure that has to wait for a holder to
+        # release a file is remembered, and receipted when the file is gone.
+        from django.db.models.signals import post_delete
+
+        from stapel_core.comm import subscribe_action
+        from stapel_core.gdpr import ERASURE_REQUESTED
+
+        from . import marks
+        from .erasure import media_models
+
+        subscribe_action(ERASURE_REQUESTED, marks.note_open_request)
+        for media_model in media_models():
+            post_delete.connect(
+                marks.forget_marks, sender=media_model,
+                dispatch_uid=f"stapel_cdn.forget_marks:{media_model._meta.label}",
+            )
+
         # A user deleted outside the GDPR protocol (admin, shell, queryset
         # delete): media rows survive ownerless (SET_NULL), so their private
         # fields go first. Connected per user class (the model and its

@@ -11,7 +11,7 @@ from stapel_core.gdpr import register_gdpr_owner
 
 from stapel_cdn.actions import handle_user_deletion_initiated
 from stapel_cdn.erasure import OWNER, SUBJECT_TYPES, erase
-from stapel_cdn.gdpr import CDNGDPRProvider, _serialize_dates
+from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced, _serialize_dates
 from stapel_cdn.models import File, Image, Video
 from stapel_core.django.users.models import User
 
@@ -128,7 +128,8 @@ class TestDelete:
 
     def test_referenced_media_anonymized(self, user):
         video = _make_video(user, refs=['shop/product/1'])
-        CDNGDPRProvider().delete(user.id)
+        with pytest.raises(MediaStillReferenced, match=r"shop/product \(1\)"):
+            CDNGDPRProvider().delete(user.id)
         video.refresh_from_db()
         assert video.uploaded_by is None
         assert Video.objects.count() == 1
@@ -191,7 +192,7 @@ class TestHandleUserDeletedConfirmation:
             'subject_key': str(user.id),
             'correlation_id': 'corr-42',
             'receipt_id': f'media:account:{user.id}:corr-42',
-            'counts': {'objects_removed': 1, 'objects_anonymized': 0},
+            'counts': {'objects_removed': 1, 'objects_anonymized': 0, 'objects_retained': 0},
             'user_id': str(user.id),
         }
 

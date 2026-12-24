@@ -77,6 +77,13 @@ of at ``manage.py check`` / boot-smoke time.
   same for ``purge_source_metadata`` once ``SOURCE_METADATA_RETENTION_DAYS``
   is set, and ``W022`` for ``retry_unprocessed``, without which an image
   whose processing message was lost never gets its variants.
+  ``W023`` is the same for ``collect_released``, which deletes objects whose
+  last reference was released; the sweep covers those too, so either entry
+  silences it.
+* **images** (``W024``) — location is stripped from the files and kept in
+  ``Image.source_metadata`` (``PRESERVE_SOURCE_LOCATION``).
+* **erasure** (``W025``) — an ``ERASURE_RETAINED_REFS`` entry that is not
+  ``<service>/<entity_type>`` and therefore matches no reference.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -111,6 +118,9 @@ W019_SANITIZER_NOT_RUNNABLE = "stapel_cdn.images.W019"
 E020_SANITIZER_NO_IMAGE_STACK = "stapel_cdn.images.E020"
 W021_SOURCE_METADATA_PURGE_NOT_SCHEDULED = "stapel_cdn.tasks.W021"
 W022_RETRY_NOT_SCHEDULED = "stapel_cdn.tasks.W022"
+W023_COLLECT_NOT_SCHEDULED = "stapel_cdn.tasks.W023"
+W024_SOURCE_LOCATION_KEPT = "stapel_cdn.images.W024"
+W025_RETAINED_REFS_INVALID = "stapel_cdn.erasure.W025"
 
 
 @checks.register("stapel_cdn")
@@ -455,6 +465,86 @@ def check_sweep_beat_schedule(app_configs=None, **kwargs):
 
 
 @checks.register("stapel_cdn")
+def check_collect_beat_schedule(app_configs=None, **kwargs):
+    """W023 — this process runs beat and nothing deletes released media.
+
+    The same evidence and the same blind spot as W013: silent without any beat
+    schedule (a host may run ``cdn_collect_released`` from cron). Also silent
+    with the unclaimed sweep scheduled, which deletes released objects as well.
+    It cannot see whether claims are in use: in a split deployment the models
+    that send them live in other processes.
+    """
+    from django.conf import settings
+
+    from .tasks import COLLECT_TASK_NAME, SWEEP_TASK_NAME
+
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
+    tasks = {e.get("task") for e in schedule.values() if isinstance(e, dict)}
+    if not schedule or tasks & {COLLECT_TASK_NAME, SWEEP_TASK_NAME}:
+        return []
+    return [
+        checks.Warning(
+            f"CELERY_BEAT_SCHEDULE has no entry for {COLLECT_TASK_NAME}: a file "
+            "whose last reference was released (a deleted message, a replaced "
+            "photo) keeps its row and its bytes forever. Files of an erased "
+            "account are not affected; they are deleted on release.",
+            hint=(
+                "CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...} "
+                "(stapel_cdn.tasks), or run `manage.py cdn_collect_released` from "
+                "cron. It never deletes an object that nothing ever claimed."
+            ),
+            id=W023_COLLECT_NOT_SCHEDULED,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_source_location(app_configs=None, **kwargs):
+    """W024 — the location taken out of the files is kept in the database."""
+    from .conf import cdn_settings
+
+    if not (
+        cdn_settings.STRIP_LOCATION_METADATA
+        and cdn_settings.PRESERVE_SOURCE_METADATA
+        and cdn_settings.PRESERVE_SOURCE_LOCATION
+    ):
+        return []
+    return [
+        checks.Warning(
+            "STAPEL_CDN['PRESERVE_SOURCE_LOCATION'] is on: the place every photo was "
+            "taken is removed from the file and kept in Image.source_metadata, "
+            "readable with the permission cdn.view_image_source_metadata.",
+            hint="Leave it off (the default) unless operators need the coordinates. "
+                 "Copies already stored are cleaned by "
+                 "`manage.py cdn_drop_source_location --apply`.",
+            id=W024_SOURCE_LOCATION_KEPT,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_retained_refs(app_configs=None, **kwargs):
+    """W025 — an ``ERASURE_RETAINED_REFS`` entry that can match nothing."""
+    from .conf import cdn_settings
+    from .marks import is_holder_kind
+
+    raw = cdn_settings.ERASURE_RETAINED_REFS or ()
+    bad = [v for v in ((raw,) if isinstance(raw, str) else raw) if not is_holder_kind(v)]
+    if not bad:
+        return []
+    return [
+        checks.Warning(
+            f"STAPEL_CDN['ERASURE_RETAINED_REFS'] has entries that are not "
+            f"'<service>/<entity_type>': {', '.join(repr(v) for v in bad)}. They are "
+            "ignored, so files those holders keep hold account erasures open.",
+            hint="Use the first two segments of a reference as stored in `refs`, "
+                 "e.g. 'workspaces/workspace'.",
+            id=W025_RETAINED_REFS_INVALID,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
 def check_retry_beat_schedule(app_configs=None, **kwargs):
     """W022 — ``CELERY_BEAT_SCHEDULE`` has entries, none for the retry.
 
@@ -745,6 +835,12 @@ __all__ = [
     "W013_SWEEP_NOT_SCHEDULED",
     "W014_UPLOAD_TYPE_NOT_CONFIGURED",
     "W022_RETRY_NOT_SCHEDULED",
+    "W023_COLLECT_NOT_SCHEDULED",
+    "W024_SOURCE_LOCATION_KEPT",
+    "W025_RETAINED_REFS_INVALID",
+    "check_collect_beat_schedule",
+    "check_retained_refs",
+    "check_source_location",
     "check_describe_seam",
     "check_dedup_scope",
     "check_media_kinds",

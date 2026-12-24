@@ -236,7 +236,7 @@ class TestInterruption:
         self._kill(step, how)
         assert counts()["failed"] == 0
         assert_settled(image)
-        assert image.source_metadata["derived"]["gps"]["lat"] == 52.52
+        assert image.source_metadata["derived"] == {"camera": {"make": "AcmeCam"}}  # no gps
 
     @pytest.mark.parametrize("label,step,how", STEPS, ids=[s[0] for s in STEPS])
     def test_an_original_that_changes_its_extension(self, settings, tiny_heic_bytes, label, step, how):
@@ -657,7 +657,7 @@ class TestReuse:
         image.refresh_from_db()
         assert image.original_size == len(content(image))
         assert (image.original_width, image.original_height) == (48, 64)
-        assert image.source_metadata["derived"]["gps"]["lat"] == 52.52
+        assert image.source_metadata["derived"] == {"camera": {"make": "AcmeCam"}}  # no gps
         queued.assert_called_once_with(image.pk)
         assert not image.is_processed
         # The renditions are not judged yet, so the group stays queued ...
