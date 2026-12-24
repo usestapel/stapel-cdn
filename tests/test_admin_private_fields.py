@@ -24,6 +24,7 @@ from PIL import Image as PILImage
 from stapel_cdn.admin import ImageAdmin, PrivateFieldsAdminMixin, touches_private_field
 from stapel_cdn.models import Image
 from stapel_cdn.tests.test_source_metadata import (  # noqa: F401 -- fixtures
+    location_kept,
     SENTINEL,
     _make,
     _media,
@@ -32,7 +33,7 @@ from stapel_cdn.tests.test_source_metadata import (  # noqa: F401 -- fixtures
     admin_site,
 )
 
-pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("admin_site")]
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("admin_site", "location_kept")]
 
 
 @pytest.fixture
