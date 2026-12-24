@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.36.0] - 2026-12-24
 
 Minor. **Files are deleted that were kept before, and an account erasure is
 reported as done later than before.** Migrations `0015_released_media` and
@@ -128,7 +128,8 @@ Media that nothing ever claimed is not touched by any of this.
    (48 h), files older than claims included. The sweep is a separate decision,
    for hosts where every holder sends claims. For the retry alone take
    `get_cdn_beat_schedule()["cdn-retry-unprocessed-images"]`. A host that already
-   runs the sweep needs no collection: the sweep takes released files too.
+   runs the sweep needs no collection: the sweep takes released files too. Pause
+   it during the roll-out, for the reason above.
 4. **`cdn_strip_location_metadata` now destroys the coordinates of old originals
    for good.** It re-encodes the original, and the copy it keeps in
    `Image.source_metadata` no longer holds the location. A host that needs the
