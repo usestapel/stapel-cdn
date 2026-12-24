@@ -33,7 +33,6 @@ from django.conf import settings
 from django.core.files import File as DjangoFile
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
-from django.utils import timezone
 
 
 class Command(BaseCommand):
@@ -68,7 +67,7 @@ class Command(BaseCommand):
 
         rows = [
             image
-            for image in Image.objects.filter(type=src).order_by("pk")
+            for image in Image.objects.filter(type=src, deleting_since__isnull=True).order_by("pk")
             if any(str(ref).startswith(prefix) for ref in (image.refs or []))
         ]
         plan = {"retype": 0, "copy": 0, "merge": 0}
@@ -132,6 +131,7 @@ class Command(BaseCommand):
         return "copy" if others else "retype"
 
     def _apply(self, image, mode, src, dst, prefix, site_key):
+        from stapel_cdn.collection import STAMPS, keep, looks_never_claimed
         from stapel_cdn.marks import carry
         from stapel_cdn.services import ImageProcessingService
         from stapel_cdn.stripping import unmark_group
@@ -142,11 +142,12 @@ class Command(BaseCommand):
         if mode == "merge":
             target = self._existing(image, dst)
             with transaction.atomic():
+                never_claimed = looks_never_claimed(target)
                 target.refs = list(dict.fromkeys([*(target.refs or []), *claimed]))
                 target.unreferenced_since = target.released_at = None
-                target.save(
-                    update_fields=["refs", "unreferenced_since", "released_at", "updated_at"]
-                )
+                if never_claimed:
+                    keep(target)
+                target.save(update_fields=["refs", *STAMPS, "updated_at"])
                 carry(image, target)
                 self._drop_refs(image, kept)
             return target
@@ -212,12 +213,13 @@ class Command(BaseCommand):
 
     @staticmethod
     def _drop_refs(image, kept):
+        from stapel_cdn.collection import release
         from stapel_cdn.marks import release_marked
 
         image.refs = kept
         fields = ["refs", "updated_at"]
         if not kept:
-            image.unreferenced_since = image.released_at = timezone.now()
+            release(image)
             fields += ["unreferenced_since", "released_at"]
         image.save(update_fields=fields)
         if not kept:

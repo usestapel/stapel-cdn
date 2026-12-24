@@ -1242,7 +1242,9 @@ default is `("avatar",)`; anything else answers
 
         # Get random image of this type
         image = (
-            Image.objects.filter(type=image_type, is_processed=True)
+            Image.objects.filter(
+                type=image_type, is_processed=True, deleting_since__isnull=True
+            )
             .order_by("?")
             .first()
         )
@@ -1330,6 +1332,8 @@ def _batch_resolve_media(ref_strings, for_update=False):
         if for_update:
             qs = qs.select_for_update()
         for obj in qs:
+            if obj.deleting_since:
+                continue
             key = (obj.type, obj.file_hash)
             if key in image_lookups and image_lookups[key] not in result:
                 result[image_lookups[key]] = obj
@@ -1342,6 +1346,8 @@ def _batch_resolve_media(ref_strings, for_update=False):
         if for_update:
             qs = qs.select_for_update()
         for obj in qs:
+            if obj.deleting_since:
+                continue
             if obj.file_hash in video_lookups and video_lookups[obj.file_hash] not in result:
                 result[video_lookups[obj.file_hash]] = obj
 
@@ -1353,6 +1359,8 @@ def _batch_resolve_media(ref_strings, for_update=False):
         if for_update:
             qs = qs.select_for_update()
         for obj in qs:
+            if obj.deleting_since:
+                continue
             if obj.file_hash in file_lookups and file_lookups[obj.file_hash] not in result:
                 result[file_lookups[obj.file_hash]] = obj
 
@@ -1824,7 +1832,9 @@ class ImageOriginalView(APIView):
         },
     )
     def get(self, request, image_type, file_hash):  # noqa: R007
-        rows = Image.objects.filter(type=image_type, file_hash=file_hash)
+        rows = Image.objects.filter(
+            type=image_type, file_hash=file_hash, deleting_since__isnull=True
+        )
         if not IsServiceRequest().has_permission(request, self):
             rows = rows.filter(uploaded_by=request.user)
         image = rows.first()

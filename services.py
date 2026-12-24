@@ -967,6 +967,7 @@ def apply_ref_sync(
     Returns {"added": int, "removed": int, "errors": list[str]}.
     Errors contain ref strings that could not be resolved (asset not found in CDN).
     """
+    from .collection import release
     from .marks import is_marked, release_marked
 
     ref_key = f"{service}/{entity_type}/{entity_id}"
@@ -999,7 +1000,8 @@ def apply_ref_sync(
                     # The LAST ref just went: the unclaimed clock restarts
                     # NOW, not at created_at — a year-old object detached
                     # this morning gets the full TTL again.
-                    obj.unreferenced_since = obj.released_at = timezone.now()
+                    # Not at all on a row that is kept (collection.keep).
+                    release(obj)
                     update_fields += ["unreferenced_since", "released_at"]
                 obj.save(update_fields=update_fields)
                 if not obj.refs:
@@ -1125,7 +1127,9 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
         # `refs=[]` is a belt-and-braces guard so a row whose stamp went
         # stale through some path outside apply_ref_sync is still never
         # reaped while anything references it.
-        eligible = Q(refs=[], unreferenced_since__lt=cutoff)
+        eligible = Q(
+            refs=[], unreferenced_since__lt=cutoff, uncollectable_since__isnull=True
+        )
         # And what an interrupted deletion left (_destroy).
         rows = model.objects.filter(eligible | Q(deleting_since__isnull=False))
         for row in rows.iterator():

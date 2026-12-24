@@ -411,3 +411,43 @@ class TestAFoldAndTheCollector:
             }))
             (left,) = File.objects.filter(uploaded_by=owners["keeper"])
             assert left.pk != rows[ending].pk and os.path.exists(left.original.path)
+
+    @pytest.mark.parametrize("how", ["commands", "0.35", "entity"])
+    @pytest.mark.parametrize("held", ["keeper", "guest"])
+    def test_a_later_release_does_not_free_a_fold_of_something_never_claimed(self, held, how):
+        """One copy was held at the merge, the other never claimed. Unmerged,
+        the second one stays; so do the bytes after the fold."""
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released, collect_released_before_upgrade
+        from stapel_cdn.erasure import erase
+        from stapel_cdn.gdpr import CDNGDPRProvider
+        from stapel_cdn.services import apply_ref_sync, sweep_unclaimed
+        from stapel_cdn.tests.test_collection import HASH, store, user
+
+        guest, survivor = user("l-guest"), user("l-survivor")
+        rows = {"keeper": store(owner=survivor), "guest": store(owner=guest)}
+        model, now = type(rows["keeper"]), timezone.now()
+        uploaded = now - timedelta(days=90)
+        model.objects.update(created_at=uploaded, unreferenced_since=uploaded)
+        model.objects.filter(pk=rows[held].pk).update(refs=["rec/recording/5"], unreferenced_since=None)
+        handle_user_merged(MagicMock(payload={
+            "from_user_id": str(guest.pk), "into_user_id": str(survivor.pk),
+        }))
+        if how == "entity":
+            assert erase("recording", "5")["objects_kept_referenced"] == 1
+        else:
+            apply_ref_sync("rec", "recording", "5", [f"file/{HASH}"], [])
+        kept = model.objects.get()
+        assert kept.refs == [] and kept.unreferenced_since is None and kept.released_at is None
+        old = now - timedelta(days=30)
+        if how == "0.35":  # writes the one stamp it knows
+            model.objects.update(unreferenced_since=old)
+        collect_released()
+        collect_released_before_upgrade(since=now - timedelta(days=4000), dry_run=False)
+        sweep_unclaimed()
+        assert model.objects.filter(pk=kept.pk).exists()
+        CDNGDPRProvider().delete(survivor.pk)
+        assert not model.objects.exists()

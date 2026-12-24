@@ -177,9 +177,9 @@ def create_media(model, **fields):
     try:
         with transaction.atomic():
             group = lock_sibling_group(model, fields["file_hash"], fields.get("type"))
-            owner = getattr(fields.get("uploaded_by"), "pk", None)
+            owner = getattr(fields.get("uploaded_by"), "pk", None)  # None: the service pool
             for row in group:
-                if row.deleting_since and not row.refs and owner and row.uploaded_by_id == owner:
+                if row.deleting_since and not row.refs and row.uploaded_by_id == owner:
                     finish_deletion(row)
             return model.objects.create(**fields)
     except IntegrityError:
@@ -188,14 +188,16 @@ def create_media(model, **fields):
         # path -- hand back the row that exists.
         lookup = {k: fields[k] for k in ("file_hash", "type", "uploaded_by") if k in fields}
         existing = model.objects.filter(**lookup).first()
-        if existing is None:
+        if existing is None or existing.deleting_since:
             raise
         upload = fields.get("original")
         if getattr(upload, "_stapel_sanitized", False):
             from .stripping import bind_upload, needs_strip
 
             if needs_strip(existing, upload):
-                return bind_upload(existing, upload) or existing
+                existing = bind_upload(existing, upload)
+                if existing is None:
+                    raise  # deleted meanwhile
         return existing
 
 

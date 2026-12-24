@@ -367,6 +367,19 @@ class TestInsideACallersTransaction:
 
 
 class TestWhereAClaimIsRecorded:
+    def test_an_erasures_references_do_not_make_somebody_elses_copy_collectable(self, commit):
+        """That copy was never claimed itself; it takes the references over."""
+        owner, other = user("a"), user("b")
+        store(owner=owner, name="a.pdf")
+        claim(f"file/{HASH}")
+        theirs = store(owner=other, name="b.pdf")
+        commit(ask, owner)
+        theirs.refresh_from_db()
+        assert theirs.refs and theirs.uncollectable_since
+        commit(release, f"file/{HASH}")
+        theirs.refresh_from_db()
+        assert theirs.unreferenced_since is None and theirs.released_at is None
+
     def test_not_on_an_erased_accounts_row_when_there_is_another(self, commit, receipts, media_root):  # noqa: F811
         """Else somebody else's message keeps the erasure open."""
         owner, other = user("a"), user("b")

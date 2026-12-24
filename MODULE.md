@@ -611,6 +611,11 @@ and row in a second transaction; when there is a caller's transaction, it puts i
 off to that one's commit. A row with `deleting_since` may be without files: claims,
 dedup and merges avoid it, and the next collection, sweep or erasure finishes it.
 **A query of your own that picks a row to reuse has to exclude it.**
+
+A row with `uncollectable_since` absorbed bytes that nothing ever claimed
+(`collection.keep`); a release starts no clock on it, and only the erasure of its owner
+(or of the `file` ref) deletes it. Code of yours that releases a last reference calls
+`collection.release(row)`.
 Core's comm handler is such a caller, so `erase` returns `None` there and
 `marks.note_open_request`, the next subscriber of the same event, sends the receipt.
 

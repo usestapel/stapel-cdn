@@ -16,6 +16,7 @@ from stapel_core.django.users.models import User
 from stapel_cdn import collection
 from stapel_cdn.collection import collect_released
 from stapel_cdn.conf import cdn_settings
+from stapel_cdn.gdpr import MediaErasureIncomplete
 from stapel_cdn.models import Audio, File, Image, Video
 from stapel_cdn.services import ImageProcessingService, apply_ref_sync
 from stapel_cdn.storage import OverwriteStorage
@@ -453,12 +454,14 @@ class TestAnInterruptedDeletion:
         row.refresh_from_db()
         assert row.refs == []
 
-    def test_the_same_bytes_uploaded_again_are_stored(self):
+    @pytest.mark.parametrize("owned", [True, False])
+    def test_the_same_bytes_uploaded_again_are_stored(self, owned):
         from django.core.files.uploadedfile import SimpleUploadedFile
 
         from stapel_cdn.ownership import create_media, still_there
+        from stapel_cdn.services import apply_ref_sync
 
-        owner = user("again")
+        owner = user("again") if owned else None  # None: cdn.import_from_url
         row = self._interrupted(owner=owner)
         assert still_there(row) is None
         new = create_media(
@@ -467,6 +470,66 @@ class TestAnInterruptedDeletion:
         )
         assert not File.objects.filter(pk=row.pk).exists()
         assert new.deleting_since is None and os.path.exists(new.original.path)
+        apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"])
+        collection.collect_released()
+        assert exists(new) and os.path.exists(new.original.path)
+
+    def test_an_upload_is_never_answered_with_it(self):
+        """Claimed by a process of the previous release, it cannot be finished."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.db import IntegrityError
+
+        from stapel_cdn.ownership import create_media
+        from stapel_cdn.stripping import bind_upload
+
+        row = self._interrupted()
+        assert bind_upload(row, None) is None
+        File.objects.filter(pk=row.pk).update(refs=["chat/message/1"])
+        with pytest.raises(IntegrityError):
+            create_media(
+                File, original=SimpleUploadedFile("again.pdf", b"bytes"), file_hash=HASH,
+                uploaded_by=None, original_filename="again.pdf",
+            )
+
+    def test_a_claim_of_the_previous_release_is_kept_and_reported(self, caplog):
+        row = self._interrupted()
+        File.objects.filter(pk=row.pk).update(refs=["chat/message/1"])
+        with caplog.at_level("ERROR", logger="stapel_cdn.erasure"):
+            collection.collect_released()
+        row.refresh_from_db()
+        assert row.deleting_since is None and row.refs == ["chat/message/1"]
+        assert f"File {row.pk} was claimed" in caplog.text
+
+    def test_nothing_serves_it(self, client):
+        from stapel_cdn.access import owners_by_ref
+        from stapel_cdn.services import _batch_resolve_media
+        from stapel_cdn.views import _batch_resolve_media as in_views
+
+        self._interrupted(owner=user("s"))
+        ref = f"file/{HASH}"
+        assert owners_by_ref([ref]) == {}
+        assert _batch_resolve_media([ref]) == {} and in_views([ref]) == {}
+
+    @pytest.mark.parametrize("works", [True, False])
+    def test_an_ownerless_one_does_not_stop_another_accounts_erasure(self, works):
+        """The database allows one ownerless row per content."""
+        from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced
+        from stapel_cdn.services import apply_ref_sync
+
+        old = self._interrupted()
+        owner = user("second")
+        mine = store(owner=owner, name="mine.pdf")
+        apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"])
+        failing = patch("stapel_cdn.erasure._unlink", side_effect=MediaErasureIncomplete("x"))
+        with pytest.raises(MediaStillReferenced):
+            if works:
+                CDNGDPRProvider().delete(owner.pk)
+            else:
+                with failing:
+                    CDNGDPRProvider().delete(owner.pk)
+        mine.refresh_from_db()
+        assert exists(old) is not works and (mine.uploaded_by_id is None) is works
+        assert mine.refs == ["chat/message/1"] and os.path.exists(mine.original.path)
 
     @pytest.mark.parametrize("job", ["collect", "sweep", "erasure"])
     def test_a_later_run_finishes_it(self, job, media_root):

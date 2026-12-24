@@ -105,15 +105,16 @@ def disown(row, subject: str, counts: dict) -> None:
     """Take an erased account off one of its uploads.
 
     When somebody else holds the same bytes as an upload of their own, the
-    references move to that row and this one is left unreferenced, to be destroyed: a group records its claims
-    on one row, so without this another person's message would keep the erased
-    account's. Otherwise a referenced row stays, ownerless and marked
+    references move to that row and this one is left unreferenced, to be
+    destroyed: a group records its claims on one row, so without this another
+    person's message would keep the erased account's. Otherwise a referenced row stays, ownerless and marked
     (``stapel_cdn.marks``), until its last reference goes.
     """
     from django.db import transaction
     from django.utils import timezone
 
     from . import marks
+    from .collection import STAMPS, keep, looks_never_claimed
     from .ownership import lock_sibling_group
 
     model = type(row)
@@ -125,6 +126,8 @@ def disown(row, subject: str, counts: dict) -> None:
         others = [r for r in group if r.pk != row.pk and r.deleting_since is None]
         marks.mark(row, subject)
         if row.refs and not others:
+            if not _free_service_slot(group):
+                return  # still theirs and marked: the erasure stays open
             row.uploaded_by = None
             fields = ["uploaded_by", *getattr(model, "PRIVATE_FIELDS", ())]
             for field in fields[1:]:
@@ -136,14 +139,37 @@ def disown(row, subject: str, counts: dict) -> None:
             # Somebody's own copy before one another erased account left.
             marked = {r.pk for r in others if marks.is_marked(r)}
             keeper = min(others, key=lambda r: (r.pk in marked, r.created_at, r.pk))
+            never_claimed = looks_never_claimed(keeper)
             keeper.refs = list(dict.fromkeys([*(keeper.refs or []), *row.refs]))
             keeper.unreferenced_since = keeper.released_at = None
-            keeper.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+            if never_claimed:
+                keep(keeper)
+            keeper.save(update_fields=["refs", *STAMPS, "updated_at"])
             if keeper.pk in marked:
                 marks.mark(keeper, subject)
             row.refs = []
             row.unreferenced_since = row.released_at = timezone.now()
             row.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+
+
+def _free_service_slot(group) -> bool:
+    """Whether a row of the locked ``group`` can lose its owner: the database
+    allows one ownerless row per content. One that is being deleted is finished
+    here; False when that does not work out now."""
+    from django.db import transaction
+
+    from .gdpr import MediaErasureIncomplete
+
+    for row in group:
+        if row.uploaded_by_id is None:
+            if not row.deleting_since or row.refs:
+                return False
+            try:
+                with transaction.atomic():
+                    finish_deletion(row)
+            except MediaErasureIncomplete:
+                return False  # logged
+    return True
 
 
 def erase_file(ref: str) -> dict | None:
@@ -226,13 +252,16 @@ def erase_entity(entity_type: str, entity_id: str) -> dict | None:
             row.refs = [r for r in row.refs if r not in matching]
             counts["refs_removed"] += len(matching)
             fields = ["refs", "updated_at"]
-            if row.refs:
+            if row.refs or row.uncollectable_since:
+                # Kept too when its bytes may be in use without a claim.
                 counts["objects_kept_referenced"] += 1
             else:
                 marks.mark(row, subject)
                 row.unreferenced_since = row.released_at = timezone.now()
                 fields += ["unreferenced_since", "released_at"]
             row.save(update_fields=fields)
+            if row.uncollectable_since and not row.refs:
+                marks.release_marked(row)  # its uploader was erased: goes now
     for model in media_models():
         # These, and what an earlier attempt could not delete.
         for row in list(marks.marked_rows(model, subject).filter(refs=[])):
@@ -430,6 +459,13 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
             # Only a process of the previous release, which does not know the
             # state, can have claimed it.
             rows.update(deleting_since=None)
+            name = row.original.name
+            if name and not row.original.storage.exists(name):
+                logger.error(
+                    "cdn: %s %s was claimed by a process of the previous release after its "
+                    "file was deleted; it is referenced by %s and has no original",
+                    model.__name__, pk, row.refs,
+                )
             return False
         done = finish_deletion(row, strays)
     for key, value in done.items():

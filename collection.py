@@ -80,7 +80,10 @@ def released_q(now=None) -> Q:
     the later, true moment.
     """
     cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("RELEASED_TTL_HOURS"))
-    return Q(refs=[], released_at__isnull=False, unreferenced_since__lt=cutoff)
+    return Q(
+        refs=[], released_at__isnull=False, uncollectable_since__isnull=True,
+        unreferenced_since__lt=cutoff,
+    )
 
 
 def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -> dict:
@@ -146,11 +149,33 @@ def looks_never_claimed(row) -> bool:
     return clock is None or clock <= row.created_at + UPLOAD_SKEW
 
 
+def keep(row, since=None) -> None:
+    """Take ``row`` off every clock for good (the caller saves :data:`STAMPS`).
+
+    For a row on which references meet bytes that nothing ever claimed. Once the
+    references go it would look released, while a holder that sends no claims
+    may still use the bytes. Only an erasure deletes it.
+    """
+    row.uncollectable_since = row.uncollectable_since or since or timezone.now()
+    row.unreferenced_since = row.released_at = None
+
+
+def release(row) -> None:
+    """The stamps of a row whose last reference went (the caller saves them)."""
+    now = None if row.uncollectable_since else timezone.now()
+    row.unreferenced_since = row.released_at = now
+
+
+#: What :func:`keep` and :func:`release` write.
+STAMPS = ("unreferenced_since", "released_at", "uncollectable_since")
+
+
 def released_before_upgrade_q(since, now=None) -> Q:
     cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("RELEASED_TTL_HOURS"))
     return Q(
         refs=[],
         released_at__isnull=True,
+        uncollectable_since__isnull=True,
         unreferenced_since__gt=since,
         unreferenced_since__lt=cutoff,
     ) & Q(unreferenced_since__gt=F("created_at") + UPLOAD_SKEW)
@@ -253,7 +278,9 @@ __all__ = [
     "collect_released",
     "collect_released_before_upgrade",
     "find_released_before_upgrade",
+    "keep",
     "looks_never_claimed",
+    "release",
     "released_q",
     "ttl_hours",
 ]

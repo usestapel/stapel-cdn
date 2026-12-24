@@ -40,8 +40,8 @@ Media that nothing ever claimed is not touched by any of this.
   and no upload uses it.
 - **A claim that lands while a recording or a workspace is erased is kept**, and
   so is its file. The references were edited on a row read without a lock.
-- **`user.merged` keeps a file nothing ever claimed out of the collection** when
-  the surviving account's copy had been released.
+- **`user.merged` keeps a file nothing ever claimed out of the collection**, also
+  when the other account's copy is held at the merge and released later.
 - A new claim is not recorded on an erased account's row when somebody else has a
   row over the same bytes, so it no longer keeps that erasure open.
 - **A deleted original is checked to be gone.** A storage whose `delete` neither
@@ -81,6 +81,7 @@ Media that nothing ever claimed is not touched by any of this.
 - `released_at` on the four media models: when the last reference was released;
   NULL while something holds the object and on one nothing ever claimed. Not in
   any API answer. `deleting_since`, likewise: the deletion has started.
+  `uncollectable_since`: see Known limits.
 - `collection.collect_released`, the task of that name,
   `tasks.get_cdn_collect_beat_schedule()`, `manage.py cdn_collect_released`.
 - `manage.py cdn_audit_orphans`: files released before this version. Dry run
@@ -112,7 +113,13 @@ Media that nothing ever claimed is not touched by any of this.
    interruption. With 300,000 images and 300,000 files on a local PostgreSQL:
    0.1 s each. To go back, deploy the old code first; the migrations may
    stay.
-3. **Schedule the collection, and only it**: add `**get_cdn_collect_beat_schedule()`
+3. **Only once EVERY process runs this version, schedule the collection, and only
+   it.** The same goes for step 5's `--apply`. A process of the previous version
+   does not see that a deletion has started and can claim such a file; the
+   reference then survives and the file may not. An erasure that is interrupted
+   during the roll-out has the same exposure, and no setting avoids it. When this
+   version meets such a row it keeps it, and logs an ERROR with the row's id if the
+   original is gone. Add `**get_cdn_collect_beat_schedule()`
    to your `CELERY_BEAT_SCHEDULE`, or run `manage.py cdn_collect_released` from
    cron (`--dry-run` counts first). **Do not add `get_cdn_beat_schedule()` for
    this.** That one schedules `retry_unprocessed` and **`sweep_unclaimed`** (and
@@ -166,8 +173,8 @@ Media that nothing ever claimed is not touched by any of this.
   removed) leaves its row with `deleting_since` set, possibly without files. The
   next `collect_released`, `sweep_unclaimed` or erasure finishes it. Until then
   the object counts as gone: a claim answers "not found" and the same bytes
-  uploaded again are stored anew. A process still running the previous version
-  does not know the state and can claim such a row.
+  uploaded again are stored anew; that upload fails while the old file cannot be
+  removed.
 - **If the row of `cdn_erasure_salt` is lost while an erasure is open**, no erasure
   is answered any more (`ErasureSaltMissing`), because its files could not be
   found again. Restore that row (id 1) from a backup. Without a backup: open
@@ -176,10 +183,13 @@ Media that nothing ever claimed is not touched by any of this.
   `ERASURE_RETAINED_REFS` holder do not go that way; delete those `ErasedUpload`
   rows by hand. When it and `PendingErasure` are both empty, a new salt is
   created and the refused erasures can be asked for again.
-- When `user.merged` folds two uploads of the same bytes and nothing ever claimed
-  one of them, the row that stays may be left without a clock
-  (`unreferenced_since` NULL). No job deletes it, the sweep included, until
-  something claims it and lets go.
+- **Some rows are kept until their owner is erased** (`uncollectable_since` set).
+  When `user.merged`, an erasure or `retype_images` moves references onto a row
+  over the same bytes, or folds two such rows, and nothing ever claimed one of
+  them, somebody may use the bytes without a claim. No release makes such a row
+  collectable: `collect_released`, `cdn_audit_orphans` and `sweep_unclaimed` leave
+  it. The erasure of a recording or a workspace removes its references and leaves
+  the file.
 - When `user.merged` folds two rows over the same bytes, a file the guest had
   under another name stays on disk without a row.
 - While an erasure is open, `PendingErasure` holds the account id next to its

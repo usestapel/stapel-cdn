@@ -356,7 +356,8 @@ def bind_upload(existing, upload):
     replaced by the clean one under the group lock, and an image's renditions
     are rendered again in the background, overwritten in place. The row stays
     unmarked, because only the command judges the whole group. Returns the
-    refreshed row, or None when it was deleted meanwhile (store a new one).
+    refreshed row, or None when it was deleted, or its deletion started,
+    meanwhile (store a new one).
     Raises ``OriginalNameTaken`` (a refusal) like :func:`replace_original`.
     """
     from .models import Image, enqueue_image_processing
@@ -366,7 +367,7 @@ def bind_upload(existing, upload):
     with transaction.atomic():
         rows = lock_sibling_group(model, existing.file_hash, getattr(existing, "type", None))
         row = next((r for r in rows if r.pk == existing.pk), None)
-        if row is None:
+        if row is None or row.deleting_since:
             return None
         if row.location_stripped_at is None:
             name = row.original.name

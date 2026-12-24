@@ -236,7 +236,7 @@ def select_images(*, image_type=None, ids=(), uploaded_by=None, refs=()):
     """
     from stapel_cdn.models import Image
 
-    qs = Image.objects.all().order_by("pk")
+    qs = Image.objects.filter(deleting_since__isnull=True).order_by("pk")
     if image_type:
         qs = qs.filter(type=image_type)
     pks = _parse_ids(ids)

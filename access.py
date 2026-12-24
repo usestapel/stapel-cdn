@@ -197,7 +197,7 @@ def owners_by_ref(refs: Iterable[str]) -> dict[str, set]:
         q = Q()
         for image_type, file_hash in images:
             q |= Q(type=image_type, file_hash=file_hash)
-        for image_type, file_hash, owner in Image.objects.filter(q).values_list(
+        for image_type, file_hash, owner in Image.objects.filter(q, deleting_since__isnull=True).values_list(
             "type", "file_hash", "uploaded_by_id"
         ):
             ref = images.get((image_type, file_hash))
@@ -207,7 +207,7 @@ def owners_by_ref(refs: Iterable[str]) -> dict[str, set]:
         if not lookups:
             continue
         for file_hash, owner in model.objects.filter(
-            file_hash__in=list(lookups)
+            file_hash__in=list(lookups), deleting_since__isnull=True
         ).values_list("file_hash", "uploaded_by_id"):
             out.setdefault(lookups[file_hash], set()).add(owner)
     return out

@@ -378,6 +378,15 @@ class Image(models.Model):
         editable=False,
         help_text="When the deletion of this object started; a later run finishes it",
     )
+    # Set when references met bytes that nothing ever claimed on this one row
+    # (``collection.keep``). Somebody may use those without a claim, so a later
+    # release starts no clock: the row stays until its owner is erased.
+    uncollectable_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When it was joined with bytes nothing ever claimed; not collected since",
+    )
 
     class Meta:
         db_table = "cdn_image"
@@ -828,6 +837,15 @@ class Video(models.Model):
         editable=False,
         help_text="When the deletion of this object started; a later run finishes it",
     )
+    # Set when references met bytes that nothing ever claimed on this one row
+    # (``collection.keep``). Somebody may use those without a claim, so a later
+    # release starts no clock: the row stays until its owner is erased.
+    uncollectable_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When it was joined with bytes nothing ever claimed; not collected since",
+    )
 
     class Meta:
         db_table = "cdn_video"
@@ -1028,6 +1046,15 @@ class File(models.Model):
         blank=True,
         editable=False,
         help_text="When the deletion of this object started; a later run finishes it",
+    )
+    # Set when references met bytes that nothing ever claimed on this one row
+    # (``collection.keep``). Somebody may use those without a claim, so a later
+    # release starts no clock: the row stays until its owner is erased.
+    uncollectable_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When it was joined with bytes nothing ever claimed; not collected since",
     )
 
     class Meta:
@@ -1258,6 +1285,15 @@ class Audio(models.Model):
         blank=True,
         editable=False,
         help_text="When the deletion of this object started; a later run finishes it",
+    )
+    # Set when references met bytes that nothing ever claimed on this one row
+    # (``collection.keep``). Somebody may use those without a claim, so a later
+    # release starts no clock: the row stays until its owner is erased.
+    uncollectable_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When it was joined with bytes nothing ever claimed; not collected since",
     )
 
     class Meta:

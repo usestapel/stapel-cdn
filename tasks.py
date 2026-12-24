@@ -394,6 +394,7 @@ def retry_unprocessed():
     stuck_images = Image.objects.filter(
         is_processed=False,
         created_at__lt=cutoff,
+        deleting_since__isnull=True,
     )
     for image in stuck_images:
         logger.info(f"Retrying unprocessed image {image.id} ({image.file_hash[:8]})")
@@ -402,14 +403,16 @@ def retry_unprocessed():
         _send(generate_previews, "PREVIEWS_QUEUE", args=(image.id,))
         retried += 1
 
-    stuck_videos = Video.objects.filter(is_processed=False, created_at__lt=cutoff)
+    stuck_videos = Video.objects.filter(
+        is_processed=False, created_at__lt=cutoff, deleting_since__isnull=True
+    )
     for video in stuck_videos:
         logger.info("Retrying unprocessed video %s (%s)", video.id, video.file_hash[:8])
         process_video_async.delay(video.id)
         retried += 1
 
     stuck_audio = Audio.objects.filter(
-        preview_b64="", meta_reason="", created_at__lt=cutoff
+        preview_b64="", meta_reason="", created_at__lt=cutoff, deleting_since__isnull=True
     )
     for audio in stuck_audio:
         logger.info("Retrying unprocessed audio %s (%s)", audio.id, audio.file_hash[:8])

@@ -101,31 +101,26 @@ def _fold_refs(keeper, duplicate) -> None:
     accumulated name content the survivor is about to own; dropping them
     would make the object look unreferenced and eligible for the next purge.
     When nothing ever claimed one of them, it may be in use by a holder that
-    sends no claims, so the row that stays must not look released to anybody:
-    not to ``collect_released`` (``released_at``), nor to the audit, which takes
-    a clock later than ``created_at`` for a release. The later clock is kept
-    where that is no contradiction; otherwise there is none, and the object
-    stays until something claims it and lets go.
+    sends no claims. The row that stays then stands for those bytes too, so no
+    release, earlier or later, makes it collectable (``collection.keep``).
     """
-    from .collection import looks_never_claimed
+    from .collection import STAMPS, keep, looks_never_claimed
 
-    kept = keeper.refs if isinstance(keeper.refs, list) else []
-    theirs = duplicate.refs if isinstance(duplicate.refs, list) else []
-    extra = [ref for ref in theirs if ref not in kept]
-    before = (keeper.unreferenced_since, keeper.released_at)
-    if extra:
-        keeper.refs = kept + extra
+    pair = (keeper, duplicate)
+    kept_since = keeper.uncollectable_since or duplicate.uncollectable_since
+    keeper_refs, theirs = (r.refs if isinstance(r.refs, list) else [] for r in pair)
+    never_claimed = any(looks_never_claimed(r) for r in pair)
+    clocks = [r.unreferenced_since for r in pair]
+    keeper.refs = list(dict.fromkeys([*keeper_refs, *theirs]))
+    if kept_since or never_claimed:
+        keep(keeper, kept_since)
+    elif keeper.refs:
         keeper.unreferenced_since = keeper.released_at = None
-    elif not kept:
-        never_claimed = looks_never_claimed(keeper) or looks_never_claimed(duplicate)
-        clocks = (keeper.unreferenced_since, duplicate.unreferenced_since)
-        keeper.unreferenced_since = max(clocks) if all(clocks) else None
-        if never_claimed or duplicate.released_at is None:
+    else:  # both released
+        keeper.unreferenced_since = max((c for c in clocks if c), default=None)
+        if duplicate.released_at is None:
             keeper.released_at = None
-        if never_claimed and not looks_never_claimed(keeper):
-            keeper.unreferenced_since = None
-    if extra or before != (keeper.unreferenced_since, keeper.released_at):
-        keeper.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+    keeper.save(update_fields=["refs", *STAMPS, "updated_at"])
 
 
 def _carry_media(model, from_user_id, into_user_id) -> tuple:

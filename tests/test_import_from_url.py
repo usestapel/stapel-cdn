@@ -503,6 +503,27 @@ class TestImportEndToEnd:
         assert r1 == r2
         assert Image.objects.filter(file_hash=hashlib.sha256(body).hexdigest()).count() == 1
 
+    def test_import_over_an_interrupted_deletion_stores_anew(self, monkeypatch):
+        """Else the ref names a row that the next collection deletes."""
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released
+        from stapel_cdn.services import apply_ref_sync
+
+        body = _png_bytes(color=(4, 5, 6))
+        self._wire_happy(monkeypatch, body)
+        payload = {
+            "url": "https://cdn.provider.example/pic.png", "image_type": "avatar", "caller": "u3",
+        }
+        ref = call("cdn.import_from_url", payload)["ref"]
+        old = Image.objects.get()
+        Image.objects.update(deleting_since=timezone.now())
+        assert call("cdn.import_from_url", payload)["ref"] == ref
+        assert apply_ref_sync("profiles", "profile", "1", [], [ref])["added"] == 1
+        collect_released()
+        new = Image.objects.get()
+        assert new.pk != old.pk and new.original.storage.exists(new.original.name)
+
     def test_invalid_image_type_rejected(self, monkeypatch):
         self._wire_happy(monkeypatch, _png_bytes())
         with pytest.raises(FunctionCallError):

@@ -1,4 +1,5 @@
-"""``released_at`` and ``deleting_since`` on the four media tables, and the tables of an erasure
+"""``released_at``, ``deleting_since`` and ``uncollectable_since`` on the four
+media tables, and the tables of an erasure
 that waits for a commit or for a reference to be released (``stapel_cdn.marks``).
 
 Expand-only and safe for a rolling deploy: nullable columns without a default,
@@ -161,6 +162,46 @@ class Migration(migrations.Migration):
                 blank=True,
                 editable=False,
                 help_text="When the deletion of this object started; a later run finishes it",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="audio",
+            name="uncollectable_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When it was joined with bytes nothing ever claimed; not collected since",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="file",
+            name="uncollectable_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When it was joined with bytes nothing ever claimed; not collected since",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="image",
+            name="uncollectable_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When it was joined with bytes nothing ever claimed; not collected since",
+                null=True,
+            ),
+        ),
+        migrations.AddField(
+            model_name="video",
+            name="uncollectable_since",
+            field=models.DateTimeField(
+                blank=True,
+                editable=False,
+                help_text="When it was joined with bytes nothing ever claimed; not collected since",
                 null=True,
             ),
         ),

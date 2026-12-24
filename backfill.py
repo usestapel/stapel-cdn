@@ -43,7 +43,7 @@ def _candidates(population: str, retry_degraded: bool):
     from .models import Audio, Image, Video
 
     model = {"image": Image, "video": Video, "audio": Audio}[population]
-    queryset = model.objects.all().order_by("pk")
+    queryset = model.objects.filter(deleting_since__isnull=True).order_by("pk")
     if retry_degraded:
         # Everything without a usable preview, whether or not it was tried.
         return queryset.filter(preview_b64="")
