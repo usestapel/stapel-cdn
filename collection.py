@@ -94,9 +94,10 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
     ``limit`` counts deletions; rows that fail (a file that cannot be unlinked)
     are reported and passed over, so they cannot hold up the queue.
     ``time_budget`` (seconds) starts no new row after it. What is left is the
-    next run's. Idempotent; safe next to a second run.
+    next run's. Idempotent; safe next to a second run. It also receipts the
+    erasures that wait although nothing of their subject is left.
     """
-    from .marks import marked_rows
+    from .marks import marked_rows, settle_complete
 
     eligible = released_q(now)
     report = _run(
@@ -109,6 +110,8 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
     )
     if report.candidates:
         logger.info("cdn: collect_released %s", report.as_dict())
+    if not dry_run:
+        settle_complete()
     return report.as_dict()
 
 

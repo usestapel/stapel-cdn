@@ -460,6 +460,15 @@ def settle(subject: str) -> int:
         return 0
 
 
+def settle_complete() -> int:
+    """:func:`settle` for every open request: one whose last object went in a
+    process that stopped before the receipt has no other occasion."""
+    from .models import PendingErasure
+
+    subjects = PendingErasure.objects.order_by("subject").values_list("subject", flat=True).distinct()
+    return sum(settle(subject) for subject in list(subjects))
+
+
 __all__ = [
     "ErasureSaltMissing",
     "SUBJECT_ACCOUNT",
@@ -479,6 +488,7 @@ __all__ = [
     "remains",
     "retained_holders",
     "settle",
+    "settle_complete",
     "still_held",
     "subject_name",
     "subjects_of",

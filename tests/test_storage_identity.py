@@ -193,7 +193,7 @@ class TestWithoutTheStorage:
         row = released()
         assert self._state() == "verified"
         shutil.copytree(served, tmp_path / "elsewhere", dirs_exist_ok=True)
-        os.unlink(tmp_path / "elsewhere" / MARKER)
+        os.unlink(tmp_path / "elsewhere" / "private" / MARKER)
         elsewhere()
         assert collect_released()["deferred"] == 1
         assert exists(row) and files_under(tmp_path / "elsewhere") == files_under(served) != []
@@ -222,18 +222,20 @@ class TestTheMarker:
         """An upgraded deployment: files, and no marker yet."""
         for i in range(3):
             store(file_hash=f"{i:064d}")
-        assert not os.path.exists(served / MARKER)
+        assert not os.path.exists(served / "private" / MARKER)
         elsewhere()
         assert self._state() == "unpinned"
         elsewhere(back=True)
-        assert self._state() == "verified" and os.path.exists(served / MARKER)
+        assert self._state() == "verified" and os.path.exists(served / "private" / MARKER)
         elsewhere()
         assert self._state() == "mismatch"
 
     def test_an_upload_writes_it(self, served, django_capture_on_commit_callbacks):
         with django_capture_on_commit_callbacks(execute=True):
             store()
-        assert os.path.exists(served / MARKER)
+            store("avatar")
+        assert os.path.exists(served / "private" / MARKER) and os.path.exists(served / MARKER)
+        assert not os.path.exists(served / "protected")
 
     def test_an_upload_does_not_fail_over_it(self, served, django_capture_on_commit_callbacks):
         with patch("stapel_cdn.storage_identity.storages", side_effect=RuntimeError):
@@ -241,14 +243,24 @@ class TestTheMarker:
                 row = store()
         assert exists(row)
 
-    def test_a_marker_left_by_a_rolled_back_transaction_is_taken_over(self, served):
+    def test_an_interrupted_marking_is_finished(self, served):
+        """The id is committed first: whatever file it left is known."""
         from stapel_cdn.models import StorageIdentity
 
         store()
-        served.mkdir(exist_ok=True)
-        (served / MARKER).write_text("ab" * 16)
+        with patch("stapel_cdn.storage_identity._write", side_effect=OSError):
+            assert self._state() == "unreadable"
         assert self._state() == "verified"
-        assert StorageIdentity.objects.get().marker == "ab" * 16
+        StorageIdentity.objects.update(trees=[])
+        assert self._state() == "verified"
+        assert StorageIdentity.objects.get().trees == ["private/"]
+
+    def test_none_is_written_inside_a_transaction(self, served, monkeypatch):
+        from stapel_cdn import storage_identity
+
+        store()
+        monkeypatch.setattr(storage_identity, "_may_pin", lambda: False)
+        assert self._state() == "unpinned" and not os.path.exists(served / "private" / MARKER)
 
     def test_not_where_most_files_are_missing(self, served):
         rows = [store(file_hash=f"{i:064d}") for i in range(5)]
@@ -358,14 +370,19 @@ class TestProbe:
         owner = user()
         store(owner=owner)
         report = self._run()
-        assert report["ok"] and report["storages"]["media"]["state"] == "verified"
+        assert report["ok"] and report["storages"] == {
+            "media": {"state": "empty", "writable": True},
+            "media/private": {"state": "verified", "writable": True},
+            "media/protected": {"state": "empty", "writable": None},
+        }
         assert (report["deletes_deferred"], report["erasures_open"]) == (0, 0)
         elsewhere()
         commit(ask, owner)
         report = self._run()
-        assert not report["ok"] and report["storages"]["media"]["state"] == "mismatch"
+        assert not report["ok"] and report["storages"]["media/private"]["state"] == "mismatch"
         assert (report["deletes_deferred"], report["erasures_open"]) == (1, 1)
-        assert sorted(os.listdir(served)) == [MARKER, "private"]  # nothing of the probe is left
+        assert sorted(os.listdir(served)) == ["private"]  # nothing of the probe is left
+        assert sorted(os.listdir(served / "private")) == [MARKER, "file"]
 
     def test_not_writable(self, served):
         store()
@@ -379,10 +396,141 @@ class TestProbe:
         with pytest.raises(CommandError, match="not adopted"):
             call_command("cdn_probe_storage", "--adopt")
         shutil.copytree(served / "private", tmp_path / "elsewhere" / "private")
+        os.unlink(tmp_path / "elsewhere" / "private" / MARKER)
         assert not self._run()["ok"]
         assert self._run("--adopt")["ok"]
         elsewhere(back=True)
+        assert self._run()["storages"]["media/private"]["state"] == "mismatch"
+
+    def test_most_files_are_lost(self, served, elsewhere, commit, receipts):  # noqa: F811
+        """No marker, and an erasure of a file that is not there."""
+        owner = user()
+        rows = [store(file_hash=f"{i:064d}", owner=owner if i == 0 else None) for i in range(14)]
+        for row in rows[:10]:
+            os.unlink(row.original.path)
+        commit(ask, owner)
+        report = self._run()
+        assert not report["ok"] and report["erasures_open"] == 1 and receipts() == []
+        with pytest.raises(CommandError, match="--assert-serving-volume"):
+            call_command("cdn_probe_storage", "--adopt")
+        assert self._run("--adopt", "--assert-serving-volume")["ok"]
+        commit(collect_released)
+        assert not exists(rows[0]) and len(receipts()) == 1
+        assert self._run()["ok"] and self._run()["erasures_open"] == 0
+        with pytest.raises(CommandError, match="--sole-database"):  # adopted, not created
+            call_command("cdn_audit_orphans", "--claims-since", "2020-01-01T00:00:00Z", "--delete-rowless")
+
+    def test_the_assertion_belongs_to_the_adoption(self, served):
+        with pytest.raises(CommandError, match="--adopt"):
+            call_command("cdn_probe_storage", "--assert-serving-volume")
+
+    def test_another_tree_is_not_adopted(self, served):
+        store("avatar")
+        store()
+        assert self._run()["ok"]
+        shutil.copy(served / "private" / MARKER, served / MARKER)
         assert self._run()["storages"]["media"]["state"] == "mismatch"
+        with pytest.raises(CommandError, match="written for media/private"):
+            call_command("cdn_probe_storage", "--adopt", "--assert-serving-volume")
+
+    def test_trees_of_two_storages_are_not_adopted(self, served):
+        store("avatar")
+        store()
+        (served / MARKER).write_text("ab" * 16 + " media")
+        (served / "private" / MARKER).write_text("cd" * 16 + " media/private")
+        with pytest.raises(CommandError, match="different storages"):
+            call_command("cdn_probe_storage", "--adopt", "--assert-serving-volume")
+
+
+class TestTrees:
+    """The private and the protected prefix may be volumes of their own."""
+
+    @pytest.fixture
+    def without(self, served):
+        """Take one tree away, as in a process that mounts only the root."""
+        def take(prefix, back=False):
+            here, away = served / prefix, served.parent / f"{prefix}-volume"
+            os.rename(*((away, here) if back else (here, away)))
+        return take
+
+    def test_a_private_file_needs_the_private_tree(self, served, without, commit, receipts, caplog):  # noqa: F811
+        owner = user()
+        store("avatar", file_hash="1" * 64)
+        row = store(owner=owner)
+        call_command("cdn_probe_storage", stdout=StringIO())
+        assert os.path.exists(served / MARKER)
+        without("private")
+        commit(ask, owner)
+        assert exists(row) and receipts() == []
+        assert "media/private storage: mismatch" in held(caplog)[0].getMessage()
+        with pytest.raises(CommandError, match="storage_not_verified"):
+            call_command("cdn_probe_storage", stdout=StringIO())
+        without("private", back=True)
+        commit(collect_released)
+        assert not exists(row) and len(receipts()) == 1 and len(files_under(served)) == 1
+
+    def test_a_public_object_does_not_need_it(self, served, without):
+        store()
+        row = released("avatar", name="p.jpg", file_hash="1" * 64)
+        call_command("cdn_probe_storage", stdout=StringIO())
+        without("private")
+        assert collect_released()["objects_removed"] == 1 and not exists(row)
+
+    @pytest.mark.parametrize("missing", ["", "protected"])
+    def test_a_marked_image_needs_the_public_and_the_protected_tree(self, served, without, missing):
+        """Its original is in one of them, its renditions are in the other."""
+        from stapel_cdn.models import Image
+
+        row = released("avatar", name="p.jpg")
+        name = f"protected/avatar/{HASH}/p.jpg"
+        os.makedirs((served / name).parent)
+        os.rename(row.original.path, served / name)
+        (served / "avatar" / HASH / "64.webp").write_bytes(b"x")
+        Image.objects.update(original=name, is_processed=True)
+        call_command("cdn_probe_storage", stdout=StringIO())
+        if missing:
+            without(missing)
+        else:
+            without("avatar")
+            os.unlink(served / MARKER)
+        assert collect_released()["deferred"] == 1 and exists(row)
+        without(missing or "avatar", back=True)
+        if not missing:
+            call_command("cdn_probe_storage", "--adopt", stdout=StringIO())
+        assert collect_released()["objects_removed"] == 1 and files_under(served) == []
+
+    def test_before_there_is_a_marker_too(self, served, without):
+        """The root was never marked: no process has found the private files."""
+        store("avatar", file_hash="1" * 64)
+        rows = [released(file_hash=f"{i:064d}") for i in range(3)]
+        without("private")
+        assert collect_released()["deferred"] == 3 and all(map(exists, rows))
+        without("private", back=True)
+        assert collect_released()["objects_removed"] == 3
+
+    def test_an_empty_tree_blocks_nothing(self, served):
+        row = released("avatar", name="p.jpg")
+        assert collect_released()["objects_removed"] == 1 and not exists(row)
+
+    def test_a_prefix_that_was_configured_before(self, served, settings, without):
+        row = released()
+        call_command("cdn_probe_storage", stdout=StringIO())
+        settings.STAPEL_CDN = {**getattr(settings, "STAPEL_CDN", {}), "PRIVATE_MEDIA_PREFIX": "closed"}
+        without("private")
+        assert collect_released()["deferred"] == 1 and exists(row)
+
+
+def test_a_receipt_that_was_not_sent_follows(served, commit, receipts):  # noqa: F811
+    """The process stopped between the deletion of the row and the receipt."""
+    owner = user()
+    row = store(owner=owner)
+    with patch("stapel_cdn.marks.settle"):
+        commit(ask, owner)
+    assert not exists(row) and receipts() == [] and PendingErasure.objects.exists()
+    commit(collect_released, dry_run=True)
+    assert receipts() == []
+    commit(collect_released)
+    assert len(receipts()) == 1 and not PendingErasure.objects.exists()
 
 
 class TestChecks:

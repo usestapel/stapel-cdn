@@ -8,8 +8,13 @@ is served from a path inside it, and nothing in it changed for a while (an uploa
 writes its file before its row is visible).
 
 Inside a directory that does have rows, a file is a stray when no row names it and
-it is not called like a rendition. A hash directory under a name that is no media
-type here is only counted (``foreign``).
+it is not called like a rendition. Strays are listed by name and never deleted: a
+host may keep files of its own there. A hash directory under a name that is no
+media type here is only counted (``foreign``).
+
+"No row" means no row in this database. Another database's files on the same
+volume, and files stored after the backup this database was restored from, look
+the same, and the marker does not tell them apart. Hence :func:`require_armed`.
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ _ASIDE = re.compile(r"\.([0-9a-f]{64})\.rowless")
 @dataclass
 class Rowless:
     directories: int = 0
+    with_row: int = 0
     files: int = 0
     bytes: int = 0
     recent: int = 0
@@ -44,9 +50,40 @@ class Rowless:
     failed: int = 0
     stopped: str = ""
     shown: list = field(default_factory=list)
+    strays: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+    @property
+    def mostly_rowless(self) -> bool:
+        """More than half of all ``<type>/<hash>`` directories have no row,
+        those that changed lately included."""
+        rowless = self.directories + self.recent
+        return rowless > self.with_row
+
+
+class NotArmed(RuntimeError):
+    """The deletion was refused; the message says what the operator has to state."""
+
+
+def require_armed(counted: Rowless, *, sole_database: bool, allow_majority: bool) -> None:
+    """Raise :class:`NotArmed` unless directories without a row may be deleted."""
+    from .storage import cdn_storage
+    from .storage_identity import created_here
+
+    if not (sole_database or created_here(cdn_storage)):
+        raise NotArmed(
+            "this database adopted the marker of the volume and did not create it, so another "
+            "database may have its files here. If this is the only database that uses the "
+            "volume, state it with --sole-database"
+        )
+    if counted.mostly_rowless and not allow_majority:
+        raise NotArmed(
+            f"{counted.directories + counted.recent} directories have no row and "
+            f"{counted.with_row} have one. This database may be older than the volume, or "
+            "another database may use it. If neither is so, add --allow-majority"
+        )
 
 
 def trees() -> dict:
@@ -67,12 +104,15 @@ def trees() -> dict:
     return found
 
 
-def scan(*, delete=False, limit=None, time_budget=None, min_age_hours=MIN_AGE_HOURS) -> Rowless:
-    """List the leftovers; with ``delete`` remove them.
+def scan(
+    *, delete=False, limit=None, time_budget=None, min_age_hours=MIN_AGE_HOURS,
+    sole_database=False, allow_majority=False,
+) -> Rowless:
+    """List the leftovers; with ``delete`` remove the directories without a row.
 
-    ``delete`` needs a verified storage: another database's rows, or another
-    storage's files, would make every directory look like one. ``limit`` counts
-    leftovers, ``time_budget`` is in seconds.
+    ``delete`` needs a verified storage and :func:`require_armed`, which is asked
+    after all directories were counted: when ``time_budget`` (seconds) ends before
+    that, nothing is deleted. ``limit`` counts leftovers.
     """
     from . import storage_identity as identity
     from .gdpr import StorageNotVerified
@@ -83,7 +123,17 @@ def scan(*, delete=False, limit=None, time_budget=None, min_age_hours=MIN_AGE_HO
             "storage_not_verified: this process does not see the storage the files are served "
             "from; nothing was deleted"
         )
-    report, clock, cutoff = Rowless(), time.monotonic(), time.time() - min_age_hours * 3600
+    clock = time.monotonic()
+    if delete:
+        counted = _pass(clock, False, None, time_budget, min_age_hours)
+        if counted.stopped:
+            return counted
+        require_armed(counted, sole_database=sole_database, allow_majority=allow_majority)
+    return _pass(clock, delete, limit, time_budget, min_age_hours)
+
+
+def _pass(clock, delete, limit, time_budget, min_age_hours) -> Rowless:
+    report, cutoff = Rowless(), time.time() - min_age_hours * 3600
     known = trees()
     for tree, (model, type_) in sorted(known.items()):
         for name, digest in _hash_directories(_absolute(tree)):
@@ -97,8 +147,9 @@ def scan(*, delete=False, limit=None, time_budget=None, min_age_hours=MIN_AGE_HO
             if _has_row(model, type_, digest, tree):
                 if name != digest and delete:
                     _put_back(path, os.path.join(_absolute(tree), digest))
+                report.with_row += 1
                 if name == digest or delete:
-                    _strays(report, tree, digest, (model, type_), cutoff, delete)
+                    _strays(report, tree, digest, cutoff)
                 continue
             files, size, newest = _measure(path)
             if newest > cutoff:
@@ -173,35 +224,16 @@ def _measure(path: str) -> tuple[int, int, float]:
     return files, size, newest
 
 
-def _strays(report: Rowless, tree: str, digest: str, kind, cutoff: float, delete: bool) -> None:
-    """Count, and with ``delete`` remove, the files of a live directory that no
-    row names. The rows are locked for it, as an upload of the same bytes does."""
-    from django.db import transaction
-
-    from .ownership import lock_sibling_group
-
-    home = _absolute(f"{tree}/{digest}")
-    candidates = _unnamed(tree, digest, home, cutoff)
-    if not candidates:
-        return
-    report.stray_files += len(candidates)
-    report.stray_bytes += sum(candidates.values())
-    if len(report.shown) < SHOWN:
-        report.shown.append(f"{tree}/{digest} ({len(candidates)} file(s) in a directory with a row)")
-    if not delete:
-        return
-    with transaction.atomic():
-        lock_sibling_group(kind[0], digest, kind[1])
-        for path in _unnamed(tree, digest, home, cutoff):
-            try:
-                os.unlink(path)
-                report.removed += 1
-            except OSError:
-                report.failed += 1
+def _strays(report: Rowless, tree: str, digest: str, cutoff: float) -> None:
+    """Count and name the files of a live directory that no row names."""
+    found = _unnamed(tree, digest, _absolute(f"{tree}/{digest}"), cutoff)
+    report.stray_files += len(found)
+    report.stray_bytes += sum(found.values())
+    report.strays += sorted(found)
 
 
 def _unnamed(tree: str, digest: str, home: str, cutoff: float) -> dict[str, int]:
-    """``{path: size}`` of the old files under ``home`` that nothing accounts for."""
+    """``{stored name: size}`` of the old files under ``home`` that nothing accounts for."""
     from django.db.models import FileField
 
     from .erasure import media_models
@@ -218,7 +250,7 @@ def _unnamed(tree: str, digest: str, home: str, cutoff: float) -> dict[str, int]
             except FileNotFoundError:
                 continue
             if not _RENDITION.fullmatch(inside) and stat.st_mtime <= cutoff:
-                found[path] = (f"{tree}/{digest}/{inside}", stat.st_size)
+                found[f"{tree}/{digest}/{inside}"] = stat.st_size
     if not found:
         return {}
     named: set = set()
@@ -230,7 +262,7 @@ def _unnamed(tree: str, digest: str, home: str, cutoff: float) -> dict[str, int]
                     .values_list(column.name, flat=True)
                 )
     return {
-        path: size for path, (name, size) in found.items()
+        name: size for name, size in found.items()
         if not any(same_file(cdn_storage, name, other) for other in named)
     }
 
@@ -272,4 +304,4 @@ def _put_back(aside: str, home: str) -> None:
     shutil.rmtree(aside)
 
 
-__all__ = ["MIN_AGE_HOURS", "Rowless", "scan", "trees"]
+__all__ = ["MIN_AGE_HOURS", "NotArmed", "Rowless", "require_armed", "scan", "trees"]

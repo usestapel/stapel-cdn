@@ -12,6 +12,7 @@ from PIL.PngImagePlugin import PngInfo
 from stapel_cdn import location_fields
 from stapel_cdn.location_fields import cut_xmp, drop_location
 from stapel_cdn.models import Image
+from stapel_cdn.source_metadata import without_location
 from stapel_cdn.tests.test_source_metadata import _jpeg, _make, _media, _seg  # noqa: F401
 from stapel_cdn.tests.test_strip_location import jpeg_with_gps, png_with_gps, webp_with_gps
 
@@ -75,7 +76,7 @@ class TestXmp:
         assert cut_xmp(text) == '<a xmlns:p="http://ns.adobe.com/photoshop/1.0/" p:Credit="C"></a>'
 
     def test_the_same_name_in_another_namespace_stays(self):
-        text = '<a xmlns:p="http://example.com/x/" p:City="Berlin"><p:Location>x</p:Location></a>'
+        text = '<a xmlns:p="http://example.com/x/" p:City="Berlin" City="x"><p:Location>x</p:Location></a>'
         assert cut_xmp(text) is text
 
     @pytest.mark.parametrize("text", [packet(), "", "no xml", "<a", '<a b="1"/>', "<a>\ud800</a>"])
@@ -91,7 +92,59 @@ class TestXmp:
             cut_xmp(text)
 
 
+    @pytest.mark.parametrize("field", [
+        '<GPSLatitude xmlns="http://ns.adobe.com/exif/1.0/">52,31.2N</GPSLatitude>',
+        '<City xmlns="http://ns.adobe.com/photoshop/1.0/">Berlin</City>',
+        '<Location xmlns="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/">Mitte</Location>',
+        '<q:lat xmlns:q="http://www.w3.org/2003/01/geo/wgs84_pos#">52.5</q:lat>',
+        '<Iptc4xmpExt:City>Berlin</Iptc4xmpExt:City>',
+    ])
+    def test_a_field_counts_by_its_namespace_and_not_its_prefix(self, field):
+        assert cut_xmp(packet("", field)) == packet()
+
+    def test_a_default_namespace_is_inherited(self):
+        text = '<a xmlns="http://ns.adobe.com/photoshop/1.0/"><City>B</City><Credit>C</Credit><b xmlns=""><City>x</City></b></a>'
+        assert cut_xmp(text) == text.replace("<City>B</City>", "")
+
+    def test_without_a_prefix_and_malformed(self):
+        with pytest.raises(location_fields.NotEditable):
+            cut_xmp('<City xmlns="http://ns.adobe.com/photoshop/1.0/">Berlin')
+
+
 class TestCopy:
+    CHUNKS = {
+        "exif:GPSLatitude": "52/1, 31/1, 12/1", "exif:GPSLongitude": "13/1, 24/1, 18/1",
+        "photoshop:City": "Berlin", "Iptc4xmpExt:LocationCreated": "Berlin", "Location": "Berlin",
+        "XMP-photoshop:State": "Berlin",
+    }
+
+    @pytest.mark.parametrize("name", list(CHUNKS))
+    def test_a_text_chunk_that_is_a_location_goes(self, name):
+        rest = {"png-comment-1-Software": "x", "png-comment-2-exif:Make": "Acme", "png-comment-3-State": "idle"}
+        meta = {"v": 1, "comments": {**rest, f"png-comment-0-{name}": self.CHUNKS[name]}}
+        assert drop_location(meta) == ({"v": 1, "comments": rest}, [])
+        assert name not in str(without_location(meta))
+        assert drop_location({"v": 1, "comments": {f"png-comment-0-{name}": "x"}})[0] == {"v": 1}
+
+    @pytest.mark.parametrize("meta,left", [
+        ({"comments": {"png-comment-0-Comment": "+52.5200+013.4050/"}}, "comments"),
+        ({"iptc": {"120:Caption/Abstract": "52.5200, 13.4050"}}, "iptc"),
+        ({"exif": {"ifd0-XMLPacket": " ".join(str(b) for b in packet(' photoshop:City="B"').encode())}}, "exif"),
+        ({"exif": {"ifd0-IPTC/NAA": "0x1c 0x02 0x5a 0x00 0x06 0x42"}}, "exif"),
+    ])
+    def test_a_location_in_a_text_or_a_dump_is_reported(self, meta, left):
+        clean, found = drop_location(meta)
+        assert clean is meta and found == [left]
+        assert without_location(meta) != meta
+
+    @pytest.mark.parametrize("name,uri", [
+        (n, u) for u, names in location_fields.XMP_PLACES.items() for n in sorted(names)
+    ])
+    def test_a_new_copy_never_keeps_what_the_command_removes(self, name, uri):
+        prefix = next(k for k, v in location_fields._NS.items() if v == uri)
+        meta = {"v": 1, "comments": {f"png-comment-0-{prefix}:{name}": "x"}}
+        assert drop_location(meta)[0] == without_location(meta) == {"v": 1}
+
     def test_everything_but_the_location_stays(self):
         meta = {
             "v": 1,
@@ -102,7 +155,7 @@ class TestCopy:
             },
             "xmp": packet(' photoshop:City="Berlin"'),
             "comments": {"png-comment-0-XML:com.adobe.xmp": packet(' exif:GPSLatitude="52,31.2N"'),
-                         "png-comment-1-Software": "AcmeEdit", "png-comment-2-Location": "kept"},
+                         "png-comment-1-Software": "AcmeEdit", "png-comment-2-Comment": "kept"},
             "iptc": {"5:Object Name": "Title", "26:x": "DEU", "27:x": "Berlin", "90:City": "Berlin",
                      "92:Sub-location": "Mitte", "95:Province/State": "Berlin", "100:Country Code": "DEU",
                      "101:Country Name": "Germany", "120:Caption/Abstract": "in Berlin"},

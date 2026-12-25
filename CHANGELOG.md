@@ -16,23 +16,33 @@ Migration `0017_storage_identity` (one new, empty table).
    | `stapel_cdn.storage.W027` | Warning, **an Error in the next minor version** | `MEDIA_ROOT` does not exist or is not a directory in this process |
    | `stapel_cdn.storage.W026` | Warning | a consumer starts, or `check --database default` runs, and the process does not see the served storage |
 
+   `migrate` runs the first two as well: a migration job needs `MEDIA_ROOT` set (E006
+   stops it), and prints W027 where the volume is not mounted.
 2. **Every process that records references or erases needs the media volume at
    `MEDIA_ROOT`, writable:** the web process, celery workers, and the event
-   consumers `consume_cdn_events`, `consume_actions` and `serve_functions`. Since
-   0.36.0 the process that receives the release of a last reference deletes the
-   files of an erased account; the notes of 0.36.0 did not say so.
+   consumers `consume_cdn_events`, `consume_actions` and `serve_functions`. Where the
+   protected or the private prefix is a volume of its own, it needs those too.
 3. **Migrate before the new code runs.** `0017` creates one table and touches no
    other; the previous version ignores it and keeps working on the new schema. To
    go back, deploy the old code; the migration may stay.
-4. **Nothing to do for the marker.** The first process of this version that finds the
-   stored files (at an upload, a deletion, a collection, or the start of a worker)
-   writes `.stapel-cdn-storage` into `MEDIA_ROOT` and its id into the database. A
-   process that does not see the files cannot. Until then a file that was there
-   before the delete and is not after it is confirmed as before; one that was
-   missing to begin with waits.
-5. **Processes of the previous version do not have this rule.** They act as before until they are
-   replaced, so give the consumers the volume before or with this version, and do
-   step 8 after the last of them is gone.
+4. **Nothing to do for the marker** where one database uses the volume and most of its
+   files are there. The first process of this version that finds the stored files (at an
+   upload, a deletion, a collection, or the start of a worker) writes
+   `.stapel-cdn-storage` into each tree that holds files (`MEDIA_ROOT` for public
+   ones, `protected/`, `private/`) and its id into the database. Until then a file that
+   was there before the delete and is not after it is confirmed; one that was missing
+   to begin with waits. Two cases need an operator, once, in a process that has the volume:
+   - **two databases use one volume.** The first marks it, the other is `unadopted` and
+     deletes nothing until `manage.py cdn_probe_storage --adopt` has run with it. The
+     same goes for a new database over an old volume;
+   - **more than half of the files are lost for good**, so that no process can mark the
+     volume and the probe says `unpinned`. When you are sure that this is the volume the
+     files are served from, with all its trees:
+     `manage.py cdn_probe_storage --adopt --assert-serving-volume`. From then on a file
+     that is not there counts as deleted, and erasures that waited for it complete with
+     the next `cdn_collect_released`.
+5. Give every process the volume before or with this version, and do step 8 when all of
+   them run it.
 6. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
    storage is not the served one; `deletes_deferred` counts what waits. Such a
    process keeps consuming and logs an ERROR at start and one per object. What
@@ -45,12 +55,20 @@ Migration `0017_storage_identity` (one new, empty table).
    `storage_not_verified`. In one process with stapel-gdpr the section shows
    `media:StorageNotVerified`.
 8. **Once, on every host that erased accounts with an earlier version:** look for
-   files without a row, in a process that passes the probe:
+   directories without a row, in a process that passes the probe.
    `manage.py cdn_audit_orphans` prints `rowless` (directories), `rowless_files`,
-   `rowless_bytes`, `stray_files`, `stray_bytes`, and names the first 20. It
-   deletes nothing. Then
-   `manage.py cdn_audit_orphans --delete-rowless`. Not on a database restored
-   from a backup older than the files.
+   `rowless_bytes` and names the first 20; it deletes nothing. Then
+   `manage.py cdn_audit_orphans --delete-rowless`. "Without a row" means in this
+   database, so:
+   - **not where another database uses the same volume.** Its files have no row here.
+     Refused where the marker was adopted; `--sole-database` states that no other
+     database uses the volume. The database that marked the volume first is not
+     refused for this reason: you have to know;
+   - **not on a database older than the files**, restored from a backup. Refused when
+     more than half of all `<type>/<hash>` directories have no row;
+     `--allow-majority` overrides. A smaller gap is not noticed.
+
+   Unnamed files beside a row (`stray_files`) are listed by name and never deleted.
 9. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
    restored: from every stored copy (`Image.source_metadata`) it visited, with or
    without a location, the whole XMP packet, PNG and GIF text chunks that embed
@@ -73,12 +91,21 @@ files without a row, and these have one.
   sent. See step 7 for where it shows.
 - **`cdn_drop_source_location` removes only the location**: the EXIF GPS directory and
   `GPS*` tags, the GPS and place properties inside an XMP packet or a PNG text
-  chunk, the IPTC place fields (city, sub-location, province or state, country code
-  and name, content location), and `derived.gps`. The rest of the copy stays byte for byte. It counted
+  chunk, text chunks that are such a field themselves (`photoshop:City`), the IPTC
+  place fields (city, sub-location, province or state, country code and name, content
+  location), and `derived.gps`. The rest of the copy stays byte for byte. It counted
   and changed copies without a location; it no longer does. A location it does
   not remove is counted (`not_removed`) and named by image id: an XMP packet that
-  cannot be edited (that copy is left as it is), or a raw EXIF, IPTC or XMP
-  profile in a PNG text chunk.
+  cannot be edited (that copy is left as it is), a raw EXIF, IPTC or XMP
+  profile in a PNG text chunk or an EXIF tag, or coordinates in the text of a chunk or
+  of an IPTC field.
+- **New copies and that command use one definition of a location**
+  (`location_fields.names_location`), by namespace and not by prefix. A new copy now
+  also drops text chunks called `City`, `Country` and the like.
+- `user.merged` is carried out although an interrupted deletion cannot be finished in
+  that process: `collect_released` finishes it later.
+- `collect_released` sends the receipt of an erasure of which nothing is left and whose
+  receipt was not sent.
 - The receipt of an erasure that had to wait counts the objects deleted meanwhile
   in `objects_removed`; it said 0.
 - The log line of a completed erasure names the objects (`image 12`) and their
@@ -86,10 +113,13 @@ files without a row, and these have one.
 
 ### Added
 
-- `manage.py cdn_probe_storage [--json] [--adopt]`, usable as a health check.
-- `cdn_audit_orphans` counts files without a row on every run, and deletes them with
-  `--delete-rowless` only. Its summary gained `deletes_deferred`, `rowless*` and
-  `stray_*`.
+- `manage.py cdn_probe_storage [--json] [--adopt [--assert-serving-volume]]`, usable as a
+  health check. It reports the public, the protected and the private tree apart:
+  `verified`, `empty`, `unpinned`, `unadopted`, `mismatch`, `unreadable`.
+- `cdn_audit_orphans` counts files without a row on every run, and deletes directories
+  without one with `--delete-rowless` only (`--sole-database`, `--allow-majority`).
+  `removed` includes them, and `dry_run=1` means that nothing was deleted. Its
+  summary gained `deletes_deferred`, `rowless*` and `stray_*`.
 - `deferred` in the report of `collect_released`, and in its summary line when it is not 0.
 - Checks `stapel_cdn.storage.E006`, `W026` and `W027`, see step 1.
 
@@ -100,6 +130,15 @@ files without a row, and these have one.
 - Two processes that both store files on disks of their own have no common served
   storage. The one that holds at least half of a sample of the stored files gets the
   marker; the probe fails in the other.
+- **A volume mounted below one of the trees** (`video/`, `private/file/`, one image type)
+  is not looked at: a process without that mount confirms its files as gone. Mount the
+  same set everywhere.
+- Databases that share a volume share the files of identical content: an object deleted
+  by one is gone for the other. Give each its own `MEDIA_ROOT`.
+- A database that marked the volume does not learn that another one uses it, except by
+  the count in step 8.
+- A test suite that keeps `MEDIA_ROOT` between runs and commits (`TransactionTestCase`)
+  meets the marker of the run before, `unadopted`: use a temporary `MEDIA_ROOT`.
 - Files moved without the marker (a copy that skips dot files) hold every deletion
   until `cdn_probe_storage --adopt` has run where they are now.
 - `Video.original` in a default storage without local paths is confirmed when it was
@@ -110,8 +149,8 @@ files without a row, and these have one.
   field for it, so stapel-gdpr shows `media:Timeout`.
 - `cdn_audit_orphans` asks four tables without an index for each directory without a
   row; use `--limit` and `--time-budget`.
-- `cdn_drop_source_location` does not examine the maker note, other EXIF tags that
-  are a dump of bytes, or free text.
+- `cdn_drop_source_location` does not examine the maker note or free text, which may
+  name a place in words.
 
 ## [0.36.0] - 2026-12-24
 

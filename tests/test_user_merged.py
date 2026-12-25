@@ -412,6 +412,47 @@ class TestAFoldAndTheCollector:
             (left,) = File.objects.filter(uploaded_by=owners["keeper"])
             assert left.pk != rows[ending].pk and os.path.exists(left.original.path)
 
+    @pytest.mark.parametrize("ending", [("guest",), ("keeper",), ("guest", "keeper")])
+    def test_a_fold_that_cannot_be_finished_here_does_not_stop_the_merge(
+        self, ending, settings, tmp_path, django_capture_on_commit_callbacks,
+    ):
+        """This process does not see the storage: everything else is carried over."""
+        import os
+
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released
+        from stapel_cdn.marks import account_pseudonym, still_held
+        from stapel_cdn.storage import cdn_storage
+        from stapel_cdn.storage_identity import state
+        from stapel_cdn.tests.test_collection import store, user
+
+        settings.MEDIA_ROOT = str(tmp_path / "served")
+        owners = {who: user(f"b-{who}") for who in ("guest", "keeper")}
+        rows = {who: store(owner=o, name=f"{who}.pdf") for who, o in owners.items()}
+        other = store(owner=owners["guest"], file_hash="5" * 64)
+        assert state(cdn_storage) == "verified"
+        for who in ending:
+            File.objects.filter(pk=rows[who].pk).update(deleting_since=timezone.now())
+        event = MagicMock(payload={
+            "from_user_id": str(owners["guest"].pk), "into_user_id": str(owners["keeper"].pk),
+        })
+        settings.MEDIA_ROOT = str(tmp_path / "elsewhere")
+        for _ in range(2):
+            handle_user_merged(event)
+            live = {rows[who].pk for who in rows if who not in ending}
+            theirs = File.objects.filter(uploaded_by=owners["keeper"], deleting_since=None)
+            assert set(theirs.values_list("pk", flat=True)) == live | {other.pk}
+            assert File.objects.count() == 3
+            assert set(File.objects.values_list("file_hash", flat=True)) == {rows["guest"].file_hash, "5" * 64}
+        assert still_held(account_pseudonym(owners["keeper"].pk))[0] == 1
+        owners["guest"].delete()
+
+        settings.MEDIA_ROOT = str(tmp_path / "served")
+        collect_released()
+        assert set(File.objects.values_list("pk", flat=True)) == live | {other.pk}
+        assert all(os.path.exists(f.original.path) for f in File.objects.all())
+
     @pytest.mark.parametrize("how", ["commands", "0.35", "entity"])
     @pytest.mark.parametrize("held", ["keeper", "guest"])
     def test_a_later_release_does_not_free_a_fold_of_something_never_claimed(self, held, how):

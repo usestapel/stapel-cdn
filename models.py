@@ -1438,6 +1438,13 @@ class StorageIdentity(models.Model):
         max_length=16, primary_key=True, help_text="media (MEDIA_ROOT) / default"
     )
     marker = models.CharField(max_length=32, editable=False)
+    created_here = models.BooleanField(
+        default=True, editable=False, help_text="Made by this database, not adopted by an operator"
+    )
+    trees = models.JSONField(
+        default=list, editable=False,
+        help_text="Prefixes of the trees that carry the marker; an empty string is the public one",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

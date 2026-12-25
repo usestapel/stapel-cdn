@@ -50,6 +50,13 @@ from pydantic import (
     ValidationError,
 )
 
+from .location_fields import (
+    DEGREES,
+    EXIF_EMBEDDED_BLOCKS,
+    keyword_names_location,
+    names_location,
+)
+
 logger = logging.getLogger(__name__)
 
 #: Serialised size cap, the same number the worker enforces.
@@ -204,16 +211,11 @@ def for_row(meta: dict | None, *, owned: bool) -> dict | None:
 #: IPTC-IIM datasets (record 2) that name a place: content location code and
 #: name, city, sub-location, province/state, country code and name.
 IPTC_LOCATION_DATASETS = frozenset({26, 27, 90, 92, 95, 100, 101})
-#: EXIF tags whose value is another metadata block (XMP, IPTC, Photoshop).
-EXIF_EMBEDDED_BLOCKS = frozenset({"XMLPacket", "IPTC/NAA", "ImageResources"})
 #: A PNG/GIF comment that is such a block: ``XML:com.adobe.xmp``,
 #: ``Raw profile type exif`` / ``xmp`` / ``iptc`` / ``8bim`` / ``APP1``.
 _EMBEDDED_COMMENT = re.compile(r"xmp|exif|iptc|8bim|app1|raw profile|photoshop", re.I)
 #: Text that talks about a position, in a tag name or in free text.
 _PLACE_WORDS = re.compile(r"gps|latitude|longitude|geo:|geotag|geolocation|location", re.I)
-#: A pair of decimal degrees, as in ISO 6709 (``+52.5200+013.4050``) or
-#: ``52.5200, 13.4050``.
-_DEGREES = re.compile(r"[+-]?\d{1,3}\.\d{3,}\s*[,; ]?\s*[+-]?\d{1,3}\.\d{3,}")
 
 
 #: Maker notes hold a camera's own copy of the position, in a vendor's format.
@@ -229,11 +231,11 @@ def _is_opaque(tag: str, value) -> bool:
 
 
 def _names_place(key: str, value) -> bool:
-    if _PLACE_WORDS.search(key):
+    if _PLACE_WORDS.search(key) or names_location(key, ""):
         return True
     values = value if isinstance(value, list) else [value]
     return any(
-        isinstance(v, str) and (_PLACE_WORDS.search(v) or _DEGREES.search(v)) for v in values
+        isinstance(v, str) and (_PLACE_WORDS.search(v) or DEGREES.search(v)) for v in values
     )
 
 
@@ -251,7 +253,10 @@ def _iptc_is_location(key: str, value) -> bool:
 
 
 def _comment_is_location(key: str, value) -> bool:
-    return bool(_EMBEDDED_COMMENT.search(key)) or _names_place(key, value)
+    return (
+        bool(_EMBEDDED_COMMENT.search(key)) or keyword_names_location(key) or _names_place(key, value)
+        or (isinstance(value, str) and ("x:xmpmeta" in value or "rdf:RDF" in value))
+    )
 
 
 def without_location(meta: dict | None) -> dict | None:
@@ -270,7 +275,10 @@ def without_location(meta: dict | None) -> dict | None:
     * IPTC: the datasets in :data:`IPTC_LOCATION_DATASETS`, and a value that
       mentions a position;
     * PNG/GIF comments that are an embedded EXIF/XMP/IPTC block, or whose name
-      or text mentions a position.
+      or text mentions a position or a place.
+
+    Every field that is a location by ``location_fields.names_location`` is among
+    them; the rest is dropped because it could hold one.
 
     Kept: camera, capture time and its UTC offset, author, title, caption and
     other free text. A caption may name a place in words this cannot know.

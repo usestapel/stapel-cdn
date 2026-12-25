@@ -446,11 +446,13 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     from .gdpr import StorageNotVerified
     from .marks import is_marked
     from .ownership import lock_sibling_group
+    from .storage_identity import before_deletion
 
     model, pk = type(row), row.pk
     if in_callers_transaction():
         transaction.on_commit(lambda: _destroy_after_commit(model, pk, recheck, counts))
         return False
+    before_deletion(row)
     group = (model, row.file_hash, getattr(row, "type", None))
     rows = model.objects.filter(pk=pk)
     with transaction.atomic():

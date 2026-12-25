@@ -33,6 +33,8 @@ class MergeTargetNotReady(RuntimeError):
     ``ActionDeliveryError`` and the outbox redelivers — so the transfer
     completes once the survivor's user projection lands. An operator seeing
     this in a redelivery loop is looking at an ordering lag, not a defect.
+    Also raised, rarely, for a media object whose deletion has to be finished
+    before the merge can move its twin (``_leave_with_guest``).
     """
 
 
@@ -128,6 +130,49 @@ def _fold_refs(keeper, duplicate) -> None:
     keeper.save(update_fields=["refs", *STAMPS, "updated_at"])
 
 
+def _finish(ending) -> bool:
+    """Finish interrupted deletions; False, with nothing changed in the database,
+    when one cannot be finished here now."""
+    from django.db import transaction
+
+    from .erasure import finish_deletion
+    from .gdpr import MediaErasureIncomplete
+
+    try:
+        with transaction.atomic():
+            for row in ending:
+                finish_deletion(row)
+        return True
+    except MediaErasureIncomplete:
+        return False  # logged
+
+
+def _leave_with_guest(keeper, row, group, from_user_id, into_user_id):
+    """Give the survivor the live one of two rows over the same bytes and leave
+    the guest the one whose deletion could not be finished; its primary key.
+
+    ``collect_released`` finishes it where the files are. It is marked for the
+    survivor, whose own erasure is then not confirmed before that.
+    """
+    from . import marks
+
+    if any(r.uploaded_by_id is None for r in group):
+        # The guest's row could not become ownerless when the account goes.
+        raise MergeTargetNotReady(
+            f"user.merged {from_user_id} -> {into_user_id}: the deletion of "
+            f"{type(row).__name__} {row.pk} has to be finished first; redeliver"
+        )
+    rows, ending = type(row).objects, row
+    if not (row.deleting_since and not row.refs):  # the survivor's own is ending
+        ending = keeper
+        # Out of the unique constraint while the two change owners.
+        rows.filter(pk=keeper.pk).update(file_hash=f"merge-{keeper.pk}")
+        rows.filter(pk=row.pk).update(uploaded_by_id=into_user_id)
+        rows.filter(pk=keeper.pk).update(uploaded_by_id=from_user_id, file_hash=keeper.file_hash)
+    marks.mark(ending, marks.account_pseudonym(into_user_id))
+    return ending.pk
+
+
 def _carry_media(model, from_user_id, into_user_id) -> tuple:
     """Re-point one media model from the guest to the survivor.
 
@@ -139,10 +184,9 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
     duplicate row is dropped. The blob is never unlinked — the survivor's row
     still points at the same ``<type>/<hash>/`` path.
     """
-    from .erasure import finish_deletion
     from .ownership import lock_sibling_group
 
-    folded = 0
+    folded, left = 0, []
     dedup_fields = _owner_dedup_fields(model)
     if dedup_fields:
         held = {
@@ -162,14 +206,14 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
                 if row is None or keeper is None:  # deleted since they were read
                     continue
                 ending = [r for r in (keeper, row) if r.deleting_since and not r.refs]
-                for interrupted in ending:  # finished here, not folded: its files may be gone
-                    finish_deletion(interrupted)
-                if ending:
+                if ending:  # finished here, not folded: its files may be gone
+                    if not _finish(ending):
+                        left.append(_leave_with_guest(keeper, row, group, from_user_id, into_user_id))
                     continue
                 _fold_refs(keeper, row)
                 row.delete()
                 folded += 1
-    moved = model.objects.filter(uploaded_by_id=from_user_id).update(
+    moved = model.objects.filter(uploaded_by_id=from_user_id).exclude(pk__in=left).update(
         uploaded_by_id=into_user_id
     )
     return moved, folded

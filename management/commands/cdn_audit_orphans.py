@@ -2,7 +2,8 @@
 
     python manage.py cdn_audit_orphans [--limit N]
         [--time-budget SECONDS] [--claims-since DATETIME] [--json]
-        [--apply --created-at-is-upload-time] [--delete-rowless]
+        [--apply --created-at-is-upload-time]
+        [--delete-rowless [--sole-database] [--allow-majority]]
 
 ``cdn_collect_released`` deletes only what 0.36 saw being released. Files of
 messages deleted, photos replaced and accounts erased before the upgrade have
@@ -33,13 +34,25 @@ a database whose migration history does not say.
 **Files without a row** (``stapel_cdn.leftovers``) are listed on every run with
 their number and size: directories ``<type>/<hash>`` under MEDIA_ROOT that no media
 row belongs to (``rowless``), and files in the directory of a row that no row names
-and that are no renditions (``stray``). Only what did not change for 24 hours. This
-is what deletions by an earlier version, or by a process without the media volume,
-left behind. ``--apply`` does not touch them; ``--delete-rowless``
-deletes them and nothing else does. It needs a process that sees the storage the
-files are served from (``cdn_probe_storage``); elsewhere the count is
-``unmeasured``. Do not use it on a database restored from a backup older than the
-files: the uploads in between have no row there.
+and that are no renditions (``stray``). Only what did not change for 24 hours.
+``--delete-rowless`` deletes the directories and nothing else does; stray files are
+named and never deleted.
+
+"No row" means no row in *this* database, so ``--delete-rowless`` must not be used
+
+* **where another database uses the same volume**: its files have no row here. A
+  database that adopted the marker of the volume (``cdn_probe_storage --adopt``) is
+  refused; ``--sole-database`` states that no other database uses the volume;
+* **on a database older than the files**, restored from a backup: the uploads in
+  between have no row. When more than half of all directories have none, those
+  changed in the last 24 hours included, nothing is deleted without
+  ``--allow-majority``. A smaller gap is not noticed.
+
+It needs a process that sees the storage the files are served from
+(``cdn_probe_storage``); elsewhere the count is ``unmeasured``.
+
+``removed`` counts the rows deleted by ``--apply`` and the directories deleted by
+``--delete-rowless`` (``rowless_removed``); ``dry_run=1`` means that neither was given.
 """
 from datetime import timezone as dt_timezone
 
@@ -53,8 +66,11 @@ from stapel_cdn.management.bounded import add_bounds, bounds_of, write_report
 class Command(BaseCommand):
     help = (
         "Count media whose last reference was released before the upgrade to 0.36, and "
-        "stored files without a row. --apply deletes the former. Inferred from created_at: wrong for rows whose "
-        "created_at was set by an import; see --created-at-is-upload-time."
+        "stored files without a row. --apply deletes the former. Inferred from created_at: "
+        "wrong for rows whose created_at was set by an import; see "
+        "--created-at-is-upload-time. --delete-rowless deletes directories without a row in "
+        "this database: not for a volume that another database uses, nor for a database "
+        "restored from a backup older than the files."
     )
 
     def add_arguments(self, parser):
@@ -74,8 +90,18 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--delete-rowless", action="store_true",
-            help="Delete the listed files and directories that no media row accounts for. "
-                 "Independent of --apply.",
+            help="Delete the directories that no media row of this database belongs to. "
+                 "Independent of --apply. Refused where this database adopted the marker of "
+                 "the volume, and where most directories have no row.",
+        )
+        parser.add_argument(
+            "--sole-database", action="store_true",
+            help="For --delete-rowless: no other database uses this media volume.",
+        )
+        parser.add_argument(
+            "--allow-majority", action="store_true",
+            help="For --delete-rowless: more than half of the directories have no row, and "
+                 "this database is not older than the files.",
         )
         add_bounds(parser)
 
@@ -99,8 +125,9 @@ class Command(BaseCommand):
         )
         _released, undecided = collection.find_released_before_upgrade(since=since)
         rowless = self._rowless(options)
+        rowless["removed"] = report["objects_removed"] + rowless.pop("directories_removed", 0)
         write_report(
-            self, "cdn_audit_orphans", report, dry, options["as_json"],
+            self, "cdn_audit_orphans", report, dry and not options["delete_rowless"], options["as_json"],
             undecided=sum(rows.count() for rows in undecided.values()),
             deletes_deferred=collection.deletes_deferred(), **rowless,
         )
@@ -113,10 +140,7 @@ class Command(BaseCommand):
         from stapel_cdn.storage import cdn_storage
 
         delete = options["delete_rowless"]
-        state = identity.state(cdn_storage)
-        if state != identity.VERIFIED and not (
-            state == identity.UNPINNED and identity.nothing_stored(cdn_storage)
-        ):
+        if identity.state(cdn_storage) not in identity.GOOD:
             if delete:
                 raise CommandError(
                     "--delete-rowless: storage_not_verified, this process does not see the "
@@ -124,15 +148,30 @@ class Command(BaseCommand):
                 )
             return {"rowless": "unmeasured"}
         try:
-            found = leftovers.scan(delete=delete, **bounds_of(options))
-        except StorageNotVerified as exc:
+            found = leftovers.scan(
+                delete=delete, sole_database=options["sole_database"],
+                allow_majority=options["allow_majority"], **bounds_of(options),
+            )
+        except (StorageNotVerified, leftovers.NotArmed) as exc:
             raise CommandError(f"--delete-rowless: {exc}") from exc
         if options["as_json"]:
-            return {"rowless": found.directories, "rowless_report": found.as_dict()}
+            return {
+                "rowless": found.directories, "rowless_report": found.as_dict(),
+                "directories_removed": found.removed,
+            }
         for name in found.shown:
             self.stdout.write(f"no row: {name}")
-        if found.directories + found.stray_files > len(found.shown) == leftovers.SHOWN:
+        if found.directories > len(found.shown):
             self.stdout.write(f"no row: only the first {leftovers.SHOWN} are named")
+        for name in found.strays[:leftovers.SHOWN]:
+            self.stdout.write(f"not named by a row, never deleted: {name}")
+        if len(found.strays) > leftovers.SHOWN:
+            self.stdout.write(f"not named by a row: the first {leftovers.SHOWN}; --json has all")
+        if found.mostly_rowless and not found.stopped:
+            self.stdout.write(
+                "more directories without a row than with one: this database may be older than "
+                "the volume, or another database may use it"
+            )
         if found.stopped:
             self.stdout.write(f"files without a row: stopped by the {found.stopped}")
         return {
@@ -140,7 +179,7 @@ class Command(BaseCommand):
             "rowless_bytes": found.bytes, "rowless_recent": found.recent,
             "rowless_foreign": found.foreign, "stray_files": found.stray_files,
             "stray_bytes": found.stray_bytes, "rowless_removed": found.removed,
-            "rowless_failed": found.failed,
+            "rowless_failed": found.failed, "directories_removed": found.removed,
         }
 
     @staticmethod

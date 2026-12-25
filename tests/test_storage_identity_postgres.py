@@ -1,9 +1,13 @@
 """Processes at once over one storage (Postgres only; see test_collection_postgres)."""
 import os
 import threading
+import time
+from contextlib import contextmanager
+from io import StringIO
 from unittest.mock import patch
 
 import pytest
+from django.core.management import CommandError, call_command
 from django.db import connection, transaction
 
 from stapel_cdn import collection, leftovers
@@ -26,8 +30,7 @@ def test_two_processes_write_one_marker():
         with patch("stapel_cdn.storage_identity.after_upload"):
             store()
         StorageIdentity.objects.all().delete()
-        if cdn_storage.exists(".stapel-cdn-storage"):
-            cdn_storage.delete(".stapel-cdn-storage")
+        cdn_storage.delete("private/.stapel-cdn-storage")
         ready = threading.Barrier(4, timeout=30)
 
         def look():
@@ -80,8 +83,6 @@ def test_two_workers_finish_a_deferred_erasure_with_one_receipt(
 
 def test_an_upload_and_the_removal_of_its_leftover_directory(media_root):  # noqa: F811
     """Whichever is first, a row never ends up without its file."""
-    import time
-
     from django.core.files.base import ContentFile
 
     store(file_hash="1" * 64)
@@ -116,3 +117,60 @@ def test_an_upload_and_the_removal_of_its_leftover_directory(media_root):  # noq
         row = File.objects.get(file_hash=digest)
         assert os.path.exists(row.original.path), i
     assert HASH not in str(files_under(media_root))
+
+
+@contextmanager
+def another_database():
+    """The same code over a second database, as another deployment has it."""
+    name, other = connection.settings_dict["NAME"], f"{connection.settings_dict['NAME']}_other"
+
+    def use(database):
+        connection.close()
+        connection.settings_dict["NAME"] = database
+
+    with connection._nodb_cursor() as cursor:
+        connection.close()
+        cursor.execute(f'DROP DATABASE IF EXISTS "{other}"')
+        cursor.execute(f'CREATE DATABASE "{other}" TEMPLATE "{name}"')
+    try:
+        use(other)
+        yield
+    finally:
+        use(name)
+        with connection._nodb_cursor() as cursor:
+            cursor.execute(f'DROP DATABASE "{other}"')
+
+
+def test_two_databases_on_one_volume(media_root):  # noqa: F811
+    def age_all():
+        long_ago = time.time() - 7 * 86400
+        for root, _dirs, names in os.walk(media_root):
+            for path in [root, *(os.path.join(root, n) for n in names)]:
+                os.utime(path, (long_ago, long_ago))
+
+    def audit(*args):
+        call_command("cdn_audit_orphans", "--claims-since", "2020-01-01T00:00:00Z", *args, stdout=StringIO())
+
+    for i in range(2):
+        store(file_hash=f"{i:064d}")
+    assert state(cdn_storage) == "verified"
+    marker = (media_root / "private" / ".stapel-cdn-storage").read_text()
+    ours = files_under(media_root)
+    with another_database():
+        File.objects.all().delete()
+        StorageIdentity.objects.all().delete()
+        for i in range(10, 16):
+            store(file_hash=f"{i:064d}")
+        age_all()
+        assert state(cdn_storage) == "unadopted" and not StorageIdentity.objects.exists()
+        for flags in ((), ("--sole-database", "--allow-majority")):
+            with pytest.raises(CommandError, match="storage_not_verified"):
+                audit("--delete-rowless", *flags)
+        call_command("cdn_probe_storage", "--adopt", stdout=StringIO())
+        with pytest.raises(CommandError, match="--sole-database"):
+            audit("--delete-rowless")
+    assert set(ours) <= set(files_under(media_root)) and File.objects.count() == 2
+    assert (media_root / "private" / ".stapel-cdn-storage").read_text() == marker
+    assert state(cdn_storage) == "verified"
+    with pytest.raises(CommandError, match="--allow-majority"):  # the other's six
+        audit("--delete-rowless")

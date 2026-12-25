@@ -53,6 +53,27 @@ def heic_decodable() -> bool:
     return ".heic" in decoders.loadable_extensions()
 
 
+@pytest.fixture(autouse=True)
+def _marker_in_a_test_transaction(monkeypatch):
+    """``storage_identity`` writes no marker inside a transaction; the one a test
+    runs in does not count here. The next test has a database that does not know
+    the marker, so it goes with it."""
+    import os
+
+    from django.apps import apps
+    from django.conf import settings
+
+    if not apps.ready:
+        return
+    from stapel_cdn import erasure, storage_identity
+
+    monkeypatch.setattr(storage_identity, "_may_pin", lambda: not erasure.in_callers_transaction())
+    for tree in ("", "protected", "private"):
+        marker = os.path.join(settings.MEDIA_ROOT, tree, storage_identity.MARKER_NAME)
+        if os.path.exists(marker):
+            os.unlink(marker)
+
+
 @pytest.fixture
 def poisoned_pyvips():
     """Force `import pyvips` to fail — a deployment with no decoder at all.

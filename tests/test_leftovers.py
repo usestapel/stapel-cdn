@@ -35,6 +35,8 @@ def audit(*args):
 def left(media_root):  # noqa: F811
     """Directories of deleted rows in every tree, beside rows with their files."""
     rows = {prefix: store(prefix, file_hash=f"{i:064d}") for i, prefix in enumerate(MODELS)}
+    for i in range(10, 14):
+        store(file_hash=f"{i:064d}")
     names = [
         f"avatar/{LEFT}/p.jpg", f"avatar/{LEFT}/64.webp", f"protected/avatar/{LEFT}/clean/480w.webp",
         f"video/{LEFT}/poster.webp", f"private/file/{LEFT}/cv.pdf", f"private/audio/{LEFT}/a.m4a",
@@ -120,8 +122,9 @@ def test_strays_beside_a_row(left, media_root):  # noqa: F811
     report = audit()["rowless_report"]
     assert (report["stray_files"], report["stray_bytes"]) == (1, 5)
     assert stray.exists()
+    assert report["strays"] == [f"{home}/other name.pdf"]
     audit("--delete-rowless")
-    assert not stray.exists() and rendition.exists() and clean.exists()
+    assert stray.exists() and rendition.exists() and clean.exists()
     assert os.path.exists(rows["file"].original.path) and (media_root / home / "fresh.pdf").exists()
 
 
@@ -157,5 +160,83 @@ def test_the_text_output(left):
     out = StringIO()
     call_command("cdn_audit_orphans", *SINCE, stdout=out)
     lines = out.getvalue().strip().splitlines()
+    assert "dry_run=1" in lines[-1]
     assert f"no row: avatar/{LEFT}" in lines
     assert "rowless=6 rowless_files=7 rowless_bytes=35" in lines[-1]
+
+
+def test_files_of_the_host_beside_a_row_are_named_and_stay(left, media_root):  # noqa: F811
+    rows, _names = left
+    home = os.path.dirname(rows["avatar"].original.name)
+    names = [f"{home}/{n}" for n in ("300x300.webp", "64.avif", "crop-square.jpg")]
+    paths = [put(media_root, name) for name in names]
+    out = StringIO()
+    call_command("cdn_audit_orphans", *SINCE, "--delete-rowless", stdout=out)
+    assert all(p.exists() for p in paths)
+    assert [n for n in names if f"not named by a row, never deleted: {n}" in out.getvalue()] == names
+    last = out.getvalue().strip().splitlines()[-1]
+    assert "removed=6 " in last and "rowless_removed=6" in last and "dry_run=0" in last
+
+
+class TestAnotherDatabase:
+    """The volume carries the marker of a database that is not this one."""
+
+    @pytest.fixture
+    def shared(self, media_root):  # noqa: F811
+        rows = [store(file_hash=f"{i:064d}") for i in range(5)]
+        for name in (".stapel-cdn-storage", "private/.stapel-cdn-storage"):
+            label = "media/private" if "/" in name else "media"
+            (media_root / name).write_text(f"{'ab' * 16} {label}")
+        theirs = put(media_root, f"private/file/{LEFT}/theirs.pdf")
+        return rows, theirs
+
+    def test_is_not_adopted_by_itself(self, shared, media_root):  # noqa: F811
+        from stapel_cdn import storage_identity as identity
+        from stapel_cdn.models import StorageIdentity
+
+        assert set(identity.states().values()) == {"unadopted", "empty"}
+        assert not StorageIdentity.objects.exists()
+        with pytest.raises(CommandError, match="storage_not_verified"):
+            audit("--delete-rowless", "--sole-database")
+        assert shared[1].exists()
+
+    def test_an_adopted_marker_does_not_arm_the_deletion(self, shared, media_root):  # noqa: F811
+        call_command("cdn_probe_storage", "--adopt", stdout=StringIO())
+        assert "ab" * 16 in (media_root / ".stapel-cdn-storage").read_text()
+        with pytest.raises(CommandError, match="--sole-database"):
+            audit("--delete-rowless")
+        assert shared[1].exists()
+        assert audit("--delete-rowless", "--sole-database")["rowless_report"]["removed"] == 1
+        assert not shared[1].exists()
+
+    def test_a_row_is_deleted_after_the_adoption(self, shared, media_root):  # noqa: F811
+        from stapel_cdn.collection import collect_released
+        from stapel_cdn.tests.test_collection import released
+
+        row = released(file_hash="8" * 64)
+        assert collect_released()["deferred"] == 1 and os.path.exists(row.original.path)
+        call_command("cdn_probe_storage", "--adopt", stdout=StringIO())
+        assert collect_released()["objects_removed"] == 1 and not os.path.exists(row.original.path)
+
+
+def test_not_when_most_directories_have_no_row(media_root):  # noqa: F811
+    """As in a database that was restored from an older backup."""
+    store(file_hash="1" * 64)
+    for i in range(2, 4):
+        put(media_root, f"private/file/{str(i) * 64}/x.pdf")
+    before = files_under(media_root)
+    with pytest.raises(CommandError, match="2 directories have no row and 1 have one.*--allow-majority"):
+        audit("--delete-rowless")
+    with pytest.raises(CommandError, match="--allow-majority"):
+        audit("--delete-rowless", "--limit", "1", "--sole-database")
+    assert files_under(media_root) == before
+    out = StringIO()
+    call_command("cdn_audit_orphans", *SINCE, stdout=out)
+    assert "may be older than the volume" in out.getvalue()
+    assert audit("--delete-rowless", "--allow-majority")["rowless_report"]["removed"] == 2
+
+
+def test_nothing_is_deleted_before_everything_is_counted(left, media_root, monkeypatch):  # noqa: F811
+    before = files_under(media_root)
+    report = audit("--delete-rowless", "--time-budget", "0.000001")["rowless_report"]
+    assert report["stopped"] == "time budget" and files_under(media_root) == before

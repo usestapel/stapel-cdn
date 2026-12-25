@@ -591,14 +591,10 @@ CONSUMER_COMMANDS = ("consume_actions", "consume_cdn_events", "serve_functions")
 
 
 def _served_storage_messages(process: str) -> list:
-    from .storage_identity import MISMATCH, UNREADABLE, UNPINNED
-    from .storage_identity import nothing_stored, report_states, storages
+    from .storage_identity import GOOD, UNADOPTED, report_states
 
-    where = storages()
-    bad = [
-        f"{key}: {state}" for key, state in report_states(process).items()
-        if state in (MISMATCH, UNREADABLE) or (state == UNPINNED and not nothing_stored(where[key]))
-    ]
+    found = report_states(process)
+    bad = [f"{label}: {state}" for label, state in found.items() if state not in GOOD]
     if not bad:
         return []
     return [
@@ -607,7 +603,10 @@ def _served_storage_messages(process: str) -> list:
             f"({', '.join(bad)}). It deletes no file, and an erasure it handles stays open "
             "until a process that does see it runs cdn_collect_released.",
             hint="Mount the media volume of the web process here at MEDIA_ROOT; verify with "
-                 "`manage.py cdn_probe_storage`.",
+                 "`manage.py cdn_probe_storage`."
+                 + (" `unadopted`: the volume carries another database's marker; if it is the "
+                    "right one, `manage.py cdn_probe_storage --adopt`."
+                    if UNADOPTED in found.values() else ""),
             id=W026_STORAGE_NOT_VERIFIED,
         )
     ]

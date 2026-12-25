@@ -9,13 +9,24 @@ marker sees the served storage. One that does not deletes nothing and confirms
 nothing: the object keeps its row, and a process that does see the storage
 finishes it (``collection.collect_released``, or the repeated request).
 
+**Per tree.** The protected and the private prefix may be volumes of their own,
+so each of them carries the marker beside the public tree (:class:`Tree`): one id,
+and the name of the tree it was written for. An object is confirmed against the
+trees its files are in. A tree no row has a file in is :data:`EMPTY` and blocks
+nothing.
+
 The marker needs no operator. Until there is one, the first process that finds
-at least half of a sample of the stored originals writes it: at an upload, a
+at least half of a sample of the stored files writes it: at an upload, a
 deletion, a collection, or the start of a worker. A process that sees none of
 them cannot. Before that, a file that was seen and is gone after the delete is
 proof enough; one that was missing to begin with is not.
 
-What it cannot tell: a copy of the whole volume carries the marker too.
+A marker this database did not write is never accepted by itself
+(:data:`UNADOPTED`): another database may use the volume. :func:`adopt` accepts it,
+for an operator (``manage.py cdn_probe_storage --adopt``).
+
+What it cannot tell: a copy of the whole volume carries the marker too, and a
+volume mounted below one of the trees is not looked at.
 """
 from __future__ import annotations
 
@@ -23,11 +34,12 @@ import logging
 import re
 import secrets
 import time
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-#: In the root of the storage. No media path starts with a dot, and the content
-#: is a random id that means nothing outside this database.
+#: In the root of every tree. No media path starts with a dot, and the content
+#: is a random id that means nothing outside this database, and the tree's label.
 MARKER_NAME = ".stapel-cdn-storage"
 
 #: The storage under ``MEDIA_ROOT`` (``storage.cdn_storage``).
@@ -36,11 +48,18 @@ MEDIA = "media"
 DEFAULT = "default"
 
 VERIFIED = "verified"
+#: No row has a file here and there is no marker: nothing to compare with.
+EMPTY = "empty"
 #: No marker was ever written: no process has found the stored files yet.
 UNPINNED = "unpinned"
+#: There is a marker, and this database has not written or adopted it.
+UNADOPTED = "unadopted"
 #: The marker is missing here, or it is another one.
 MISMATCH = "mismatch"
 UNREADABLE = "unreadable"
+
+#: States in which nothing is wrong.
+GOOD = frozenset({VERIFIED, EMPTY})
 
 #: Newest and oldest rows per model that are looked for before a marker is written.
 SAMPLE = 10
@@ -50,10 +69,32 @@ REPORT_AGAIN_AFTER = 3600
 #: And an upload tries at most this often to write a marker that is missing.
 TRY_AGAIN_AFTER = 60
 
-_ID = re.compile(r"[0-9a-f]{32}")
+_ID = re.compile(r"([0-9a-f]{32}) (\S.*)")
 _reported: dict = {}
 _settled: set = set()
 _tried: dict = {}
+
+
+class NotAdopted(RuntimeError):
+    """:func:`adopt` refused; the message says why."""
+
+
+@dataclass(frozen=True)
+class Tree:
+    """A part of a storage that may be a volume of its own."""
+
+    key: str
+    #: ``""`` or ``"x/"``.
+    prefix: str
+    storage: object = field(compare=False, repr=False)
+
+    @property
+    def label(self) -> str:
+        return f"{self.key}/{self.prefix.rstrip('/')}" if self.prefix else self.key
+
+    @property
+    def marker_name(self) -> str:
+        return self.prefix + MARKER_NAME
 
 
 def key_of(storage) -> str:
@@ -86,121 +127,301 @@ def storages() -> dict:
     return found
 
 
-def state(storage) -> str:
-    """:data:`VERIFIED`, :data:`UNPINNED`, :data:`MISMATCH` or :data:`UNREADABLE`.
-
-    Writes the marker when there is none yet and this storage holds the files.
-    Never cached: a volume can be unmounted from a running process.
-    """
+def _prefixes(key: str) -> list[str]:
+    """The prefixes of a storage's trees, the longest first. One that was
+    configured before and has a marker still counts."""
     from .models import StorageIdentity
+    from .protected import private_prefix, protected_prefix
 
+    if key != MEDIA:
+        return [""]
+    recorded = StorageIdentity.objects.filter(key=key).values_list("trees", flat=True).first()
+    found = {"", protected_prefix(), private_prefix(), *(recorded or ())}
+    return sorted(found, key=lambda p: (-len(p), p))
+
+
+def trees() -> list[Tree]:
+    return [
+        Tree(key, prefix, storage)
+        for key, storage in storages().items() for prefix in reversed(_prefixes(key))
+    ]
+
+
+def tree_of(storage, name: str) -> Tree:
+    """The tree the stored ``name`` lives in."""
     key = key_of(storage)
-    marker = StorageIdentity.objects.filter(key=key).values_list("marker", flat=True).first()
+    return Tree(key, next(p for p in _prefixes(key) if name.startswith(p)), storage)
+
+
+def tree_state(tree: Tree) -> str:
+    """The state of one tree, one of the constants above.
+
+    Writes the marker when there is none yet and this tree holds the files, but
+    not inside a transaction: rolled back, it would leave a marker the database
+    does not know. Never cached: a volume can be unmounted from a running process.
+    """
     try:
-        if marker is None:
-            return VERIFIED if _holds_the_files(key, storage) and _pin(key, storage) else UNPINNED
-        return VERIFIED if _read(storage) == marker else MISMATCH
+        row = _identity(tree.key)
+        found = _read(tree)
+        if found is not None and (row is None or tree.prefix not in row.trees):
+            row = _identity(tree.key)  # another process may have written both meanwhile
+        if row is not None and tree.prefix in row.trees:
+            return VERIFIED if found == (row.marker, tree.label) else MISMATCH
+        if found is None:
+            if nothing_stored(tree):
+                return EMPTY
+            return _pin(tree) if _may_pin() and _holds_the_files(tree) else UNPINNED
+        if row is not None and _may_pin():  # another process may be writing it right now
+            return _pin(tree)
+        return VERIFIED if row is not None and found == (row.marker, tree.label) else UNADOPTED
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
-        logger.warning("cdn: the %s storage could not be read: %s", key, type(exc).__name__)
+        logger.warning("cdn: the %s storage could not be read: %s", tree.label, type(exc).__name__)
         return UNREADABLE
 
 
-def adopt(storage) -> bool:
+def state(storage) -> str:
+    """The state of a whole storage: the worst of its trees."""
+    key = key_of(storage)
+    found = {tree_state(tree) for tree in trees() if tree.key == key}
+    for bad in (UNREADABLE, MISMATCH, UNADOPTED, UNPINNED):
+        if bad in found:
+            return bad
+    return VERIFIED if VERIFIED in found else EMPTY
+
+
+def states() -> dict:
+    """The state of every tree, by label."""
+    return {tree.label: tree_state(tree) for tree in trees()}
+
+
+def created_here(storage) -> bool:
+    """Whether this database made the marker, and did not adopt it."""
+    row = _identity(key_of(storage))
+    return row is not None and row.created_here
+
+
+def adopt(storage, *, serving_volume: bool = False) -> None:
     """Make this storage the served one, replacing what was recorded.
 
-    For an operator, after files were moved without their marker. False when
-    this storage does not hold them.
+    For an operator, after files were moved without their marker, or where the
+    marker is another database's. Raises :class:`NotAdopted` when a tree does not
+    hold the files its rows name, unless the operator states that it is the
+    volume the files are served from (``serving_volume``): a file that is missing
+    there is then gone. A marker that is in place is kept, so the other databases
+    that know it are not affected.
     """
-    key = key_of(storage)
-    return _holds_the_files(key, storage) and _pin(key, storage, replace=True)
-
-
-def _read(storage) -> str | None:
-    if not storage.exists(MARKER_NAME):
-        return None
-    with storage.open(MARKER_NAME, "rb") as handle:
-        text = handle.read(64).decode("ascii", "replace").strip()
-    return text if _ID.fullmatch(text) else ""
-
-
-def _pin(key: str, storage, *, replace: bool = False) -> bool:
-    """Write the marker and record it. The row goes first: a second process
-    waits on it for this transaction and then finds the marker in place. One
-    left by a transaction that rolled back is taken over."""
-    from django.core.files.base import ContentFile
     from django.db import transaction
 
     from .models import StorageIdentity
 
+    key = key_of(storage)
+    mine = [tree for tree in trees() if tree.key == key]
+    if all(tree_state(tree) in GOOD for tree in mine):
+        return
+    found = {tree: _read(tree) for tree in mine}
+    for tree, marker in found.items():
+        if marker and marker[1] and marker[1] != tree.label:
+            raise NotAdopted(
+                f"{tree.label}: the marker here was written for {marker[1]}; another volume is mounted"
+            )
+    ids = {marker[0] for marker in found.values() if marker and marker[0]}
+    if len(ids) > 1:
+        raise NotAdopted(
+            f"{key}: its trees carry the markers of different storages; remove "
+            f"{MARKER_NAME} from the tree that does not belong here"
+        )
+    used = [tree for tree in mine if found[tree] or not nothing_stored(tree)]
+    if not serving_volume:
+        for tree in used:
+            if not nothing_stored(tree) and not _holds_the_files(tree):
+                raise NotAdopted(
+                    f"{tree.label}: fewer than half of the sampled files are here. If this is "
+                    "the volume they are served from and they are lost, state it with "
+                    "--assert-serving-volume"
+                )
     with transaction.atomic():
-        marker = _read(storage) or secrets.token_hex(16)
-        row, created = StorageIdentity.objects.get_or_create(key=key, defaults={"marker": marker})
-        if not created and not replace:
-            return _read(storage) == row.marker
-        if not created:
-            StorageIdentity.objects.filter(key=key).update(marker=marker)
-        if _read(storage) != marker:
-            if storage.exists(MARKER_NAME):
-                storage.delete(MARKER_NAME)
-            storage.save(MARKER_NAME, ContentFile(marker.encode()))
-        if _read(storage) != marker:
-            raise OSError("the marker was not stored")
-    logger.info("cdn: the %s storage is marked as the one files are served from", key)
-    return True
+        marker = ids.pop() if ids else secrets.token_hex(16)
+        StorageIdentity.objects.get_or_create(key=key, defaults={"marker": marker, "created_here": False})
+        row = StorageIdentity.objects.select_for_update().get(key=key)
+        if row.marker != marker:
+            row.marker, row.created_here = marker, False
+        row.trees = [tree.prefix for tree in used]
+        row.save()
+        for tree in used:
+            if found[tree] != (marker, tree.label):
+                _write(tree, marker)
+    logger.info("cdn: the %s storage was adopted as the one files are served from", key)
 
 
-def _sample(key: str) -> list[str]:
+def _identity(key: str):
+    from .models import StorageIdentity
+
+    return StorageIdentity.objects.filter(key=key).first()
+
+
+def _may_pin() -> bool:
+    from django.db import transaction
+
+    return not transaction.get_connection().in_atomic_block
+
+
+def _read(tree: Tree):
+    """``(id, label)`` of the marker, ``("", "")`` for a file that is none, None
+    without one."""
+    if not tree.storage.exists(tree.marker_name):
+        return None
+    with tree.storage.open(tree.marker_name, "rb") as handle:
+        match = _ID.fullmatch(handle.read(512).decode("utf-8", "replace").strip())
+    return match.groups() if match else ("", "")
+
+
+def _pin(tree: Tree) -> str:
+    """Write the marker of a tree and record it; the state afterwards.
+
+    The id is committed before a file carries it, so an interruption leaves
+    nothing this database does not know. Processes wait for each other on the
+    row.
+    """
+    from django.db import transaction
+
+    from .models import StorageIdentity
+
+    if _identity(tree.key) is None:
+        marked = any(_read(other) is not None for other in trees() if other.key == tree.key)
+        if marked and _identity(tree.key) is None:  # asked again: the id comes before the file
+            return UNADOPTED
+        StorageIdentity.objects.get_or_create(
+            key=tree.key, defaults={"marker": secrets.token_hex(16)}
+        )
+    with transaction.atomic():
+        row = StorageIdentity.objects.select_for_update().get(key=tree.key)
+        found = _read(tree)
+        if found is None:
+            _write(tree, row.marker)
+        elif found != (row.marker, tree.label):
+            return UNADOPTED
+        if tree.prefix not in row.trees:
+            row.trees = [*row.trees, tree.prefix]
+            row.save(update_fields=["trees"])
+    logger.info("cdn: the %s storage is marked as the one files are served from", tree.label)
+    return VERIFIED
+
+
+def _write(tree: Tree, marker: str) -> None:
+    from django.core.files.base import ContentFile
+
+    if tree.storage.exists(tree.marker_name):
+        tree.storage.delete(tree.marker_name)
+    tree.storage.save(tree.marker_name, ContentFile(f"{marker} {tree.label}".encode()))
+    if _read(tree) != (marker, tree.label):
+        raise OSError("the marker was not stored")
+
+
+def _rows_in(tree: Tree):
+    """Per model, the rows whose original is in ``tree``."""
     from .erasure import media_models
 
-    names = []
+    nested = [p for p in _prefixes(tree.key) if p != tree.prefix and p.startswith(tree.prefix)]
     for model in media_models():
-        if key_of(model._meta.get_field("original").storage) != key:
+        if key_of(model._meta.get_field("original").storage) != tree.key:
             continue
-        rows = model.objects.filter(deleting_since__isnull=True).exclude(original="")
+        rows = model.objects.exclude(original="").filter(original__startswith=tree.prefix)
+        for prefix in nested:
+            rows = rows.exclude(original__startswith=prefix)
+        yield rows
+
+
+def _rendered_in(tree: Tree):
+    """Rows with files derived into ``tree`` from an original elsewhere, and
+    what names their directory."""
+    from .models import Image, Video
+
+    if tree.key != MEDIA or tree.prefix:
+        return
+    elsewhere = Image.objects.none()
+    for prefix in _prefixes(MEDIA):
+        if prefix:
+            elsewhere = elsewhere | Image.objects.filter(is_processed=True, original__startswith=prefix)
+    yield elsewhere, lambda row: f"{row.type}/{row.file_hash}"
+    videos = Video._meta.get_field("original").storage
+    if key_of(videos) != MEDIA and has_paths(videos):
+        yield Video.objects.filter(has_poster=True), lambda row: f"video/{row.file_hash}"
+
+
+def _sample(tree: Tree) -> list[str]:
+    """Paths that are in ``tree`` if it is the served one. Rows that are being
+    deleted may be without files; they count only when there is no other."""
+    for begun in (True, False):
+        names = []
         for order in ("-pk", "pk"):
-            names += rows.order_by(order).values_list("original", flat=True)[:SAMPLE]
-    return list(dict.fromkeys(n for n in names if n))
+            for rows in _rows_in(tree):
+                names += (
+                    rows.filter(deleting_since__isnull=begun).order_by(order)
+                    .values_list("original", flat=True)[:SAMPLE]
+                )
+            for rows, directory in _rendered_in(tree):
+                names += map(directory, rows.filter(deleting_since__isnull=begun).order_by(order)[:SAMPLE])
+        if names:
+            return list(dict.fromkeys(names))
+    return []
 
 
-def _holds_the_files(key: str, storage) -> bool:
-    names = _sample(key)
-    present = sum(1 for name in names if storage.exists(name))
+def _holds_the_files(tree: Tree) -> bool:
+    names = _sample(tree)
+    present = sum(1 for name in names if tree.storage.exists(name))
     return present > 0 and present * 2 >= len(names)
 
 
-def nothing_stored(storage) -> bool:
-    """Whether no row names a file in this storage: nothing to compare with."""
-    return not _sample(key_of(storage))
+def nothing_stored(tree: Tree) -> bool:
+    """Whether no row has a file in this tree."""
+    return not any(rows.exists() for rows in _rows_in(tree)) and not any(
+        rows.exists() for rows, _directory in _rendered_in(tree)
+    )
 
 
 # -- before a deletion -----------------------------------------------------
 
 
-def unverified(row) -> str:
-    """Why the files of ``row`` cannot be confirmed gone from here; ``""`` when
-    they can. Ask before anything is deleted."""
+def _needed(row) -> dict:
+    """The trees the files of ``row`` are in, with what finds one of them there."""
     from .renditions import absolute, derived_dirs
     from .storage import cdn_storage
 
     storage, name = row.original.storage, row.original.name
     if not name:
-        return ""  # nothing was ever stored for it
-    needed = {key_of(storage): (storage, lambda: storage.exists(name))}
+        return {}  # nothing was ever stored for it
+    needed = {tree_of(storage, name): lambda: storage.exists(name)}
     if has_paths(storage):  # without paths no rendition was ever rendered
-        needed.setdefault(MEDIA, (cdn_storage, lambda: any(
-            _is_dir(absolute(rel)) for rel in derived_dirs(row)
-        )))
-    for key, (where, seen) in needed.items():
-        found = state(where)
-        if found == VERIFIED:
+        for rel in derived_dirs(row):
+            needed.setdefault(tree_of(cdn_storage, rel), lambda rel=rel: _is_dir(absolute(rel)))
+    return needed
+
+
+def unverified(row) -> str:
+    """Why the files of ``row`` cannot be confirmed gone from here; ``""`` when
+    they can. Ask before anything is deleted."""
+    for number, (tree, seen) in enumerate(_needed(row).items()):
+        found = tree_state(tree)
+        if found == VERIFIED or (found == EMPTY and number):
             continue
         try:
-            if found == UNPINNED and seen():
+            if found in (UNPINNED, EMPTY) and seen():
                 continue
         except Exception:  # noqa: BLE001 - whatever a storage backend raises
             found = UNREADABLE
-        return f"{key} storage: {found}"
+        return f"{tree.label} storage: {found}"
     return ""
+
+
+def before_deletion(row) -> None:
+    """Write a marker that is missing. The deletion asks inside a transaction,
+    where none is written."""
+    if not _may_pin():
+        return
+    for tree in _needed(row):
+        identity = _identity(tree.key)
+        if identity is None or tree.prefix not in identity.trees:
+            tree_state(tree)
 
 
 def _is_dir(path: str) -> bool:
@@ -226,26 +447,38 @@ def report_held(row, why: str) -> None:
     )
 
 
+#: What to do about a bad state.
+_MOUNT = "give it the volume of the process that stores uploads."
+REMEDY = {
+    MISMATCH: _MOUNT,
+    UNREADABLE: _MOUNT,
+    UNPINNED: "give it the volume of the process that stores uploads; if this is it and "
+              "most files are lost, see cdn_probe_storage --assert-serving-volume.",
+    UNADOPTED: "the volume carries the marker of another database; if it is the right "
+               "one, accept it with cdn_probe_storage --adopt.",
+}
+
+
 # -- when a process starts, and after an upload ------------------------------
 
 
 def report_states(where: str) -> dict:
-    """The state of every storage; an ERROR for each that cannot be trusted.
+    """:func:`states`, and an ERROR for each tree that cannot be trusted.
     Never raises: a process that cannot delete can still do its other work."""
-    states = {}
+    found = {}
     try:
-        for key, storage in storages().items():
-            states[key] = state(storage)
-            if states[key] == VERIFIED or (states[key] == UNPINNED and nothing_stored(storage)):
+        found = states()
+        for label, value in found.items():
+            if value in GOOD:
                 continue
             logger.error(
                 "cdn: %s does not see the %s storage the files are served from (%s, "
-                "reason=storage_not_verified). It goes on without deleting files; give it "
-                "the volume of the process that stores uploads.", where, key, states[key],
+                "reason=storage_not_verified). It goes on without deleting files; %s",
+                where, label, value, REMEDY[value],
             )
     except Exception as exc:  # noqa: BLE001 - no table yet, no database
         logger.warning("cdn: the media storage was not checked: %s", type(exc).__name__)
-    return states
+    return found
 
 
 def on_worker_ready(sender=None, **kwargs) -> None:
@@ -261,7 +494,8 @@ def after_upload(sender, instance, created, **kwargs) -> None:
         return
     storage = instance.original.storage
     try:
-        key = (key_of(storage), str(getattr(storage, "location", "")))
+        tree = tree_of(storage, instance.original.name)
+        key = (tree.label, str(getattr(storage, "location", "")))
     except Exception:  # noqa: BLE001 - an upload does not fail over this
         return
     now = time.monotonic()
@@ -270,7 +504,8 @@ def after_upload(sender, instance, created, **kwargs) -> None:
 
     def settle() -> None:
         _tried[key] = time.monotonic()
-        if set(report_states("a process that stores uploads").values()) <= {VERIFIED, MISMATCH}:
+        found = report_states("a process that stores uploads")
+        if found.get(tree.label) in (VERIFIED, MISMATCH, UNADOPTED):
             _settled.add(key)
 
     transaction.on_commit(settle, robust=True)
@@ -278,18 +513,30 @@ def after_upload(sender, instance, created, **kwargs) -> None:
 
 __all__ = [
     "DEFAULT",
+    "EMPTY",
+    "GOOD",
     "MARKER_NAME",
     "MEDIA",
     "MISMATCH",
+    "NotAdopted",
+    "REMEDY",
+    "Tree",
+    "UNADOPTED",
     "UNPINNED",
     "UNREADABLE",
     "VERIFIED",
     "adopt",
     "after_upload",
+    "before_deletion",
+    "created_here",
     "nothing_stored",
     "report_held",
     "report_states",
     "state",
+    "states",
     "storages",
+    "tree_of",
+    "tree_state",
+    "trees",
     "unverified",
 ]
