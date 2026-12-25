@@ -58,12 +58,11 @@ Migration `0017_storage_identity` (one new, empty table).
    directories without a row, in a process that passes the probe.
    `manage.py cdn_audit_orphans` prints `rowless` (directories), `rowless_files`,
    `rowless_bytes` and names the first 20; it deletes nothing. Then
-   `manage.py cdn_audit_orphans --delete-rowless`. "Without a row" means in this
-   database, so:
+   `manage.py cdn_audit_orphans --delete-rowless --sole-database`. "Without a row"
+   means in this database, so:
    - **not where another database uses the same volume.** Its files have no row here.
-     Refused where the marker was adopted; `--sole-database` states that no other
-     database uses the volume. The database that marked the volume first is not
-     refused for this reason: you have to know;
+     `--sole-database` is always required and states that no other database uses the
+     volume, a cloned database (a staging copy, for example) included;
    - **not on a database older than the files**, restored from a backup. Refused when
      more than half of all `<type>/<hash>` directories have no row;
      `--allow-majority` overrides. A smaller gap is not noticed.
@@ -117,7 +116,7 @@ files without a row, and these have one.
   health check. It reports the public, the protected and the private tree apart:
   `verified`, `empty`, `unpinned`, `unadopted`, `mismatch`, `unreadable`.
 - `cdn_audit_orphans` counts files without a row on every run, and deletes directories
-  without one with `--delete-rowless` only (`--sole-database`, `--allow-majority`).
+  without one with `--delete-rowless --sole-database` only (and `--allow-majority`).
   `removed` includes them, and `dry_run=1` means that nothing was deleted. Its
   summary gained `deletes_deferred`, `rowless*` and `stray_*`.
 - `deferred` in the report of `collect_released`, and in its summary line when it is not 0.
@@ -135,8 +134,8 @@ files without a row, and these have one.
   same set everywhere.
 - Databases that share a volume share the files of identical content: an object deleted
   by one is gone for the other. Give each its own `MEDIA_ROOT`.
-- A database that marked the volume does not learn that another one uses it, except by
-  the count in step 8.
+- Nothing detects that another database uses the volume, a cloned one included:
+  `--sole-database` is the operator's word.
 - A test suite that keeps `MEDIA_ROOT` between runs and commits (`TransactionTestCase`)
   meets the marker of the run before, `unadopted`: use a temporary `MEDIA_ROOT`.
 - Files moved without the marker (a copy that skips dot files) hold every deletion

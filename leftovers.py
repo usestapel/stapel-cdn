@@ -14,7 +14,8 @@ media type here is only counted (``foreign``).
 
 "No row" means no row in this database. Another database's files on the same
 volume, and files stored after the backup this database was restored from, look
-the same, and the marker does not tell them apart. Hence :func:`require_armed`.
+the same, and the marker does not tell them apart. Hence
+:func:`require_sole_database` and :func:`refuse_majority`.
 """
 from __future__ import annotations
 
@@ -67,18 +68,21 @@ class NotArmed(RuntimeError):
     """The deletion was refused; the message says what the operator has to state."""
 
 
-def require_armed(counted: Rowless, *, sole_database: bool, allow_majority: bool) -> None:
-    """Raise :class:`NotArmed` unless directories without a row may be deleted."""
-    from .storage import cdn_storage
-    from .storage_identity import created_here
-
-    if not (sole_database or created_here(cdn_storage)):
+def require_sole_database(stated: bool) -> None:
+    """Raise :class:`NotArmed` unless the operator stated that no other database
+    uses the volume. Nothing here can tell: the marker is the same for a cloned
+    database, and the one that wrote it does not learn who else came."""
+    if not stated:
         raise NotArmed(
-            "this database adopted the marker of the volume and did not create it, so another "
-            "database may have its files here. If this is the only database that uses the "
-            "volume, state it with --sole-database"
+            "files of another database that uses this volume, a clone of this one included, "
+            "have no row here either. If this is the only database that uses the volume, "
+            "state it with --sole-database"
         )
-    if counted.mostly_rowless and not allow_majority:
+
+
+def refuse_majority(counted: Rowless, *, allowed: bool) -> None:
+    """Raise :class:`NotArmed` when most directories have no row."""
+    if counted.mostly_rowless and not allowed:
         raise NotArmed(
             f"{counted.directories + counted.recent} directories have no row and "
             f"{counted.with_row} have one. This database may be older than the volume, or "
@@ -110,9 +114,9 @@ def scan(
 ) -> Rowless:
     """List the leftovers; with ``delete`` remove the directories without a row.
 
-    ``delete`` needs a verified storage and :func:`require_armed`, which is asked
-    after all directories were counted: when ``time_budget`` (seconds) ends before
-    that, nothing is deleted. ``limit`` counts leftovers.
+    ``delete`` needs a verified storage, ``sole_database``, and all directories
+    counted first (:func:`refuse_majority`): when ``time_budget`` (seconds) ends
+    before that, nothing is deleted. ``limit`` counts leftovers.
     """
     from . import storage_identity as identity
     from .gdpr import StorageNotVerified
@@ -125,10 +129,11 @@ def scan(
         )
     clock = time.monotonic()
     if delete:
+        require_sole_database(sole_database)
         counted = _pass(clock, False, None, time_budget, min_age_hours)
         if counted.stopped:
             return counted
-        require_armed(counted, sole_database=sole_database, allow_majority=allow_majority)
+        refuse_majority(counted, allowed=allow_majority)
     return _pass(clock, delete, limit, time_budget, min_age_hours)
 
 
@@ -304,4 +309,4 @@ def _put_back(aside: str, home: str) -> None:
     shutil.rmtree(aside)
 
 
-__all__ = ["MIN_AGE_HOURS", "NotArmed", "Rowless", "require_armed", "scan", "trees"]
+__all__ = ["MIN_AGE_HOURS", "NotArmed", "Rowless", "refuse_majority", "require_sole_database", "scan", "trees"]

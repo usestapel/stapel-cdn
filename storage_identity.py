@@ -194,12 +194,6 @@ def states() -> dict:
     return {tree.label: tree_state(tree) for tree in trees()}
 
 
-def created_here(storage) -> bool:
-    """Whether this database made the marker, and did not adopt it."""
-    row = _identity(key_of(storage))
-    return row is not None and row.created_here
-
-
 def adopt(storage, *, serving_volume: bool = False) -> None:
     """Make this storage the served one, replacing what was recorded.
 
@@ -241,10 +235,9 @@ def adopt(storage, *, serving_volume: bool = False) -> None:
                 )
     with transaction.atomic():
         marker = ids.pop() if ids else secrets.token_hex(16)
-        StorageIdentity.objects.get_or_create(key=key, defaults={"marker": marker, "created_here": False})
+        StorageIdentity.objects.get_or_create(key=key, defaults={"marker": marker})
         row = StorageIdentity.objects.select_for_update().get(key=key)
-        if row.marker != marker:
-            row.marker, row.created_here = marker, False
+        row.marker = marker
         row.trees = [tree.prefix for tree in used]
         row.save()
         for tree in used:
@@ -528,7 +521,6 @@ __all__ = [
     "adopt",
     "after_upload",
     "before_deletion",
-    "created_here",
     "nothing_stored",
     "report_held",
     "report_states",

@@ -25,13 +25,6 @@ class Migration(migrations.Migration):
                 ),
                 ("marker", models.CharField(editable=False, max_length=32)),
                 (
-                    "created_here",
-                    models.BooleanField(
-                        default=True, editable=False,
-                        help_text="Made by this database, not adopted by an operator",
-                    ),
-                ),
-                (
                     "trees",
                     models.JSONField(
                         default=list, editable=False,

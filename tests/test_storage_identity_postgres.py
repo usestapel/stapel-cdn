@@ -111,7 +111,7 @@ def test_an_upload_and_the_removal_of_its_leftover_directory(media_root):  # noq
 
         def clean():
             ready.wait()
-            return leftovers.scan(delete=True)
+            return leftovers.scan(delete=True, sole_database=True, allow_majority=True)
 
         in_threads(upload, clean)
         row = File.objects.get(file_hash=digest)
@@ -151,7 +151,7 @@ def test_two_databases_on_one_volume(media_root):  # noqa: F811
     def audit(*args):
         call_command("cdn_audit_orphans", "--claims-since", "2020-01-01T00:00:00Z", *args, stdout=StringIO())
 
-    for i in range(2):
+    for i in range(6):
         store(file_hash=f"{i:064d}")
     assert state(cdn_storage) == "verified"
     marker = (media_root / "private" / ".stapel-cdn-storage").read_text()
@@ -159,7 +159,7 @@ def test_two_databases_on_one_volume(media_root):  # noqa: F811
     with another_database():
         File.objects.all().delete()
         StorageIdentity.objects.all().delete()
-        for i in range(10, 16):
+        for i in range(10, 12):
             store(file_hash=f"{i:064d}")
         age_all()
         assert state(cdn_storage) == "unadopted" and not StorageIdentity.objects.exists()
@@ -169,8 +169,10 @@ def test_two_databases_on_one_volume(media_root):  # noqa: F811
         call_command("cdn_probe_storage", "--adopt", stdout=StringIO())
         with pytest.raises(CommandError, match="--sole-database"):
             audit("--delete-rowless")
-    assert set(ours) <= set(files_under(media_root)) and File.objects.count() == 2
+    assert set(ours) <= set(files_under(media_root)) and File.objects.count() == 6
     assert (media_root / "private" / ".stapel-cdn-storage").read_text() == marker
     assert state(cdn_storage) == "verified"
-    with pytest.raises(CommandError, match="--allow-majority"):  # the other's six
+    everything = files_under(media_root)
+    with pytest.raises(CommandError, match="--sole-database"):  # it made the marker, all the same
         audit("--delete-rowless")
+    assert files_under(media_root) == everything and len(everything) == 8

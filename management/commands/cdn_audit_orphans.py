@@ -3,7 +3,7 @@
     python manage.py cdn_audit_orphans [--limit N]
         [--time-budget SECONDS] [--claims-since DATETIME] [--json]
         [--apply --created-at-is-upload-time]
-        [--delete-rowless [--sole-database] [--allow-majority]]
+        [--delete-rowless --sole-database [--allow-majority]]
 
 ``cdn_collect_released`` deletes only what 0.36 saw being released. Files of
 messages deleted, photos replaced and accounts erased before the upgrade have
@@ -40,9 +40,9 @@ named and never deleted.
 
 "No row" means no row in *this* database, so ``--delete-rowless`` must not be used
 
-* **where another database uses the same volume**: its files have no row here. A
-  database that adopted the marker of the volume (``cdn_probe_storage --adopt``) is
-  refused; ``--sole-database`` states that no other database uses the volume;
+* **where another database uses the same volume**, a clone of this one included: its
+  files have no row here. Nothing can detect that, so the command always asks for
+  ``--sole-database``, which states that no other database uses the volume;
 * **on a database older than the files**, restored from a backup: the uploads in
   between have no row. When more than half of all directories have none, those
   changed in the last 24 hours included, nothing is deleted without
@@ -91,12 +91,13 @@ class Command(BaseCommand):
         parser.add_argument(
             "--delete-rowless", action="store_true",
             help="Delete the directories that no media row of this database belongs to. "
-                 "Independent of --apply. Refused where this database adopted the marker of "
-                 "the volume, and where most directories have no row.",
+                 "Independent of --apply. Always needs --sole-database, and is refused "
+                 "where most directories have no row.",
         )
         parser.add_argument(
             "--sole-database", action="store_true",
-            help="For --delete-rowless: no other database uses this media volume.",
+            help="Required by --delete-rowless: no other database uses this media volume, a "
+                 "clone of this one included. Its files have no row here and would be deleted.",
         )
         parser.add_argument(
             "--allow-majority", action="store_true",

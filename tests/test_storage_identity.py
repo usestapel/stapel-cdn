@@ -417,7 +417,7 @@ class TestProbe:
         commit(collect_released)
         assert not exists(rows[0]) and len(receipts()) == 1
         assert self._run()["ok"] and self._run()["erasures_open"] == 0
-        with pytest.raises(CommandError, match="--sole-database"):  # adopted, not created
+        with pytest.raises(CommandError, match="--sole-database"):
             call_command("cdn_audit_orphans", "--claims-since", "2020-01-01T00:00:00Z", "--delete-rowless")
 
     def test_the_assertion_belongs_to_the_adoption(self, served):

@@ -453,6 +453,45 @@ class TestAFoldAndTheCollector:
         assert set(File.objects.values_list("pk", flat=True)) == live | {other.pk}
         assert all(os.path.exists(f.original.path) for f in File.objects.all())
 
+    @pytest.mark.parametrize("ending", ["guest", "keeper"])
+    def test_beside_an_ownerless_row_the_merge_is_redelivered(self, ending, settings, tmp_path):
+        """Nothing moves, and the event succeeds after the deletion was finished."""
+        import os
+
+        from django.utils import timezone
+
+        from stapel_cdn.collection import collect_released
+        from stapel_cdn.storage import cdn_storage
+        from stapel_cdn.storage_identity import state
+        from stapel_cdn.tests.test_collection import store, user
+
+        settings.MEDIA_ROOT = str(tmp_path / "served")
+        owners = {who: user(f"o-{who}") for who in ("guest", "keeper")}
+        rows = {who: store(owner=o, name=f"{who}.pdf") for who, o in owners.items()}
+        ownerless = store(name="service.pdf")
+        other = store(owner=owners["guest"], file_hash="5" * 64)
+        assert state(cdn_storage) == "verified"
+        File.objects.filter(pk=rows[ending].pk).update(deleting_since=timezone.now())
+        event = MagicMock(payload={
+            "from_user_id": str(owners["guest"].pk), "into_user_id": str(owners["keeper"].pk),
+        })
+        before = set(File.objects.values_list("pk", "uploaded_by", "file_hash"))
+
+        settings.MEDIA_ROOT = str(tmp_path / "elsewhere")
+        with pytest.raises(MergeTargetNotReady, match="redeliver"):
+            handle_user_merged(event)
+        assert set(File.objects.values_list("pk", "uploaded_by", "file_hash")) == before
+
+        settings.MEDIA_ROOT = str(tmp_path / "served")
+        collect_released()
+        settings.MEDIA_ROOT = str(tmp_path / "elsewhere")
+        handle_user_merged(event)
+        live = rows["keeper" if ending == "guest" else "guest"]
+        theirs = File.objects.filter(uploaded_by=owners["keeper"])
+        assert set(theirs.values_list("pk", flat=True)) == {live.pk, other.pk}
+        settings.MEDIA_ROOT = str(tmp_path / "served")
+        assert all(os.path.exists(f.original.path) for f in (*theirs, ownerless))
+
     @pytest.mark.parametrize("how", ["commands", "0.35", "entity"])
     @pytest.mark.parametrize("held", ["keeper", "guest"])
     def test_a_later_release_does_not_free_a_fold_of_something_never_claimed(self, held, how):
