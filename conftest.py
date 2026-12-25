@@ -146,6 +146,17 @@ def _test_database() -> dict:
     }
 
 
+def _media_root() -> str:
+    """A directory of this process, removed when it ends."""
+    import atexit
+    import shutil
+    import tempfile
+
+    root = tempfile.mkdtemp(prefix="stapel_cdn_test_media_")
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+    return root
+
+
 def pytest_configure(config):
     import os
 
@@ -189,8 +200,8 @@ def pytest_configure(config):
                     "stapel_core.django.api.errors.stapel_exception_handler"
                 ),
             },
-            # One per xdist worker: the same file must not come and go under two tests.
-            MEDIA_ROOT="/tmp/stapel_cdn_test_media" + os.environ.get("PYTEST_XDIST_WORKER", ""),
+            # One per process: two workers, or two runs at once, must not share files.
+            MEDIA_ROOT=_media_root(),
             # Skip migrations — create tables directly from models
             MIGRATION_MODULES={
                 "users": None,
