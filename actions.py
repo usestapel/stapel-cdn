@@ -40,46 +40,22 @@ class MergeTargetNotReady(RuntimeError):
 
 @on_action("user.deletion_initiated")
 def handle_user_deletion_initiated(event):
-    """Account-closure grace period started: purge the user's orphan media.
+    """Nothing to do: the grace period can be cancelled, a deletion cannot.
 
-    Grace is cancellable (gdpr ``cancel_closure``), so — following the
-    platform precedent (stapel-notifications: soft actions at grace start,
-    "full erasure stays on ``user.deleted``") — this handler touches only
-    what the platform provably does not use: media with ``refs == []``,
-    which nothing serves. Referenced media keeps serving and keeps its
-    ownership link until ``user.deleted``, so a cancelled closure loses
-    nothing anyone could see. Idempotent (a redelivery finds no orphans
-    left and removes nothing).
+    Every upload of the account stays, referenced or not, with its row, its
+    files, its owner and its URLs, until the erasure at the end of the grace
+    period (``CDNGDPRProvider.delete``). An upload that nothing references may
+    still be in use by a holder that sends no claims, and belongs to a person
+    who may come back. The scheduled collectors run on their usual terms.
     """
-    from .gdpr import CDNGDPRProvider, StorageNotVerified
-
-    user_id = event.payload.get("user_id")
-    if not user_id:
-        logger.error(
-            "user.deletion_initiated event without user_id: %s", event.event_id
-        )
-        return
-    # Each file in a transaction of its own: see erasure._destroy.
-    try:
-        removed = CDNGDPRProvider().purge_unreferenced(user_id)
-    except StorageNotVerified:
-        # Reported per object. A redelivery would come back to this process, and
-        # the erasure itself takes them at the end of the grace period.
-        return
-    logger.info(
-        "purged %d unreferenced media object(s) for user %s (deletion grace period)",
-        removed, user_id,
-    )
 
 
 @on_action("user.deletion_cancelled")
 def handle_user_deletion_cancelled(event):
-    """Nothing to restore: the grace period purged only unreferenced media.
+    """Nothing to restore: the start of the grace period changed nothing here.
 
-    Media with ``refs == []`` is served by nothing, so its purge at grace
-    start is irreversible and invisible; referenced media was never touched.
-    The answer is stated here so the lifecycle pair check
-    (``stapel_core.lifecycle.E001``) sees a decision, not a silence.
+    Stated so that the lifecycle pair check (``stapel_core.lifecycle.E001``)
+    sees a decision, not a silence.
     """
 
 

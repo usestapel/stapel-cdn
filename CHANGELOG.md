@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+Patch, 0.36.2. **The start of an account closure deletes nothing.** No migration.
+
+### Upgrade
+
+1. Behaviour changed: uploads of a closing account that nothing references now stay
+   until its erasure (and are subject to the ordinary `UNCLAIMED_TTL_HOURS` where the
+   host runs `sweep_unclaimed`).
+
+### Fixed
+
+- `user.deletion_initiated` no longer deletes the uploads that nothing references. The
+  grace period can be cancelled, and after a cancellation every upload of the account is
+  there and served as before. The handler stays subscribed and does nothing; the
+  erasure at the end of the grace period deletes these uploads and counts them in
+  its receipt.
+
+### Known limits
+
+- Where the host runs `sweep_unclaimed`, an upload of a closing account that nothing
+  references is deleted `UNCLAIMED_TTL_HOURS` (48 by default) after it was uploaded or
+  last released, as for any other account, also when that is within the grace period, in
+  which its owner cannot sign in to use it. `collect_released` does the same
+  `RELEASED_TTL_HOURS` (192 by default) after a last reference was released.
+- "Hide, do not serve, during the grace period" is not done: the files of a closing
+  account remain served until its erasure.
+
 ## [0.36.1] - 2026-12-25
 
 Patch. **An erasure is confirmed only against the storage the files are served

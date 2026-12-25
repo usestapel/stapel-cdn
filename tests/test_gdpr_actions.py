@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 from django.core.files.uploadedfile import SimpleUploadedFile
 from stapel_core.gdpr import register_gdpr_owner
 
-from stapel_cdn.actions import handle_user_deletion_initiated
 from stapel_cdn.erasure import OWNER, SUBJECT_TYPES, erase
 from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced, _serialize_dates
 from stapel_cdn.models import File, Image, Video
@@ -207,48 +206,6 @@ class TestHandleUserDeletedConfirmation:
             deliver(event, MEDIA_OWNER.handle_user_deleted)
         assert Image.objects.count() == 0
         m_emit.assert_not_called()
-
-
-@pytest.mark.django_db
-class TestHandleDeletionInitiated:
-    """user.deletion_initiated: the consume schema existed with no handler
-    (2026-07-16 audit). Grace-safe subset: orphans purged, referenced media
-    untouched until user.deleted (grace is cancellable)."""
-
-    def test_purges_unreferenced_media(self, user):
-        _make_image(user, refs=[])
-        _make_file(user, refs=[])
-        event = MagicMock()
-        event.payload = {'user_id': user.id}
-        handle_user_deletion_initiated(event)
-        assert Image.objects.count() == 0
-        assert File.objects.count() == 0
-
-    def test_referenced_media_untouched_and_still_owned(self, user):
-        video = _make_video(user, refs=['shop/product/1'])
-        event = MagicMock()
-        event.payload = {'user_id': user.id}
-        handle_user_deletion_initiated(event)
-        video.refresh_from_db()
-        # Grace is cancellable: ownership link must survive for a cancel.
-        assert video.uploaded_by_id == user.id
-        assert Video.objects.count() == 1
-
-    def test_idempotent_on_redelivery(self, user):
-        _make_image(user, refs=[])
-        event = MagicMock()
-        event.payload = {'user_id': user.id}
-        handle_user_deletion_initiated(event)
-        handle_user_deletion_initiated(event)  # at-least-once redelivery
-        assert Image.objects.count() == 0
-
-    def test_missing_user_id_logged_and_nothing_removed(self, user):
-        _make_image(user, refs=[])
-        event = MagicMock()
-        event.payload = {}
-        event.event_id = 'evt-2'
-        handle_user_deletion_initiated(event)
-        assert Image.objects.count() == 1
 
 
 @pytest.mark.django_db

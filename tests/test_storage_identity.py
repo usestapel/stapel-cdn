@@ -159,17 +159,6 @@ class TestWithoutTheStorage:
         assert type(caught.value).__name__ == "StorageNotVerified"
         assert "storage_not_verified" in str(caught.value) and "cv.pdf" not in str(caught.value)
 
-    def test_the_grace_period_purge_does_not_stop_the_consumer(self, served, elsewhere):
-        from unittest.mock import MagicMock
-
-        from stapel_cdn.actions import handle_user_deletion_initiated
-
-        owner = user()
-        row = store(owner=owner)
-        elsewhere()
-        handle_user_deletion_initiated(MagicMock(payload={"user_id": str(owner.pk)}))
-        assert exists(row) and files_under(served)
-
     def test_another_volume_with_files_of_its_own(self, served, elsewhere, commit, receipts):  # noqa: F811
         """Marked storage, and a process that stores imports on its own disk."""
         owner = user()

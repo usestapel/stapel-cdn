@@ -120,10 +120,9 @@ class CDNGDPRProvider(GDPRProvider):
 
     def purge_unreferenced(self, user_id: int, counts: dict | None = None) -> int:
         """Delete the user's media that nothing references (``refs == []``):
-        binary + row. The grace-safe subset of :meth:`delete` — orphan
-        uploads are served by nothing, so removing them is invisible to the
-        rest of the platform. Idempotent. Returns the number of objects
-        removed.
+        binary + row. A step of :meth:`delete`, and as irreversible: not for
+        the start of a closure, which can be cancelled. Idempotent. Returns
+        the number of objects removed.
 
         Raises :class:`MediaErasureIncomplete` when a blob could not be
         unlinked. The unlink used to sit under ``except Exception: pass``,
