@@ -17,10 +17,11 @@ no row has a file in is :data:`EMPTY` and blocks nothing.
 
 The marker needs no operator. Until there is one, the first process that finds
 at least half of a sample of the stored files writes it: at an upload, a
-deletion, a collection, or the start of a worker. ``cdn_probe_storage`` also marks
-a tree that holds files no row records (:func:`probed_states`). A process that sees
-none of them cannot. Before that, a file that was seen and is gone after the delete is
-proof enough; one that was missing to begin with is not.
+deletion, a collection, or the start of a worker. A process that sees none of
+them cannot. Before that, a file that was seen and is gone after the delete is
+proof enough; one that was missing to begin with is not. Files that no row records
+count only when an operator states that all trees are mounted
+(:func:`mark_mounted_trees`).
 
 A marker this database did not write is never accepted by itself
 (:data:`UNADOPTED`): another database may use the volume. :func:`adopt` accepts it,
@@ -78,6 +79,10 @@ _tried: dict = {}
 
 class NotAdopted(RuntimeError):
     """:func:`adopt` refused; the message says why."""
+
+
+class NotMounted(RuntimeError):
+    """:func:`mark_mounted_trees` refused; the message names the tree."""
 
 
 @dataclass(frozen=True)
@@ -195,13 +200,23 @@ def states() -> dict:
     return {tree.label: tree_state(tree) for tree in trees()}
 
 
-def probed_states() -> dict:
-    """:func:`states` for ``cdn_probe_storage``, by tree. A tree under MEDIA_ROOT
-    that is :data:`EMPTY` by its rows and holds files all the same is in use, and
-    is marked: no row says so where a rendering was interrupted. Not in a process
-    where another tree of the storage is not the served one.
+def mark_mounted_trees() -> dict:
+    """:func:`states` by tree, for an operator who states that all trees are mounted
+    in this process (``cdn_probe_storage --all-trees-mounted``). A tree under
+    MEDIA_ROOT that is :data:`EMPTY` by its rows and holds files all the same is
+    marked: no row says that it is in use where a rendering was interrupted.
+
+    Nothing else marks a tree for its files: a directory that is only this
+    process's own may hold some too. Not marked while another tree is not the
+    served one; :class:`NotMounted` when none of the sampled files of a tree is here.
     """
     found = {tree: tree_state(tree) for tree in trees()}
+    for tree, value in found.items():
+        if value not in (UNPINNED, UNADOPTED, MISMATCH):
+            continue
+        present, looked_for = sampled(tree)
+        if looked_for and not present:
+            raise NotMounted(f"{tree.label}: 0 of {looked_for} sampled files are here ({value})")
     if not _may_pin() or any(found[tree] not in GOOD for tree in found if tree.key == MEDIA):
         return found
     for tree in found:
@@ -211,7 +226,7 @@ def probed_states() -> dict:
             if _has_files(tree):
                 found[tree] = _pin(tree)
         except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
-            logger.warning("cdn: the %s storage could not be read: %s", tree.label, type(exc).__name__)
+            logger.warning("cdn: the %s storage could not be marked: %s", tree.label, type(exc).__name__)
             found[tree] = UNREADABLE
     return found
 
@@ -661,6 +676,7 @@ __all__ = [
     "MEDIA",
     "MISMATCH",
     "NotAdopted",
+    "NotMounted",
     "REMEDY",
     "Tree",
     "UNADOPTED",
@@ -671,9 +687,9 @@ __all__ = [
     "after_upload",
     "before_deletion",
     "before_deriving",
+    "mark_mounted_trees",
     "nothing_stored",
     "only_record_of_files",
-    "probed_states",
     "report_held",
     "report_states",
     "sampled",

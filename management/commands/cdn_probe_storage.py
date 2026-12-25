@@ -1,18 +1,17 @@
 """Does this process see the storage the media files are served from?
 
-    python manage.py cdn_probe_storage [--json] [--adopt [--assert-serving-volume]]
+    python manage.py cdn_probe_storage [--json]
+        [--all-trees-mounted | --adopt [--assert-serving-volume]]
 
 Run it in every process that uploads or deletes media: web, workers, event
-consumers. When upgrading, run it first where all three trees are mounted, before
-any other process of the new version starts. For each storage, and in MEDIA_ROOT for
-the public, the protected and the private tree, it compares the marker
-(``stapel_cdn.storage_identity``) and writes, reads and deletes a file of its own.
-Exit status 1 when one of them is not verified or not writable, so it works as a
-container health check. States:
+consumers. For each storage, and in MEDIA_ROOT for the public, the protected and the
+private tree, it compares the marker (``stapel_cdn.storage_identity``) and writes,
+reads and deletes a file of its own. Exit status 1 when one of them is not verified
+or not writable, so it works as a container health check. Without options it is safe
+in every container: it never marks a directory for files that no row records. States:
 
 * ``verified``;
-* ``empty``: no row has a file there and the directory holds none; passes. A tree
-  that holds files no row records is marked here, and is ``verified`` from then on;
+* ``empty``: no row has a file there, nothing to compare with; passes;
 * ``mismatch``: the marker recorded for it is not there;
 * ``unpinned``: there is no marker yet, and most of the files are not there;
 * ``unadopted``: there is a marker that this database did not write;
@@ -22,6 +21,13 @@ container health check. States:
 that are still there; ``erasures_open`` the erasure requests without a receipt.
 Neither changes the exit status: they are the state of the database, not of this
 process. ``cdn_collect_released`` in a process that passes completes the first.
+
+``--all-trees-mounted`` is for the upgrade, before any other process of the new
+version starts. The operator states that the public, the protected and the private
+tree are all mounted in this process. A tree that holds files no row records is then
+marked too, once every other tree is ``verified`` or ``empty``. Refused where none of
+the sampled files of a tree is here. A tree without files stays ``empty``. Never as a
+health check: a container may have files of its own in a directory of that name.
 
 ``--adopt`` records the storage seen here as the served one. Two uses: files were
 moved without their markers (``.stapel-cdn-storage`` in each tree), and
@@ -68,6 +74,11 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--json", action="store_true", dest="as_json")
         parser.add_argument(
+            "--all-trees-mounted", action="store_true",
+            help="The public, the protected and the private tree are all mounted in this "
+                 "process: also mark a tree that holds files no row records. Not for a health check.",
+        )
+        parser.add_argument(
             "--adopt", action="store_true",
             help="Record the storage seen here as the one files are served from: after files "
                  "were moved without their marker, or where another database marked it.",
@@ -85,6 +96,8 @@ class Command(BaseCommand):
 
         if options["assert_serving_volume"] and not options["adopt"]:
             raise CommandError("--assert-serving-volume belongs to --adopt")
+        if options["all_trees_mounted"] and options["adopt"]:
+            raise CommandError("--all-trees-mounted is a run of its own, after --adopt")
         looked_for = {}
         if options["adopt"]:
             for tree in identity.trees():
@@ -99,8 +112,18 @@ class Command(BaseCommand):
                     identity.adopt(storage, serving_volume=options["assert_serving_volume"])
                 except identity.NotAdopted as exc:
                     raise CommandError(f"not adopted: {exc}") from exc
+        if options["all_trees_mounted"]:
+            try:
+                states = identity.mark_mounted_trees()
+            except identity.NotMounted as exc:
+                raise CommandError(
+                    f"storage_not_verified: not all trees are mounted here: {exc}. If they are and "
+                    "the files are lost, see --adopt --assert-serving-volume"
+                ) from exc
+        else:
+            states = {tree: identity.tree_state(tree) for tree in identity.trees()}
         found, passed = {}, True
-        for tree, state in identity.probed_states().items():
+        for tree, state in states.items():
             # An empty tree may not exist yet; its storage is tried at the root.
             usable = None if tree.prefix and state == identity.EMPTY else writable(tree.storage, tree.prefix)
             found[tree.label] = {"state": state, "writable": usable}

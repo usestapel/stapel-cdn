@@ -179,6 +179,9 @@ def unrecorded(marked):
     return marked
 
 
+MOUNTED = "--all-trees-mounted"
+
+
 def probe(*args):
     out = StringIO()
     try:
@@ -189,9 +192,11 @@ def probe(*args):
     return report["ok"], report["storages"]["media/protected"]["state"]
 
 
-def test_the_probe_marks_a_tree_with_unrecorded_files(unrecorded, commit, receipts):  # noqa: F811
+def test_a_stated_mount_marks_a_tree_with_unrecorded_files(unrecorded, commit, receipts):  # noqa: F811
     root, (row, other), (owner, _) = unrecorded
-    assert identity.states()["media/protected"] == "empty"
+    assert probe() == (True, "empty")
+    assert not (root / "protected" / identity.MARKER_NAME).exists()
+    assert probe(MOUNTED) == (True, "verified")
     assert probe() == (True, "verified")
     volume = Protected(root)
     volume.unmount()
@@ -206,37 +211,91 @@ def test_the_probe_marks_a_tree_with_unrecorded_files(unrecorded, commit, receip
     assert not [f for f in files_under(root) if row.file_hash in f] and clean(root, other)
 
 
-def test_the_probe_leaves_an_empty_tree_unmarked(plain):
+def test_a_stated_mount_leaves_an_empty_tree_unmarked(plain):
     root, _rows, _owners = plain
     forget_markers(root)
     for name in ("lost+found", "product/" + "a" * 64):
         (root / "protected" / name).mkdir(parents=True)
     (root / "protected" / ".keep").touch()
-    assert probe() == (True, "empty")
+    assert probe(MOUNTED) == (True, "empty")
     assert not (root / "protected" / identity.MARKER_NAME).exists()
     assert StorageIdentity.objects.get().trees == [""]
 
 
-def test_the_probe_does_not_accept_a_foreign_marker(unrecorded):
+def test_a_stated_mount_does_not_accept_a_foreign_marker(unrecorded):
     root, _rows, _owners = unrecorded
     marker = root / "protected" / identity.MARKER_NAME
     marker.write_text("ab" * 16 + " media/protected")
-    assert probe() == (False, "unadopted")
+    assert probe(MOUNTED) == (False, "unadopted")
     assert marker.read_text().startswith("ab" * 16)
     assert not StorageIdentity.objects.exists()
 
 
-def test_the_probe_marks_nothing_beside_a_tree_that_is_not_the_served_one(unrecorded):
-    """Files of its own, in a process without the public tree."""
+def test_a_stated_mount_marks_nothing_beside_a_tree_that_is_not_the_served_one(unrecorded):
+    """Some of the public files are here, fewer than half."""
     root, _rows, _owners = unrecorded
-    os.rename(root / "product", root.parent / "product")
-    assert probe() == (False, "empty")
+    lost = [Image.objects.create(
+        type="product", file_hash=str(i) * 64, original=f"product/{str(i) * 64}/p.jpg",
+        original_filename="p.jpg", file_extension=".jpg", original_size=1,
+    ) for i in range(3)]
+    assert probe(MOUNTED) == (False, "empty")
     assert not (root / "protected" / identity.MARKER_NAME).exists()
-    os.rename(root.parent / "product", root / "product")
+    Image.objects.filter(pk__in=[row.pk for row in lost]).delete()
+    assert probe(MOUNTED) == (True, "verified")
+
+
+def test_a_stated_mount_is_refused_where_no_recorded_file_is(marked):
+    root, _rows, _owners = marked
+    forget_markers(root)
+    volume = Protected(root)
+    volume.unmount()
+    (root / "protected").mkdir()
+    (root / "protected" / "README").touch()
+    with pytest.raises(CommandError, match="media/protected: 0 of 2 sampled files are here"):
+        call_command("cdn_probe_storage", MOUNTED, stdout=StringIO())
+    assert not (root / "protected" / identity.MARKER_NAME).exists()
+
+
+def test_a_stated_mount_passes_where_the_loss_was_stated(marked):
+    """The marker is what counts then, not the sample."""
+    root, _rows, _owners = marked
+    forget_markers(root)
+    Protected(root).unmount()
+    assert probe("--adopt", "--assert-serving-volume") == (True, "verified")
+    assert probe(MOUNTED) == (True, "verified")
+    with pytest.raises(CommandError, match="a run of its own"):
+        call_command("cdn_probe_storage", MOUNTED, "--adopt")
+
+
+@pytest.mark.parametrize("stray", ["README", "product/.DS_Store"])
+def test_a_probe_marks_no_directory_of_the_containers_own(plain, commit, receipts, stray):  # noqa: F811
+    """``protected/`` has no file yet, and a container without it has one there."""
+    root, (row, _), (owner, _) = plain
+    assert probe() == (True, "empty")
+    own = root.parent / "own"
+    (own / stray).parent.mkdir(parents=True)
+    (own / stray).touch()
+    volume = Protected(root)
+    os.rename(own, root / "protected")
+    assert probe() == (True, "empty")
+    os.rename(root / "protected", own)
+
+    regenerate()
     assert probe() == (True, "verified")
+    volume.unmount()
+    os.rename(own, root / "protected")
+    assert probe() == (False, "mismatch")
+    commit(ask, owner)
+    assert Image.objects.filter(pk=row.pk).exists() and receipts() == []
+
+    os.rename(root / "protected", own)
+    volume.mount()
+    assert probe() == (True, "verified")
+    commit(collect_released)
+    assert len(receipts()) == 1 and not [f for f in files_under(root) if row.file_hash in f]
 
 
-def test_the_probe_stops_at_the_first_file(unrecorded):
+def test_a_stated_mount_stops_at_the_first_file(unrecorded):
     root, _rows, _owners = unrecorded
     with patch("os.scandir", wraps=os.scandir) as listed:
         assert identity._has_files(identity.tree_of(Image._meta.get_field("original").storage, "protected/x"))

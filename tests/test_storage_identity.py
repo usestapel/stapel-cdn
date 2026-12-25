@@ -389,6 +389,30 @@ class TestProbe:
         with patch("stapel_cdn.storage.OverwriteStorage._save", side_effect=PermissionError):
             assert self._run()["storages"]["media"]["writable"] is False
 
+    def test_files_that_come_with_a_container_mark_nothing(
+        self, served, elsewhere, tmp_path, commit, receipts, monkeypatch,  # noqa: F811
+    ):
+        """The volume is empty at first; the container without it has a public file."""
+        assert self._run()["storages"]["media"]["state"] == "empty"
+        (tmp_path / "elsewhere" / "defaults").mkdir()
+        (tmp_path / "elsewhere" / "defaults" / "avatar.png").touch()
+        elsewhere()
+        assert self._run()["storages"]["media"]["state"] == "empty"
+        elsewhere(back=True)
+        owner = user()
+        row = store("avatar", owner=owner)
+        assert self._run()["storages"]["media"]["state"] == "verified"
+        elsewhere()
+        assert self._run()["storages"]["media"]["state"] == "mismatch"
+        commit(ask, owner)
+        assert exists(row) and files_under(served) and receipts() == []
+        elsewhere(back=True)
+        assert self._run()["ok"]
+        monkeypatch.setattr("sys.argv", ["manage.py", "check"])
+        assert "stapel_cdn.storage.W026" not in [m.id for m in run_checks(databases=["default"])]
+        commit(collect_released)
+        assert not exists(row) and len(receipts()) == 1
+
     def test_adopt(self, served, elsewhere, tmp_path):
         store()
         assert self._run()["ok"]
