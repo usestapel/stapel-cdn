@@ -1,14 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [0.36.2] - 2026-12-25
 
-Patch, 0.36.2. **The start of an account closure deletes nothing.** No migration.
+Patch. **The start of an account closure deletes nothing.** No migration.
 
 ### Upgrade
 
 1. Behaviour changed: uploads of a closing account that nothing references now stay
-   until its erasure (and are subject to the ordinary `UNCLAIMED_TTL_HOURS` where the
-   host runs `sweep_unclaimed`).
+   until its erasure, unless a collector takes them first: where the host runs
+   `sweep_unclaimed` they fall under `UNCLAIMED_TTL_HOURS`, where it runs
+   `collect_released` released ones fall under `RELEASED_TTL_HOURS`. A host that runs
+   neither keeps them until erasure.
+2. The change takes effect once every worker runs 0.36.2: a worker still on an earlier
+   version that takes the closure-start event purges as before.
 
 ### Fixed
 
@@ -27,6 +31,20 @@ Patch, 0.36.2. **The start of an account closure deletes nothing.** No migration
   `RELEASED_TTL_HOURS` (192 by default) after a last reference was released.
 - "Hide, do not serve, during the grace period" is not done: the files of a closing
   account remain served until its erasure.
+- A user row deleted directly (admin, `user.delete()`), outside the erasure protocol,
+  during the grace period leaves that user's unreferenced uploads without an owner. The
+  later erasure does not find them, so its `deleted` report is wrong for those files:
+  they remain until a collector takes them, and permanently where the host runs none
+  (`sweep_unclaimed` takes them; `collect_released` takes only those whose last
+  reference was released). This is documented for direct deletion, and now it concerns
+  every unreferenced upload of that user, not only referenced ones. Do not delete a
+  user row directly during the grace period. If it happened, `manage.py
+  cdn_sweep_unclaimed` removes such uploads once `UNCLAIMED_TTL_HOURS` has passed. It
+  is not limited to them: it deletes every unreferenced upload of every account past
+  that age, media from before claims existed included, so read `manage.py
+  cdn_sweep_unclaimed --dry-run --json` first, and do not run it where uploads in use
+  are not claimed. `cdn_audit_orphans` does not remove uploads that were never
+  referenced.
 
 ## [0.36.1] - 2026-12-25
 
