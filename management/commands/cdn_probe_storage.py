@@ -29,6 +29,8 @@ of a sample of the stored files are found.
 this is the volume the files are served from and that the missing ones are lost:
 from then on a file that is not here counts as deleted, and an erasure of it is
 confirmed. Wrong in a process that has another volume, or lacks one of the trees.
+Both forms print how many of the sampled files are here: ``0 of N`` in a deployment
+that has files means that this is not the volume.
 """
 import json
 import secrets
@@ -80,7 +82,15 @@ class Command(BaseCommand):
 
         if options["assert_serving_volume"] and not options["adopt"]:
             raise CommandError("--assert-serving-volume belongs to --adopt")
+        looked_for = {}
         if options["adopt"]:
+            for tree in identity.trees():
+                looked_for[tree.label] = identity.sampled(tree)
+            present, total = map(sum, zip(*looked_for.values()))
+            if not options["as_json"]:
+                for label, (here, of) in looked_for.items():
+                    self.stdout.write(f"{label}: {here} of {of} sampled files are here")
+                self.stdout.write(f"{present} of {total} sampled files are here")
             for storage in identity.storages().values():
                 try:
                     identity.adopt(storage, serving_volume=options["assert_serving_volume"])
@@ -97,6 +107,8 @@ class Command(BaseCommand):
             "storages": found, "deletes_deferred": deletes_deferred(),
             "erasures_open": PendingErasure.objects.count(), "ok": passed,
         }
+        if looked_for:
+            report["sampled"] = {"present": present, "of": total}
         if options["as_json"]:
             self.stdout.write(json.dumps(report, sort_keys=True))
         else:

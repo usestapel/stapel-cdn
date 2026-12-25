@@ -503,8 +503,9 @@ def finish_deletion(row, strays=None) -> dict:
     """
     import copy
 
-    from .ownership import shared_binary_exists
+    from .ownership import shared_binary_exists, siblings_of
     from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
+    from .storage_identity import only_record_of_files
     from .stripping import names_around, same_file
 
     last = not shared_binary_exists(row)
@@ -514,7 +515,7 @@ def finish_deletion(row, strays=None) -> dict:
     others = names_around(row, derived_dirs(row) if last else [], strays)
     storage, name = row.original.storage, row.original.name
     own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
-    if last or own_file:
+    if last or own_file or only_record_of_files(row, siblings_of(row)):
         require_served_storage(row)
     copy.copy(row).delete()  # a copy: the instance loses its pk
     renditions = 0

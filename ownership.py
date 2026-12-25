@@ -116,11 +116,16 @@ def shared_binary_exists(instance) -> bool:
     ``<type>/<hash>/``. Unlinking on the first delete would silently break the
     object the other one is still serving, so deletion asks this first.
     """
+    return siblings_of(instance).exists()
+
+
+def siblings_of(instance):
+    """The other rows over ``instance``'s content-addressed blob."""
     model = type(instance)
     siblings = model.objects.filter(file_hash=instance.file_hash).exclude(pk=instance.pk)
     if hasattr(instance, "type"):
         siblings = siblings.filter(type=instance.type)
-    return siblings.exists()
+    return siblings
 
 
 def still_there(row):

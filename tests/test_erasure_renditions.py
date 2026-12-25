@@ -56,10 +56,12 @@ def mark_png(tmp_path):
 
 
 def _files_under(root) -> set[str]:
+    """Media files; not the marker of a tree (``storage_identity.MARKER_NAME``)."""
     found = set()
     for dirpath, _dirs, files in os.walk(root):
         for name in files:
-            found.add(os.path.relpath(os.path.join(dirpath, name), root))
+            if name != ".stapel-cdn-storage":
+                found.add(os.path.relpath(os.path.join(dirpath, name), root))
     return found
 
 

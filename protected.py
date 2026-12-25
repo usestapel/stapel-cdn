@@ -194,11 +194,14 @@ def resolve_token(token: str) -> str | None:
 
 def protect_original(image) -> bool:
     """Move a public original into the protected tree. True when moved."""
+    from .storage_identity import before_deriving
+
     if original_is_protected(image) or not image.original:
         return False
     src = image.original.path
     name = os.path.basename(image.original.name)
     rel = f"{protected_rel_dir(image)}/{name}"
+    before_deriving(rel)
     dst = os.path.join(settings.MEDIA_ROOT, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     old = image.original.name

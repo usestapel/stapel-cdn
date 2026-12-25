@@ -24,6 +24,7 @@ from .metadata import build_render_metadata as build_render_metadata  # re-expor
 from . import forksafety, renditions
 from .metadata import encode_preview, preview_budget
 from .protected import clean_rel_path
+from .storage_identity import before_deriving, clean_dir
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +239,8 @@ class ImageProcessingService:
         )
 
         file_path = image_model.original.path
+        if os.path.isfile(file_path):  # elsewhere this fails below
+            before_deriving(renditions.image_public_dir(image_model))
         output_dir = renditions.absolute(renditions.image_public_dir(image_model))
         os.makedirs(output_dir, exist_ok=True)
 
@@ -351,6 +354,8 @@ class ImageProcessingService:
         whose native side is already <= T is saved as-is under the tier name.
         Returns log string.
         """
+        from .watermarks import watermark_spec_for
+
         forksafety.ensure_usable()
         log_lines = []
         log_lines.append(f"[{datetime.now().isoformat()}] Starting preview generation")
@@ -368,6 +373,10 @@ class ImageProcessingService:
         total_start = time.perf_counter()
 
         img_info = pyvips.Image.new_from_file(file_path, access="sequential")
+        marked = apply_watermark and watermark_spec_for(image_model) is not None
+        before_deriving(
+            renditions.image_public_dir(image_model), *([clean_dir(image_model)] if marked else [])
+        )
         square = abs(img_info.width - img_info.height) <= cls.SQUARE_EPSILON
         branches = ("w",) if square else ("w", "h")
         if square:
@@ -645,6 +654,7 @@ class VideoProcessingService:
 
             return REASON_ENCODE_FAILED
 
+        before_deriving(renditions.video_dir(video_model.file_hash))
         output_dir = renditions.absolute(renditions.video_dir(video_model.file_hash))
         os.makedirs(output_dir, exist_ok=True)
         poster = ImageProcessingService._resize(

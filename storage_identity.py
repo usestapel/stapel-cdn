@@ -12,8 +12,8 @@ finishes it (``collection.collect_released``, or the repeated request).
 **Per tree.** The protected and the private prefix may be volumes of their own,
 so each of them carries the marker beside the public tree (:class:`Tree`): one id,
 and the name of the tree it was written for. An object is confirmed against the
-trees its files are in. A tree no row has a file in is :data:`EMPTY` and blocks
-nothing.
+trees its files are in: the original, the renditions and the clean copies. A tree
+no row has a file in is :data:`EMPTY` and blocks nothing.
 
 The marker needs no operator. Until there is one, the first process that finds
 at least half of a sample of the stored files writes it: at an upload, a
@@ -224,7 +224,7 @@ def adopt(storage, *, serving_volume: bool = False) -> None:
             f"{key}: its trees carry the markers of different storages; remove "
             f"{MARKER_NAME} from the tree that does not belong here"
         )
-    used = [tree for tree in mine if found[tree] or not nothing_stored(tree)]
+    used = [tree for tree in mine if found[tree] or _recorded(tree) or not nothing_stored(tree)]
     if not serving_volume:
         for tree in used:
             if not nothing_stored(tree) and not _holds_the_files(tree):
@@ -326,43 +326,69 @@ def _rows_in(tree: Tree):
 
 def _rendered_in(tree: Tree):
     """Rows with files derived into ``tree`` from an original elsewhere, and
-    what names their directory."""
-    from .models import Image, Video
+    what names their directory: public renditions, a poster, clean copies. The
+    same facts as :func:`_expected` reads off one row."""
+    from django.db.models import TextField
+    from django.db.models.functions import Cast
 
-    if tree.key != MEDIA or tree.prefix:
+    from .models import Image, Video
+    from .protected import protected_prefix
+    from .renditions import image_public_dir, video_dir
+
+    if tree.key != MEDIA:
+        return
+    if tree.prefix == protected_prefix():
+        # As text: a lookup into a JSON list is not portable.
+        marked = Image.objects.annotate(_variants=Cast("variants_meta", TextField()))
+        yield marked.filter(_variants__contains='"watermarked"').exclude(
+            original__startswith=tree.prefix
+        ), clean_dir
+    if tree.prefix:
         return
     elsewhere = Image.objects.none()
     for prefix in _prefixes(MEDIA):
         if prefix:
-            elsewhere = elsewhere | Image.objects.filter(is_processed=True, original__startswith=prefix)
-    yield elsewhere, lambda row: f"{row.type}/{row.file_hash}"
+            elsewhere = elsewhere | Image.objects.filter(original__startswith=prefix).exclude(
+                is_processed=False, variants_meta=[]
+            )
+    yield elsewhere, image_public_dir
     videos = Video._meta.get_field("original").storage
     if key_of(videos) != MEDIA and has_paths(videos):
-        yield Video.objects.filter(has_poster=True), lambda row: f"video/{row.file_hash}"
+        yield Video.objects.filter(has_poster=True), lambda row: video_dir(row.file_hash)
+
+
+def clean_dir(image) -> str:
+    """Where the clean copies of a marked image are, relative to MEDIA_ROOT."""
+    from .protected import CLEAN_DIR, protected_rel_dir
+
+    return f"{protected_rel_dir(image)}/{CLEAN_DIR}"
 
 
 def _sample(tree: Tree) -> list[str]:
-    """Paths that are in ``tree`` if it is the served one. Rows that are being
-    deleted may be without files; they count only when there is no other."""
+    """Paths that are in ``tree`` if it is the served one: originals, and derived
+    directories where it has no original. Rows that are being deleted may be
+    without files; they count only when there is no other."""
+    originals = [(rows, lambda row: row.original.name) for rows in _rows_in(tree)]
     for begun in (True, False):
-        names = []
-        for order in ("-pk", "pk"):
-            for rows in _rows_in(tree):
-                names += (
-                    rows.filter(deleting_since__isnull=begun).order_by(order)
-                    .values_list("original", flat=True)[:SAMPLE]
-                )
-            for rows, directory in _rendered_in(tree):
-                names += map(directory, rows.filter(deleting_since__isnull=begun).order_by(order)[:SAMPLE])
-        if names:
-            return list(dict.fromkeys(names))
+        for source in (originals, list(_rendered_in(tree))):
+            names = [
+                path(row) for rows, path in source for order in ("-pk", "pk")
+                for row in rows.filter(deleting_since__isnull=begun).order_by(order)[:SAMPLE]
+            ]
+            if names:
+                return list(dict.fromkeys(names))
     return []
 
 
-def _holds_the_files(tree: Tree) -> bool:
+def sampled(tree: Tree) -> tuple[int, int]:
+    """``(present here, looked for)`` of a sample of what rows have in ``tree``."""
     names = _sample(tree)
-    present = sum(1 for name in names if tree.storage.exists(name))
-    return present > 0 and present * 2 >= len(names)
+    return sum(1 for name in names if tree.storage.exists(name)), len(names)
+
+
+def _holds_the_files(tree: Tree) -> bool:
+    present, looked_for = sampled(tree)
+    return present > 0 and present * 2 >= looked_for
 
 
 def nothing_stored(tree: Tree) -> bool:
@@ -375,30 +401,72 @@ def nothing_stored(tree: Tree) -> bool:
 # -- before a deletion -----------------------------------------------------
 
 
-def _needed(row) -> dict:
-    """The trees the files of ``row`` are in, with what finds one of them there."""
-    from .renditions import absolute, derived_dirs
+def _expected(row) -> dict:
+    """The trees ``row`` has files in as far as it records: its original, its
+    renditions, its clean copies. With what finds one of them there."""
+    from .models import Image, Video
+    from .renditions import absolute, image_public_dir, video_dir
     from .storage import cdn_storage
 
     storage, name = row.original.storage, row.original.name
-    if not name:
-        return {}  # nothing was ever stored for it
-    needed = {tree_of(storage, name): lambda: storage.exists(name)}
-    if has_paths(storage):  # without paths no rendition was ever rendered
-        for rel in derived_dirs(row):
-            needed.setdefault(tree_of(cdn_storage, rel), lambda rel=rel: _is_dir(absolute(rel)))
-    return needed
+    expected = {}
+    if name:
+        expected[tree_of(storage, name)] = lambda: storage.exists(name)
+    directories = []
+    if isinstance(row, Image):
+        if row.is_processed or row.variants_meta:
+            directories.append(image_public_dir(row))
+        if any(entry.get("watermarked") for entry in row.variants_meta or []):
+            directories.append(clean_dir(row))
+    elif isinstance(row, Video) and row.has_poster and has_paths(storage):
+        directories.append(video_dir(row.file_hash))
+    for rel in directories:
+        expected.setdefault(tree_of(cdn_storage, rel), lambda rel=rel: _is_dir(absolute(rel)))
+    return expected
+
+
+def _possible(row, expected) -> list[Tree]:
+    """Trees where nothing is recorded for ``row`` and a deletion looks all the
+    same, when they are known to be in use: their marker is recorded or there,
+    or another original is in them."""
+    from .renditions import derived_dirs
+    from .storage import cdn_storage
+
+    if not row.original.name or not has_paths(row.original.storage):
+        return []  # without paths no rendition was ever rendered
+    found = {tree_of(cdn_storage, rel) for rel in derived_dirs(row)} - set(expected)
+    return [
+        tree for tree in found
+        if _recorded(tree) or _marked(tree) or any(rows.exists() for rows in _rows_in(tree))
+    ]
+
+
+def _recorded(tree: Tree) -> bool:
+    row = _identity(tree.key)
+    return row is not None and tree.prefix in row.trees
+
+
+def _marked(tree: Tree) -> bool:
+    try:
+        return _read(tree) is not None
+    except Exception:  # noqa: BLE001 - whatever a storage backend raises
+        return True  # tree_state says what is wrong
 
 
 def unverified(row) -> str:
     """Why the files of ``row`` cannot be confirmed gone from here; ``""`` when
-    they can. Ask before anything is deleted."""
-    for number, (tree, seen) in enumerate(_needed(row).items()):
+    they can. Ask before anything is deleted.
+
+    A tree the row has files in must be verified, or hold one of them while no
+    marker was written. :data:`EMPTY` passes only where the row has none.
+    """
+    expected = _expected(row)
+    for tree in (*expected, *_possible(row, expected)):
         found = tree_state(tree)
-        if found == VERIFIED or (found == EMPTY and number):
+        if found == VERIFIED or (found == EMPTY and tree not in expected):
             continue
         try:
-            if found in (UNPINNED, EMPTY) and seen():
+            if found in (UNPINNED, EMPTY) and tree in expected and expected[tree]():
                 continue
         except Exception:  # noqa: BLE001 - whatever a storage backend raises
             found = UNREADABLE
@@ -406,15 +474,40 @@ def unverified(row) -> str:
     return ""
 
 
+def only_record_of_files(row, siblings) -> bool:
+    """Whether ``row`` has files in a tree where none of ``siblings``, rows over
+    the same bytes, records any: with it goes the only sign of them."""
+    left = set(_expected(row))
+    for other in siblings:
+        left -= set(_expected(other))
+    return bool(left)
+
+
 def before_deletion(row) -> None:
     """Write a marker that is missing. The deletion asks inside a transaction,
     where none is written."""
     if not _may_pin():
         return
-    for tree in _needed(row):
-        identity = _identity(tree.key)
-        if identity is None or tree.prefix not in identity.trees:
+    expected = _expected(row)
+    for tree in (*expected, *_possible(row, expected)):
+        if not _recorded(tree):
             tree_state(tree)
+
+
+def before_deriving(*directories: str) -> None:
+    """Mark the trees of these directories (relative to MEDIA_ROOT) before files
+    are written there. The row records them only afterwards, so an interruption
+    would leave files in a tree that nothing says is in use. Never raises."""
+    from .storage import cdn_storage
+
+    if not _may_pin():
+        return
+    try:
+        for tree in {tree_of(cdn_storage, rel) for rel in directories}:
+            if not _recorded(tree) and tree_state(tree) == EMPTY:
+                _pin(tree)
+    except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
+        logger.warning("cdn: a storage tree could not be marked: %s", type(exc).__name__)
 
 
 def _is_dir(path: str) -> bool:
@@ -521,9 +614,12 @@ __all__ = [
     "adopt",
     "after_upload",
     "before_deletion",
+    "before_deriving",
     "nothing_stored",
+    "only_record_of_files",
     "report_held",
     "report_states",
+    "sampled",
     "state",
     "states",
     "storages",

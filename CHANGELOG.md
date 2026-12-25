@@ -28,19 +28,25 @@ Migration `0017_storage_identity` (one new, empty table).
 4. **Nothing to do for the marker** where one database uses the volume and most of its
    files are there. The first process of this version that finds the stored files (at an
    upload, a deletion, a collection, or the start of a worker) writes
-   `.stapel-cdn-storage` into each tree that holds files (`MEDIA_ROOT` for public
+   `.stapel-cdn-storage` into each tree that holds originals, renditions or clean copies (`MEDIA_ROOT` for public
    ones, `protected/`, `private/`) and its id into the database. Until then a file that
    was there before the delete and is not after it is confirmed; one that was missing
-   to begin with waits. Two cases need an operator, once, in a process that has the volume:
+   to begin with waits. Three cases need an operator, once, in a process that has the volume:
    - **two databases use one volume.** The first marks it, the other is `unadopted` and
      deletes nothing until `manage.py cdn_probe_storage --adopt` has run with it. The
-     same goes for a new database over an old volume;
+     same goes for a new database over an old volume, and for a database restored from a
+     backup taken before this version first ran;
    - **more than half of the files are lost for good**, so that no process can mark the
      volume and the probe says `unpinned`. When you are sure that this is the volume the
      files are served from, with all its trees:
      `manage.py cdn_probe_storage --adopt --assert-serving-volume`. From then on a file
      that is not there counts as deleted, and erasures that waited for it complete with
-     the next `cdn_collect_released`.
+     the next `cdn_collect_released`. The command prints how many of the sampled files
+     are here; `0 of N` means that this is not the volume;
+   - **images were watermarked without clean copies** (`WATERMARK_KEEP_CLEAN` off, or
+     rendered by 0.26), and nothing else is under `protected/`. The rows do not say that
+     there are no copies, so the probe says `unpinned` for `media/protected`. The same
+     command, in a process that has all trees, settles it.
 5. Give every process the volume before or with this version, and do step 8 when all of
    them run it.
 6. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
@@ -137,7 +143,14 @@ files without a row, and these have one.
 - Nothing detects that another database uses the volume, a cloned one included:
   `--sole-database` is the operator's word.
 - A test suite that keeps `MEDIA_ROOT` between runs and commits (`TransactionTestCase`)
-  meets the marker of the run before, `unadopted`: use a temporary `MEDIA_ROOT`.
+  meets the marker of the run before, `unadopted`, and so does a test after one that
+  committed, once the database was flushed between them. Use a temporary `MEDIA_ROOT` per
+  test.
+- Clean copies are recorded by the `watermarked` entries of `variants_meta`. Copies that
+  an earlier version left without such an entry (a rendering that was interrupted, or
+  repeated without the watermark where `protected/` was not mounted) are found once
+  `protected/` has a marker. Run the probe where all trees are mounted before anything
+  else; nothing marks a `protected/` in which no row records a file.
 - Files moved without the marker (a copy that skips dot files) hold every deletion
   until `cdn_probe_storage --adopt` has run where they are now.
 - `Video.original` in a default storage without local paths is confirmed when it was

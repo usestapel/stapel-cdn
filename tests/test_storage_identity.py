@@ -413,12 +413,23 @@ class TestProbe:
         assert not report["ok"] and report["erasures_open"] == 1 and receipts() == []
         with pytest.raises(CommandError, match="--assert-serving-volume"):
             call_command("cdn_probe_storage", "--adopt")
-        assert self._run("--adopt", "--assert-serving-volume")["ok"]
+        report = self._run("--adopt", "--assert-serving-volume")
+        assert report["ok"] and report["sampled"] == {"present": 4, "of": 13}
         commit(collect_released)
         assert not exists(rows[0]) and len(receipts()) == 1
         assert self._run()["ok"] and self._run()["erasures_open"] == 0
         with pytest.raises(CommandError, match="--sole-database"):
             call_command("cdn_audit_orphans", "--claims-since", "2020-01-01T00:00:00Z", "--delete-rowless")
+
+    def test_the_adoption_says_how_many_files_are_here(self, served, elsewhere):
+        for i in range(3):
+            store(file_hash=f"{i:064d}")
+        elsewhere()
+        out = StringIO()
+        call_command("cdn_probe_storage", "--adopt", "--assert-serving-volume", stdout=out)
+        lines = out.getvalue().splitlines()
+        assert "0 of 3 sampled files are here" in lines
+        assert "media/private: 0 of 3 sampled files are here" in lines
 
     def test_the_assertion_belongs_to_the_adoption(self, served):
         with pytest.raises(CommandError, match="--adopt"):
