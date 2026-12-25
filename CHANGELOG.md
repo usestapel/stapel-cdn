@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.36.1] - 2026-12-25
 
 Patch. **An erasure is confirmed only against the storage the files are served
 from**, and `cdn_drop_source_location` removes the location and nothing else.
