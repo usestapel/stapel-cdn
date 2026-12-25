@@ -1,12 +1,13 @@
 """Clean copies of marked renditions are in the protected tree, whatever tree the
 original is in; that tree may be a volume of its own."""
+import json
 import os
 from io import BytesIO, StringIO
 from unittest.mock import patch
 
 import pytest
 from django.core.files.base import ContentFile
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from PIL import Image as PILImage
 
 from stapel_cdn import storage_identity as identity
@@ -129,6 +130,117 @@ def test_an_interrupted_rendering_leaves_a_marked_tree(plain, commit, receipts):
     volume.mount()
     commit(collect_released)
     assert len(receipts()) == 1 and not clean(root, row)
+
+
+def _engine(img):
+    return img.invert()
+
+
+@pytest.fixture
+def engine(conf):  # noqa: F811
+    """``WATERMARK``, a callable, instead of ``WATERMARKS``."""
+    conf.STAPEL_CDN = {**conf.STAPEL_CDN, "WATERMARKS": {}, "WATERMARK": f"{__name__}._engine"}
+    return conf
+
+
+def test_an_interrupted_rendering_by_an_engine_leaves_a_marked_tree(plain, engine, commit, receipts):  # noqa: F811
+    root, (row, _), (owner, _) = plain
+    with patch.object(ImageProcessingService, "_merge_variants_meta", side_effect=OSError):
+        with pytest.raises(OSError):
+            ImageProcessingService.generate_previews_only(row)
+    assert clean(root, row) and (root / "protected" / identity.MARKER_NAME).exists()
+    volume = Protected(root)
+    volume.unmount()
+    commit(ask, owner)
+    assert Image.objects.filter(pk=row.pk).exists() and receipts() == []
+    volume.mount()
+    commit(collect_released)
+    assert len(receipts()) == 1 and not clean(root, row)
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_an_engine_on_one_volume_needs_no_operator(engine, tmp_path, commit, receipts, keep):  # noqa: F811
+    engine.STAPEL_CDN = {**engine.STAPEL_CDN, "WATERMARK_KEEP_CLEAN": keep}
+    owner = user("first")
+    row = upload("red", owner)
+    assert bool(clean(tmp_path / "media", row)) is keep and "watermarked" in str(row.variants_meta)
+    commit(ask, owner)
+    assert len(receipts()) == 1 and files_under(tmp_path / "media") == []
+
+
+@pytest.fixture
+def unrecorded(marked):
+    """Clean copies that no row records, and no marker yet."""
+    root, rows, _owners = marked
+    for row in rows:
+        row.variants_meta = [{k: v for k, v in e.items() if k != "watermarked"} for e in row.variants_meta]
+        row.save(update_fields=["variants_meta"])
+    forget_markers(root)
+    return marked
+
+
+def probe(*args):
+    out = StringIO()
+    try:
+        call_command("cdn_probe_storage", "--json", *args, stdout=out)
+    except CommandError as exc:
+        assert "storage_not_verified" in str(exc)
+    report = json.loads(out.getvalue())
+    return report["ok"], report["storages"]["media/protected"]["state"]
+
+
+def test_the_probe_marks_a_tree_with_unrecorded_files(unrecorded, commit, receipts):  # noqa: F811
+    root, (row, other), (owner, _) = unrecorded
+    assert identity.states()["media/protected"] == "empty"
+    assert probe() == (True, "verified")
+    volume = Protected(root)
+    volume.unmount()
+    assert probe() == (False, "mismatch")
+    commit(ask, owner)
+    commit(collect_released)
+    assert Image.objects.filter(pk=row.pk).exists() and receipts() == []
+    volume.mount()
+    commit(collect_released)
+    commit(collect_released)
+    assert len(receipts()) == 1 and not Image.objects.filter(pk=row.pk).exists()
+    assert not [f for f in files_under(root) if row.file_hash in f] and clean(root, other)
+
+
+def test_the_probe_leaves_an_empty_tree_unmarked(plain):
+    root, _rows, _owners = plain
+    forget_markers(root)
+    for name in ("lost+found", "product/" + "a" * 64):
+        (root / "protected" / name).mkdir(parents=True)
+    (root / "protected" / ".keep").touch()
+    assert probe() == (True, "empty")
+    assert not (root / "protected" / identity.MARKER_NAME).exists()
+    assert StorageIdentity.objects.get().trees == [""]
+
+
+def test_the_probe_does_not_accept_a_foreign_marker(unrecorded):
+    root, _rows, _owners = unrecorded
+    marker = root / "protected" / identity.MARKER_NAME
+    marker.write_text("ab" * 16 + " media/protected")
+    assert probe() == (False, "unadopted")
+    assert marker.read_text().startswith("ab" * 16)
+    assert not StorageIdentity.objects.exists()
+
+
+def test_the_probe_marks_nothing_beside_a_tree_that_is_not_the_served_one(unrecorded):
+    """Files of its own, in a process without the public tree."""
+    root, _rows, _owners = unrecorded
+    os.rename(root / "product", root.parent / "product")
+    assert probe() == (False, "empty")
+    assert not (root / "protected" / identity.MARKER_NAME).exists()
+    os.rename(root.parent / "product", root / "product")
+    assert probe() == (True, "verified")
+
+
+def test_the_probe_stops_at_the_first_file(unrecorded):
+    root, _rows, _owners = unrecorded
+    with patch("os.scandir", wraps=os.scandir) as listed:
+        assert identity._has_files(identity.tree_of(Image._meta.get_field("original").storage, "protected/x"))
+    assert listed.call_count == 4  # protected/, a type, a hash, clean/
 
 
 def test_the_only_row_that_records_them_stays(marked, commit, receipts):  # noqa: F811

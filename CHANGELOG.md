@@ -25,13 +25,20 @@ Migration `0017_storage_identity` (one new, empty table).
 3. **Migrate before the new code runs.** `0017` creates one table and touches no
    other; the previous version ignores it and keeps working on the new schema. To
    go back, deploy the old code; the migration may stay.
-4. **Nothing to do for the marker** where one database uses the volume and most of its
-   files are there. The first process of this version that finds the stored files (at an
-   upload, a deletion, a collection, or the start of a worker) writes
-   `.stapel-cdn-storage` into each tree that holds originals, renditions or clean copies (`MEDIA_ROOT` for public
-   ones, `protected/`, `private/`) and its id into the database. Until then a file that
-   was there before the delete and is not after it is confirmed; one that was missing
-   to begin with waits. Three cases need an operator, once, in a process that has the volume:
+4. **Mandatory: run `manage.py cdn_probe_storage` once in a process where all three
+   trees are mounted (`MEDIA_ROOT`, `protected/`, `private/`), before any other process
+   of this version starts**, web, workers and consumers alike. It marks the trees that
+   are in use, also where files are there that no row records. A process that lacks a
+   tree and stores a file first can mark a directory of its own instead (see Known
+   limits). When the command fails with `unadopted` or `unpinned`, see step 5, and
+   repeat it until it passes: until then it marks no tree by such files.
+5. **Nothing else to do for the marker** where one database uses the volume and most of
+   its files are there. The marker is a file, `.stapel-cdn-storage`, in each tree that
+   holds originals, renditions or clean copies, and its id is in the database. A tree
+   that comes into use later is marked by the first process that finds its files or is
+   about to write some. Without a marker a file that was there before the delete and is
+   not after it is confirmed; one that was missing to begin with waits. Three cases
+   need an operator, once, in a process that has the volume:
    - **two databases use one volume.** The first marks it, the other is `unadopted` and
      deletes nothing until `manage.py cdn_probe_storage --adopt` has run with it. The
      same goes for a new database over an old volume, and for a database restored from a
@@ -47,20 +54,20 @@ Migration `0017_storage_identity` (one new, empty table).
      rendered by 0.26), and nothing else is under `protected/`. The rows do not say that
      there are no copies, so the probe says `unpinned` for `media/protected`. The same
      command, in a process that has all trees, settles it.
-5. Give every process the volume before or with this version, and do step 8 when all of
+6. Give every process the volume before or with this version, and do step 9 when all of
    them run it.
-6. Run `manage.py cdn_probe_storage` in **every** container. It fails where the
-   storage is not the served one; `deletes_deferred` counts what waits. Such a
-   process keeps consuming and logs an ERROR at start and one per object. What
-   it leaves is finished by `cdn_collect_released` (schedule it where the volume
-   is, see 0.36.0) or by the repeated request, and the receipt follows.
-7. **What an operator sees while an erasure waits.** Over events stapel-gdpr shows
+7. Run `manage.py cdn_probe_storage` in **every container that mounts the media
+   volume**. It fails where the storage is not the served one; `deletes_deferred`
+   counts what waits. Such a process keeps consuming and logs an ERROR at start and one
+   per object. What it leaves is finished by `cdn_collect_released` (schedule it where
+   the volume is, see 0.36.0) or by the repeated request, and the receipt follows.
+8. **What an operator sees while an erasure waits.** Over events stapel-gdpr shows
    `media:Timeout` for the section and nothing more: `gdpr.section.erased` has no
    field for a reason. The reason is in this service: `cdn_probe_storage` in the
    container that consumes the events, and its log, one ERROR per object with
    `storage_not_verified`. In one process with stapel-gdpr the section shows
    `media:StorageNotVerified`.
-8. **Once, on every host that erased accounts with an earlier version:** look for
+9. **Once, on every host that erased accounts with an earlier version:** look for
    directories without a row, in a process that passes the probe.
    `manage.py cdn_audit_orphans` prints `rowless` (directories), `rowless_files`,
    `rowless_bytes` and names the first 20; it deletes nothing. Then
@@ -74,12 +81,12 @@ Migration `0017_storage_identity` (one new, empty table).
      `--allow-majority` overrides. A smaller gap is not noticed.
 
    Unnamed files beside a row (`stray_files`) are listed by name and never deleted.
-9. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
-   restored: from every stored copy (`Image.source_metadata`) it visited, with or
-   without a location, the whole XMP packet, PNG and GIF text chunks that embed
-   another block or mention a position, the maker note, and every EXIF tag that is
-   an embedded block, a dump of bytes, or mentions a position. Image files were not
-   changed. If you have not run it, run it with this version only.
+10. **What `cdn_drop_source_location --apply` of 0.36.0 removed**, and cannot be
+    restored: from every stored copy (`Image.source_metadata`) it visited, with or
+    without a location, the whole XMP packet, PNG and GIF text chunks that embed
+    another block or mention a position, the maker note, and every EXIF tag that is
+    an embedded block, a dump of bytes, or mentions a position. Image files were not
+    changed. If you have not run it, run it with this version only.
 
 Good to know: **a replaced avatar is not deleted at once.** Its files wait for
 `collect_released`, `RELEASED_TTL_HOURS` after the release (192 hours, 8 days, by
@@ -93,7 +100,7 @@ files without a row, and these have one.
   the storage they are served from.** A missing file proves that only where the
   storage is the right one. Otherwise nothing is deleted, the row and the
   erasure stay open with the reason `storage_not_verified`, and no receipt is
-  sent. See step 7 for where it shows.
+  sent. See step 8 for where it shows.
 - **`cdn_drop_source_location` removes only the location**: the EXIF GPS directory and
   `GPS*` tags, the GPS and place properties inside an XMP packet or a PNG text
   chunk, text chunks that are such a field themselves (`photoshop:City`), the IPTC
@@ -120,7 +127,8 @@ files without a row, and these have one.
 
 - `manage.py cdn_probe_storage [--json] [--adopt [--assert-serving-volume]]`, usable as a
   health check. It reports the public, the protected and the private tree apart:
-  `verified`, `empty`, `unpinned`, `unadopted`, `mismatch`, `unreadable`.
+  `verified`, `empty`, `unpinned`, `unadopted`, `mismatch`, `unreadable`. A tree that
+  holds files is marked even when no row records them.
 - `cdn_audit_orphans` counts files without a row on every run, and deletes directories
   without one with `--delete-rowless --sole-database` only (and `--allow-majority`).
   `removed` includes them, and `dry_run=1` means that nothing was deleted. Its
@@ -146,11 +154,17 @@ files without a row, and these have one.
   meets the marker of the run before, `unadopted`, and so does a test after one that
   committed, once the database was flushed between them. Use a temporary `MEDIA_ROOT` per
   test.
+- **A tree without a marker can be marked in the wrong place** when step 4 was skipped:
+  a process without the `protected/` volume that stores a new watermarked image finds
+  that original in its own directory and marks it. It then confirms erasures of images
+  whose clean copies are on the volume. The rows cannot tell this from a host whose
+  older images were watermarked without clean copies. Once `protected/` has its marker,
+  that process keeps every image that has files there.
 - Clean copies are recorded by the `watermarked` entries of `variants_meta`. Copies that
   an earlier version left without such an entry (a rendering that was interrupted, or
-  repeated without the watermark where `protected/` was not mounted) are found once
-  `protected/` has a marker. Run the probe where all trees are mounted before anything
-  else; nothing marks a `protected/` in which no row records a file.
+  repeated without the watermark where `protected/` was not mounted) are known only to
+  `cdn_probe_storage`, which marks the tree they are in (step 4). Nothing else
+  marks a tree for them.
 - Files moved without the marker (a copy that skips dot files) hold every deletion
   until `cdn_probe_storage --adopt` has run where they are now.
 - `Video.original` in a default storage without local paths is confirmed when it was

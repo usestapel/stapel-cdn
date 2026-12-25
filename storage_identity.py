@@ -17,8 +17,9 @@ no row has a file in is :data:`EMPTY` and blocks nothing.
 
 The marker needs no operator. Until there is one, the first process that finds
 at least half of a sample of the stored files writes it: at an upload, a
-deletion, a collection, or the start of a worker. A process that sees none of
-them cannot. Before that, a file that was seen and is gone after the delete is
+deletion, a collection, or the start of a worker. ``cdn_probe_storage`` also marks
+a tree that holds files no row records (:func:`probed_states`). A process that sees
+none of them cannot. Before that, a file that was seen and is gone after the delete is
 proof enough; one that was missing to begin with is not.
 
 A marker this database did not write is never accepted by itself
@@ -192,6 +193,27 @@ def state(storage) -> str:
 def states() -> dict:
     """The state of every tree, by label."""
     return {tree.label: tree_state(tree) for tree in trees()}
+
+
+def probed_states() -> dict:
+    """:func:`states` for ``cdn_probe_storage``, by tree. A tree under MEDIA_ROOT
+    that is :data:`EMPTY` by its rows and holds files all the same is in use, and
+    is marked: no row says so where a rendering was interrupted. Not in a process
+    where another tree of the storage is not the served one.
+    """
+    found = {tree: tree_state(tree) for tree in trees()}
+    if not _may_pin() or any(found[tree] not in GOOD for tree in found if tree.key == MEDIA):
+        return found
+    for tree in found:
+        if tree.key != MEDIA or found[tree] != EMPTY:
+            continue
+        try:
+            if _has_files(tree):
+                found[tree] = _pin(tree)
+        except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
+            logger.warning("cdn: the %s storage could not be read: %s", tree.label, type(exc).__name__)
+            found[tree] = UNREADABLE
+    return found
 
 
 def adopt(storage, *, serving_volume: bool = False) -> None:
@@ -389,6 +411,40 @@ def sampled(tree: Tree) -> tuple[int, int]:
 def _holds_the_files(tree: Tree) -> bool:
     present, looked_for = sampled(tree)
     return present > 0 and present * 2 >= looked_for
+
+
+def _has_files(tree: Tree) -> bool:
+    """Whether there is a file in the directory of ``tree``, up to the first one.
+    Not looked at: the trees inside it, what starts with a dot at its root (no
+    media path does), and ``lost+found``. A link, and a directory that cannot be
+    listed, count as files."""
+    import os
+
+    root = tree.storage.path(tree.prefix)
+    nested = {
+        os.path.normpath(tree.storage.path(p)) for p in _prefixes(tree.key)
+        if p != tree.prefix and p.startswith(tree.prefix)
+    }
+    waiting = [root]
+    while waiting:
+        directory = waiting.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if directory == root and (entry.name.startswith(".") or entry.name == "lost+found"):
+                        continue
+                    if os.path.normpath(entry.path) in nested:
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        return True
+                    waiting.append(entry.path)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            if directory == root:
+                raise
+            return True
+    return False
 
 
 def nothing_stored(tree: Tree) -> bool:
@@ -617,6 +673,7 @@ __all__ = [
     "before_deriving",
     "nothing_stored",
     "only_record_of_files",
+    "probed_states",
     "report_held",
     "report_states",
     "sampled",

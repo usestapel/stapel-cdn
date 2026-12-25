@@ -3,13 +3,16 @@
     python manage.py cdn_probe_storage [--json] [--adopt [--assert-serving-volume]]
 
 Run it in every process that uploads or deletes media: web, workers, event
-consumers. For each storage, and in MEDIA_ROOT for the public, the protected and the
-private tree, it compares the marker (``stapel_cdn.storage_identity``) and writes,
-reads and deletes a file of its own. Exit status 1 when one of them is not verified
-or not writable, so it works as a container health check. States:
+consumers. When upgrading, run it first where all three trees are mounted, before
+any other process of the new version starts. For each storage, and in MEDIA_ROOT for
+the public, the protected and the private tree, it compares the marker
+(``stapel_cdn.storage_identity``) and writes, reads and deletes a file of its own.
+Exit status 1 when one of them is not verified or not writable, so it works as a
+container health check. States:
 
 * ``verified``;
-* ``empty``: no row has a file there, nothing to compare with; passes;
+* ``empty``: no row has a file there and the directory holds none; passes. A tree
+  that holds files no row records is marked here, and is ``verified`` from then on;
 * ``mismatch``: the marker recorded for it is not there;
 * ``unpinned``: there is no marker yet, and most of the files are not there;
 * ``unadopted``: there is a marker that this database did not write;
@@ -97,8 +100,7 @@ class Command(BaseCommand):
                 except identity.NotAdopted as exc:
                     raise CommandError(f"not adopted: {exc}") from exc
         found, passed = {}, True
-        for tree in identity.trees():
-            state = identity.tree_state(tree)
+        for tree, state in identity.probed_states().items():
             # An empty tree may not exist yet; its storage is tried at the root.
             usable = None if tree.prefix and state == identity.EMPTY else writable(tree.storage, tree.prefix)
             found[tree.label] = {"state": state, "writable": usable}

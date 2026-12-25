@@ -591,7 +591,7 @@ CONSUMER_COMMANDS = ("consume_actions", "consume_cdn_events", "serve_functions")
 
 
 def _served_storage_messages(process: str) -> list:
-    from .storage_identity import GOOD, UNADOPTED, report_states
+    from .storage_identity import GOOD, UNADOPTED, UNPINNED, report_states
 
     found = report_states(process)
     bad = [f"{label}: {state}" for label, state in found.items() if state not in GOOD]
@@ -606,7 +606,10 @@ def _served_storage_messages(process: str) -> list:
                  "`manage.py cdn_probe_storage`."
                  + (" `unadopted`: the volume carries another database's marker; if it is the "
                     "right one, `manage.py cdn_probe_storage --adopt`."
-                    if UNADOPTED in found.values() else ""),
+                    if UNADOPTED in found.values() else "")
+                 + (" `unpinned`: if this is that volume and the missing files are lost, "
+                    "`manage.py cdn_probe_storage --adopt --assert-serving-volume`."
+                    if UNPINNED in found.values() else ""),
             id=W026_STORAGE_NOT_VERIFIED,
         )
     ]

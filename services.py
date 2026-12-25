@@ -373,7 +373,9 @@ class ImageProcessingService:
         total_start = time.perf_counter()
 
         img_info = pyvips.Image.new_from_file(file_path, access="sequential")
-        marked = apply_watermark and watermark_spec_for(image_model) is not None
+        marked = apply_watermark and (
+            watermark_spec_for(image_model) is not None or bool(cdn_settings.WATERMARK)
+        )
         before_deriving(
             renditions.image_public_dir(image_model), *([clean_dir(image_model)] if marked else [])
         )

@@ -578,6 +578,13 @@ class TestChecks:
         assert [m.level for m in messages] == ([WARNING] if fires else [])
         assert bool(held(caplog)) is fires
 
+    def test_w026_names_the_command_for_an_unpinned_tree(self, served, elsewhere, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["manage.py", "check"])
+        store()
+        elsewhere()
+        (message,) = self._found("stapel_cdn.storage.W026", databases=["default"])
+        assert "--adopt --assert-serving-volume" in message.hint
+
     def test_a_starting_worker_says_so_and_goes_on(self, served, elsewhere, caplog):
         from stapel_cdn.storage_identity import on_worker_ready
 
