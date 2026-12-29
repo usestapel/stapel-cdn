@@ -91,7 +91,7 @@ def upload(owner, name):
 
 def upload_all(owner):
     rows = {name: upload(owner, name) for name in UPLOADS}
-    claim(media_ref(rows["avatar in use"]))
+    claim(media_ref(rows["avatar in use"]), owner=owner)
     return rows
 
 
@@ -214,16 +214,13 @@ class TestErased:
         assert CDNGDPRProvider().delete(owner.pk)["objects_removed"] == len(rows)
         assert not any(exists(r) for r in rows) and files_under(served) == []
 
-    def test_no_receipt_while_one_is_in_use(self, served, commit, receipts):  # noqa: F811
+    def test_one_in_use_goes_too(self, served, commit, receipts):  # noqa: F811
         owner = user()
         rows = upload_all(owner)
-        in_use = rows.pop("avatar in use")
         commit(start_closure, owner)
+        assert all(exists(r) for r in rows.values())
         commit(ask, owner)
-        assert not any(exists(r) for r in rows.values())
-        assert exists(in_use) and receipts() == []
-        commit(release, media_ref(in_use))
-        assert not exists(in_use) and files_under(served) == []
+        assert not any(exists(r) for r in rows.values()) and files_under(served) == []
         (receipt,) = receipts()
         assert receipt["counts"]["objects_removed"] == len(UPLOADS)
 
@@ -307,7 +304,7 @@ class TestTheCollectors:
 
     def test_a_released_upload_goes_after_its_own_ttl(self, served, commit):  # noqa: F811
         closing, theirs, _other = self._pair()
-        claim(media_ref(theirs))
+        claim(media_ref(theirs), owner=closing)
         release(media_ref(theirs))
         commit(start_closure, closing)
         ttl = cdn_settings.RELEASED_TTL_HOURS

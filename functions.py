@@ -42,6 +42,15 @@ REFS_SYNC_SCHEMA = {
         "entity_id": {"type": ["string", "integer"]},
         "old_hashes": {"type": "array", "items": {"type": "string"}},
         "new_hashes": {"type": "array", "items": {"type": "string"}},
+        "owner_id": {
+            "type": ["string", "integer", "null"],
+            "description": (
+                "Account in whose name the entity holds the files (a message's "
+                "author, a listing's owner). Declare an account only when the "
+                "holder knows that the file is that account's. A claim without "
+                "an owner, or with one who did not upload the file, only holds it."
+            ),
+        },
     },
     "required": ["service", "entity_type", "entity_id"],
 }
@@ -63,6 +72,37 @@ IMPORT_FROM_URL_SCHEMA = {
 }
 
 
+#: What both describe Functions read beside the refs.
+_READER_PROPERTIES = {
+    "viewer_id": {
+        "type": ["string", "integer", "null"],
+        "description": (
+            "Account the answer is for. It gets URLs of its own private and "
+            "protected uploads (STAPEL_CDN['PRIVATE_URL_AUDIENCE'])."
+        ),
+    },
+    "allow_private_urls": {
+        "type": "boolean",
+        "description": (
+            "The caller has decided that whoever it passes the answer to may "
+            "receive every object named: include signed URLs of private and "
+            "protected ones. Without it, and without a viewer_id that has "
+            "access, they come without URLs."
+        ),
+    },
+    "owner_id": {
+        "type": ["string", "integer", "null"],
+        "description": (
+            "Account whose upload is meant (a message's author): its own row "
+            "answers when several people uploaded the same bytes. Grants nothing."
+        ),
+    },
+    "consumer": {
+        "type": "string",
+        "description": "Name of the calling module, for the log line of a withheld URL.",
+    },
+}
+
 DESCRIBE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -75,9 +115,10 @@ DESCRIBE_SCHEMA = {
             "description": (
                 "Internal readers only: add short-lived signed URLs for the "
                 "unwatermarked copies (clean_url on marked variants, and the "
-                "protected original)."
+                "protected original). Needs allow_private_urls."
             ),
         },
+        **_READER_PROPERTIES,
     },
     "required": ["ref"],
 }
@@ -90,6 +131,7 @@ DESCRIBE_MANY_SCHEMA = {
             "items": {"type": "string"},
             "description": "Media references in <type>/<id> form.",
         },
+        **_READER_PROPERTIES,
     },
     "required": ["refs"],
 }
@@ -164,26 +206,104 @@ def describe(payload: dict) -> dict:
     duration, preview, ``meta_*``) with the ref it stores, but never a URL:
     a URL to a private or protected object is a signed link that expires
     after ``SIGNED_MEDIA_TTL_SECONDS``, so URLs are resolved again on every
-    read. This Function answers a service caller, and the consuming service
-    decides which of its readers may receive what it returns.
+    read.
+
+    A private object comes with its URLs only when the call names
+
+    * ``viewer_id``, an account that may receive them
+      (:mod:`stapel_cdn.access`: its uploader), or
+    * ``allow_private_urls: true``, by which the consuming service states that
+      it has checked its own readers.
+
+    Otherwise the snapshot comes without them and with
+    ``meta_reason: "not_authorized"``, and a call that named neither is logged
+    once at WARNING with the consumer and the kinds. ``owner_id`` picks the row
+    when several people uploaded the same bytes.
 
     ``{"clean": true}`` is for machine readers (moderation, vision models):
     watermarked variants gain a signed ``clean_url`` and a protected original
-    is returned as a signed URL. Without it — and always over HTTP — only
-    the marked renditions are exposed. Signed URLs expire
+    is returned as a signed URL. It needs ``allow_private_urls``. Without it —
+    and always over HTTP — only the marked renditions are exposed. Signed URLs expire
     (``SIGNED_MEDIA_TTL_SECONDS``), so never denormalize a clean snapshot.
 
     Raises ``LookupError`` for an unknown ref (surfaced to the caller as a
     ``FunctionCallError``) — a missing asset is the caller's placeholder
     case, not an empty snapshot.
     """
-    from .services import _batch_resolve_media, build_render_metadata
-
     ref = payload["ref"]
-    resolved = _batch_resolve_media([ref])
-    if ref not in resolved:
+    items, _missing = _describe("cdn.describe", [ref], payload, clean=bool(payload.get("clean")))
+    if ref not in items:
         raise LookupError(f"cdn.describe: unknown media ref {ref!r}")
-    return build_render_metadata(resolved[ref], clean=bool(payload.get("clean")))
+    return items[ref]
+
+
+def _describe(name: str, refs, payload: dict, *, clean: bool = False) -> tuple[dict, list]:
+    """``(snapshots by ref, missing)`` with the URLs this call may have."""
+    from . import access
+    from .metadata import build_render_metadata
+    from .services import resolve_for_describe
+
+    consent = payload.get("allow_private_urls") is True
+    viewer_id = payload.get("viewer_id")
+    named = viewer_id not in (None, "")
+    resolved, missing = resolve_for_describe(refs, prefer=(viewer_id, payload.get("owner_id")))
+    viewer = access.NOBODY
+    if named and not consent and any(map(access.is_restricted, resolved.values())):
+        viewer = access.viewer_named(viewer_id)
+    items, withheld = {}, set()
+    for ref, obj in resolved.items():
+        if consent:
+            items[ref] = build_render_metadata(obj, clean=clean)
+            continue
+        snapshot = build_render_metadata(obj)
+        kind = ref.split("/")[0]
+        if access.visibility(obj) == access.VISIBILITY_PRIVATE:
+            if not access.may_receive_urls(obj, viewer):
+                snapshot = access.withhold(snapshot, obj)
+                if not named:
+                    withheld.add(kind)
+        elif clean and _has_clean_copies(obj):
+            # What is public of it stays: the marked renditions.
+            snapshot = access.refused(snapshot)
+            withheld.add(kind)
+        items[ref] = snapshot
+    if withheld:
+        logger.warning(
+            "%s: URLs withheld from %s for private or protected media of kind %s; "
+            "the call names no viewer_id with access and no allow_private_urls",
+            name, _consumer(payload), ", ".join(sorted(withheld)),
+        )
+    return items, missing
+
+
+def _has_clean_copies(obj) -> bool:
+    from .access import is_restricted
+
+    return is_restricted(obj) or any(
+        entry.get("watermarked") for entry in getattr(obj, "variants_meta", None) or []
+    )
+
+
+def _consumer(payload: dict) -> str:
+    """Who asked: the name in the call, else the module that made it.
+
+    The latter is read off the stack, which only happens for the warning above.
+    A call from another process shows its transport there and not its caller.
+    """
+    import sys
+
+    said = payload.get("consumer")
+    if said:
+        return repr(str(said)[:100])
+    frame = sys._getframe(1)
+    while frame is not None:
+        module = str(frame.f_globals.get("__name__") or "")
+        if module in ("stapel_core.comm.http", "stapel_core.comm.nats"):
+            break
+        if module.split(".")[0] not in ("stapel_core", "stapel_cdn") or ".tests." in module:
+            return module or "an unnamed consumer"
+        frame = frame.f_back
+    return "an unnamed consumer in another process"
 
 
 @function("cdn.describe_many", schema=DESCRIBE_MANY_SCHEMA)
@@ -205,13 +325,15 @@ def describe_many(payload: dict) -> dict:
     collapse); more raises ``ValueError``. Every snapshot may inline a
     preview, so the batch size is the response size.
 
-    The body is :func:`stapel_cdn.services.describe_refs`, shared with the
-    ``POST /cdn/api/v1/describe/`` endpoint a browser calls — a browser
-    cannot reach the comm bus, and both must answer identically.
-    """
-    from .services import describe_refs
+    ``viewer_id``, ``allow_private_urls``, ``owner_id`` and ``consumer`` as in
+    :func:`describe`, for the whole page; one WARNING per call at most.
 
-    return describe_refs(payload["refs"])
+    Resolution, deduplication and the ceiling are shared with the
+    ``POST /cdn/api/v1/describe/`` endpoint a browser calls
+    (:func:`stapel_cdn.services.resolve_for_describe`).
+    """
+    items, missing = _describe("cdn.describe_many", payload["refs"], payload)
+    return {"items": items, "missing": missing}
 
 
 @function("cdn.ownership", schema=OWNERSHIP_SCHEMA)
@@ -219,17 +341,20 @@ def ownership(payload: dict) -> dict:
     """Who holds each ref, and how it is stored — the write-side check.
 
     Payload: ``{"refs": [...], "owner_id": <principal or null>}``. Returns
-    ``{"items": [{ref, exists, owner_id, owned, visibility}, ...]}``, one
-    item per distinct ref, in the order asked:
+    ``{"items": [{ref, exists, owner_id, owned, shared, visibility}, ...]}``,
+    one item per distinct ref, in the order asked:
 
     * ``exists`` — the ref resolves to a stored object;
-    * ``owner_id`` — the uploader of the row ``cdn.describe`` resolves the
-      ref to, as a string; ``null`` for the service-owned pool or an unknown
-      ref. Identical bytes uploaded by two principals are two rows over one
-      blob, so this is one holder, not the only one;
+    * ``owner_id`` — the uploader of the row that answers, as a string:
+      the named principal's own when it has one, else the oldest over these
+      bytes; ``null`` for the service-owned pool or an unknown ref. Identical
+      bytes uploaded by two principals are two rows over one blob, so this is
+      one holder, not the only one;
     * ``owned`` — whether the principal named by ``owner_id`` in the payload
       holds a row for the ref (``null`` when the payload names nobody). This
       is the field a consumer checks before accepting a ref from a sender;
+    * ``shared`` — a public object of the service-owned pool (no uploader),
+      which anybody may reference;
     * ``visibility`` — ``public``, ``private`` (stored under
       ``PRIVATE_MEDIA_PREFIX``) or ``protected`` (a watermarked original);
       ``null`` for an unknown ref.
@@ -238,8 +363,10 @@ def ownership(payload: dict) -> dict:
     :data:`OWNERSHIP_LIMIT` distinct refs per call, more raises
     ``ValueError``. One query per model.
     """
-    from .access import owners_by_ref, visibility
-    from .services import _batch_resolve_media
+    from .access import VISIBILITY_PUBLIC, visibility
+    from .claims import owned_by, principal_key
+    from .marks import marked_among
+    from .services import _rows_by_ref, _usable
 
     refs = [str(r) for r in dict.fromkeys(payload.get("refs") or [])]
     if len(refs) > OWNERSHIP_LIMIT:
@@ -247,27 +374,37 @@ def ownership(payload: dict) -> dict:
             f"cdn.ownership: {len(refs)} refs exceeds the per-call limit of "
             f"{OWNERSHIP_LIMIT}"
         )
-    principal = payload.get("owner_id")
-    principal = None if principal in (None, "") else str(principal)
-    resolved = _batch_resolve_media(refs)
-    holders = owners_by_ref(list(resolved))
+    principal = principal_key(payload.get("owner_id"))
+    groups = {
+        ref: usable for ref, rows in _rows_by_ref(refs).items()
+        if (usable := [row for row in rows if _usable(row)])
+    }
+    # Ownerless too, and nobody's to share: what an erased account left behind.
+    pool = [row for rows in groups.values() for row in rows if row.uploaded_by_id is None]
+    left_behind = marked_among(pool)
     items = []
     for ref in refs:
-        obj = resolved.get(ref)
-        if obj is None:
+        rows = groups.get(ref)
+        if not rows:
             items.append({
                 "ref": ref, "exists": False, "owner_id": None,
                 "owned": None if principal is None else False,
-                "visibility": None,
+                "shared": False, "visibility": None,
             })
             continue
-        owner = getattr(obj, "uploaded_by_id", None)
-        held = {str(o) for o in holders.get(ref, set()) if o is not None}
+        own = next((row for row in rows if owned_by(row, principal)), None)
+        obj = own or rows[0]
+        owner = obj.uploaded_by_id
         items.append({
             "ref": ref,
             "exists": True,
             "owner_id": None if owner is None else str(owner),
-            "owned": None if principal is None else principal in held,
+            "owned": None if principal is None else own is not None,
+            "shared": any(
+                row.uploaded_by_id is None and (type(row), row.pk) not in left_behind
+                and visibility(row) == VISIBILITY_PUBLIC
+                for row in rows
+            ),
             "visibility": visibility(obj),
         })
     return {"items": items}
@@ -358,7 +495,7 @@ def _import_from_url(payload: dict) -> dict:
         sanitize_upload,
     )
     from .models import Image
-    from .ownership import create_media, service_scope_q, still_there
+    from .ownership import adopt_left_behind, create_media, service_scope_q, still_there
     from .stripping import bind_upload, needs_strip
     from .validators import validate_image_file
 
@@ -395,9 +532,9 @@ def _import_from_url(payload: dict) -> dict:
     # Content-addressed dedup, scoped to the service-owned pool (CDN-02):
     # this path runs for an opaque caller id with no user row behind it, so it
     # must not read — or hand back — an object some end user uploaded.
-    existing = still_there(Image.objects.filter(
+    existing = adopt_left_behind(still_there(Image.objects.filter(
         service_scope_q(), file_hash=file_hash, type=image_type
-    ).first())
+    ).first()))
     content = ContentFile(data, name=f"import_{file_hash[:16]}{ext}")
     if existing and not needs_strip(existing, content):
         return {"ref": f"{image_type}/{file_hash}"}
@@ -452,7 +589,7 @@ def refs_sync(payload: dict) -> dict:
     """Sync entity → media reference tracking.
 
     comm equivalent of the ``RefSyncView`` HTTP endpoint; delegates to
-    ``services.apply_ref_sync``. Returns
+    ``services.apply_ref_sync``, which says what ``owner_id`` does. Returns
     ``{"added": int, "removed": int, "errors": [ref, ...]}``.
     """
     from .services import apply_ref_sync
@@ -463,4 +600,5 @@ def refs_sync(payload: dict) -> dict:
         entity_id=str(payload["entity_id"]),
         old_hashes=list(payload.get("old_hashes") or []),
         new_hashes=list(payload.get("new_hashes") or []),
+        owner_id=payload.get("owner_id"),
     )

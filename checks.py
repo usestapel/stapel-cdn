@@ -82,6 +82,9 @@ of at ``manage.py check`` / boot-smoke time.
   silences it.
 * **images** (``W024``) — location is stripped from the files and kept in
   ``Image.source_metadata`` (``PRESERVE_SOURCE_LOCATION``).
+* **collection** (``E028``) — ``RELEASED_TTL_HOURS`` or ``UNCLAIMED_TTL_HOURS``
+  is not a number of hours that means something, or ``COLLECT_RELEASED`` is
+  neither yes nor no. Nothing is deleted by age under such a value.
 * **erasure** (``W025``) — an ``ERASURE_RETAINED_REFS`` entry that is not
   ``<service>/<entity_type>`` and therefore matches no reference.
 * **storage** (``E006``) — ``MEDIA_ROOT`` is empty. ``W027`` — it is not a
@@ -129,6 +132,7 @@ W025_RETAINED_REFS_INVALID = "stapel_cdn.erasure.W025"
 E006_MEDIA_ROOT_UNUSABLE = "stapel_cdn.storage.E006"
 W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
 W027_MEDIA_ROOT_NOT_A_DIRECTORY = "stapel_cdn.storage.W027"
+E028_COLLECTION_SETTINGS_INVALID = "stapel_cdn.collection.E028"
 
 
 @checks.register("stapel_cdn")
@@ -238,13 +242,8 @@ def check_submodule_binaries(app_configs=None, **kwargs):
 
 @checks.register("stapel_cdn")
 def check_dedup_scope(app_configs=None, **kwargs):
-    """W005/W006 — the deployment's answer to "who may a hash lookup see?".
-
-    Both findings are warnings, not errors: the module still runs, and the
-    second one is a legitimate (if narrow) configuration. They exist because
-    the failure mode of getting this wrong is silent — a global lookup leaks by
-    answering correctly, so nothing about it ever looks broken from inside.
-    """
+    """W005/W006 — a ``DEDUP_SCOPE`` that means nothing: an unknown value, or
+    ``global``, which is the same as ``owner`` since 0.37."""
     from .conf import cdn_settings
     from .ownership import SCOPE_GLOBAL, SCOPE_OWNER, VALID_DEDUP_SCOPES
 
@@ -263,18 +262,10 @@ def check_dedup_scope(app_configs=None, **kwargs):
     if raw == SCOPE_GLOBAL:
         return [
             checks.Warning(
-                "STAPEL_CDN['DEDUP_SCOPE'] is 'global': a content-hash lookup "
-                "matches objects uploaded by anyone. Every upload endpoint "
-                "then answers 'does this deployment already hold exactly these "
-                "bytes?' for any caller, and returns the holder's row — "
-                "identifier, original filename and reference list included. "
-                "A second uploader of identical bytes gets no row of their own, "
-                "so they do not own the ref: no URL to a private object and "
-                "cdn.ownership answers owned=false for them.",
-                hint="Keep 'global' only where every principal is entitled to "
-                     "every other principal's media (a single-tenant "
-                     "deployment, or a deliberately shared public asset pool). "
-                     "Otherwise use 'owner'.",
+                "STAPEL_CDN['DEDUP_SCOPE'] is 'global', which is the same as "
+                "'owner' since 0.37: every uploader of the same bytes gets a "
+                "row of their own, and the bytes are stored once.",
+                hint="Remove the setting.",
                 id=W006_DEDUP_SCOPE_GLOBAL,
             )
         ]
@@ -533,6 +524,38 @@ def check_source_location(app_configs=None, **kwargs):
                  "`manage.py cdn_drop_source_location --apply`.",
             id=W024_SOURCE_LOCATION_KEPT,
         )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_collection_settings(app_configs=None, **kwargs):
+    """E028 — a grace period or the switch of the collection says nothing usable.
+
+    An Error: whoever wrote ``0`` or ``"off"`` meant to stop the deletion, and
+    ``COLLECT_RELEASED`` is the way to say it.
+    """
+    from .collection import TTL_KEYS, InvalidTTL, collector_switch, ttl_hours
+    from .conf import cdn_settings
+
+    found = []
+    for key in TTL_KEYS:
+        try:
+            ttl_hours(key)
+        except InvalidTTL as exc:
+            found.append(str(exc))
+    if collector_switch() is None:
+        found.append(
+            f"STAPEL_CDN['COLLECT_RELEASED'] is {cdn_settings.COLLECT_RELEASED!r}, neither "
+            "True nor False. Released media are kept until it is."
+        )
+    return [
+        checks.Error(
+            message,
+            hint="To keep released media, set STAPEL_CDN['COLLECT_RELEASED'] = False. To "
+                 "keep uploads that nothing claimed, do not schedule sweep_unclaimed.",
+            id=E028_COLLECTION_SETTINGS_INVALID,
+        )
+        for message in found
     ]
 
 

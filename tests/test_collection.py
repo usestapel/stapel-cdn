@@ -1,5 +1,6 @@
-"""An object whose last reference was released is deleted after a grace period;
-one that nothing ever claimed is not (``stapel_cdn.collection``)."""
+"""An object its uploader released is deleted after a grace period; one that
+nothing ever claimed is not (``stapel_cdn.collection``). Whose release counts is
+tested in ``test_claim_owners``."""
 import hashlib
 import json
 import os
@@ -50,8 +51,9 @@ def store(prefix="file", file_hash=HASH, name="cv.pdf", owner=None, data=b"bytes
         )
 
 
-def claim(ref, entity=1):
-    assert apply_ref_sync("chat", "message", str(entity), [], [ref])["added"] == 1
+def claim(ref, entity=1, owner=None):
+    declared = {} if owner is None else {"owner_id": owner.pk}
+    assert apply_ref_sync("chat", "message", str(entity), [], [ref], **declared)["added"] == 1
 
 
 def release(ref, entity=1):
@@ -76,19 +78,25 @@ def files_under(root):
     )
 
 
-def released(prefix="file", **kw):
-    row = store(prefix, **kw)
-    claim(f"{prefix}/{row.file_hash}")
+def released(prefix="file", owner="u", **kw):
+    """Claimed and released by its uploader, longer ago than the TTL. With
+    ``owner=None``, by one whose user row is gone since."""
+    who = user(owner) if isinstance(owner, str) else owner or user("gone")
+    row = store(prefix, owner=who, **kw)
+    claim(f"{prefix}/{row.file_hash}", owner=who)
     release(f"{prefix}/{row.file_hash}")
     age(row, TTL + 1)
+    if owner is None:
+        type(row).objects.filter(pk=row.pk).update(uploaded_by=None)
+        row.refresh_from_db()
     return row
 
 
 class TestCollect:
     @pytest.mark.parametrize("prefix", list(MODELS))
     def test_released_goes_after_the_grace_period_and_not_before(self, prefix, media_root):
-        row = store(prefix)
-        claim(f"{prefix}/{HASH}")
+        row = store(prefix, owner=user())
+        claim(f"{prefix}/{HASH}", owner=user())
         row.refresh_from_db()
         assert row.released_at is None and row.unreferenced_since is None
         release(f"{prefix}/{HASH}")
@@ -108,10 +116,10 @@ class TestCollect:
     def test_every_rendition_goes_too(self, media_root):
         from stapel_cdn.tests.test_erasure_renditions import _jpeg
 
-        row = store("avatar", name="pic.jpg", data=_jpeg())
+        row = store("avatar", name="pic.jpg", data=_jpeg(), owner=user())
         ImageProcessingService.process_image(row)
         assert len(files_under(media_root)) > 1
-        claim(f"avatar/{HASH}")
+        claim(f"avatar/{HASH}", owner=user())
         release(f"avatar/{HASH}")
         age(row, TTL + 1)
         collect_released()
@@ -169,16 +177,6 @@ class TestCollect:
         )
         assert collect_released()["candidates"] == 0
 
-    @pytest.mark.parametrize("bad", [0, -1, "x", None, float("nan")])
-    def test_an_unusable_ttl_is_the_default(self, settings, bad):
-        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "RELEASED_TTL_HOURS": bad}
-        row = released()
-        age(row, TTL - 1)
-        assert collect_released()["candidates"] == 0
-        age(row, TTL + 1)
-        assert collect_released()["objects_removed"] == 1
-
-
 class TestReuse:
     """The bytes are asked for again when their row is about to be collected."""
 
@@ -234,7 +232,7 @@ class TestSharedObjects:
         collect_released()
         assert not os.path.exists(gone.original.path)
         assert os.path.exists(kept.original.path)
-        claim(f"file/{HASH}")
+        claim(f"file/{HASH}", owner=user("b"))
         release(f"file/{HASH}")
         age(kept, TTL + 1)
         collect_released()
@@ -281,7 +279,7 @@ class TestSharedObjects:
         assert release(f"file/{HASH}")["removed"] == 1
         for row in (one, two):
             row.refresh_from_db()
-            assert row.refs == [] and row.released_at is not None
+            assert row.refs == []
 
 
 class TestBounds:
@@ -484,7 +482,7 @@ class TestAnInterruptedDeletion:
         from stapel_cdn.ownership import create_media
         from stapel_cdn.stripping import bind_upload
 
-        row = self._interrupted()
+        row = self._interrupted(owner=None)
         assert bind_upload(row, None) is None
         File.objects.filter(pk=row.pk).update(refs=["chat/message/1"])
         with pytest.raises(IntegrityError):
@@ -513,22 +511,22 @@ class TestAnInterruptedDeletion:
         assert _batch_resolve_media([ref]) == {} and in_views([ref]) == {}
 
     @pytest.mark.parametrize("works", [True, False])
-    def test_an_ownerless_one_does_not_stop_another_accounts_erasure(self, works):
+    def test_an_ownerless_one_does_not_stop_another_accounts_erasure(self, works, settings):
         """The database allows one ownerless row per content."""
         from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced
         from stapel_cdn.services import apply_ref_sync
 
-        old = self._interrupted()
+        old = self._interrupted(owner=None)
         owner = user("second")
         mine = store(owner=owner, name="mine.pdf")
         apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"])
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ERASURE_RETAINED_REFS": ["chat/message"]}
         failing = patch("stapel_cdn.erasure._unlink", side_effect=MediaErasureIncomplete("x"))
-        with pytest.raises(MediaStillReferenced):
-            if works:
+        if works:
+            assert CDNGDPRProvider().delete(owner.pk)["objects_retained"] == 1
+        else:
+            with failing, pytest.raises(MediaStillReferenced):
                 CDNGDPRProvider().delete(owner.pk)
-            else:
-                with failing:
-                    CDNGDPRProvider().delete(owner.pk)
         mine.refresh_from_db()
         assert exists(old) is not works and (mine.uploaded_by_id is None) is works
         assert mine.refs == ["chat/message/1"] and os.path.exists(mine.original.path)

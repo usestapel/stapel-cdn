@@ -131,25 +131,28 @@ class Command(BaseCommand):
         return "copy" if others else "retype"
 
     def _apply(self, image, mode, src, dst, prefix, site_key):
-        from stapel_cdn.collection import STAMPS, keep, looks_never_claimed
+        from stapel_cdn.claims import declared, drop
+        from stapel_cdn.collection import STAMPS, hold, keep, looks_never_claimed
         from stapel_cdn.marks import carry
         from stapel_cdn.services import ImageProcessingService
         from stapel_cdn.stripping import unmark_group
 
         claimed = [ref for ref in image.refs if str(ref).startswith(prefix)]
-        kept = [ref for ref in image.refs if not str(ref).startswith(prefix)]
+        # Same owner, so what the claims declared stays true on the other row.
+        flags = {k: v for k, v in declared(image).items() if k in claimed}
 
         if mode == "merge":
             target = self._existing(image, dst)
             with transaction.atomic():
                 never_claimed = looks_never_claimed(target)
                 target.refs = list(dict.fromkeys([*(target.refs or []), *claimed]))
-                target.unreferenced_since = target.released_at = None
+                target.declared_claims = {**declared(target), **flags} or None
+                hold(target)
                 if never_claimed:
                     keep(target)
-                target.save(update_fields=["refs", *STAMPS, "updated_at"])
+                target.save(update_fields=["refs", "declared_claims", *STAMPS, "updated_at"])
                 carry(image, target)
-                self._drop_refs(image, kept)
+                drop(image, claimed)
             return target
 
         old_dir = os.path.join(settings.MEDIA_ROOT, src, image.file_hash)
@@ -167,6 +170,7 @@ class Command(BaseCommand):
                 original_height=image.original_height,
                 site_key=image.site_key or site_key or "",
                 refs=claimed,
+                declared_claims=flags or None,
                 unreferenced_since=None,
                 uploaded_by_id=image.uploaded_by_id,
                 # Same upload, same owner: the copy is the same photo.
@@ -179,7 +183,7 @@ class Command(BaseCommand):
             with transaction.atomic():
                 target.save()
                 carry(image, target)
-                self._drop_refs(image, kept)
+                drop(image, claimed)
         else:
             target = image
             target.type = dst
@@ -210,17 +214,3 @@ class Command(BaseCommand):
             if os.path.isdir(old_protected):
                 shutil.rmtree(old_protected, ignore_errors=True)
         return target
-
-    @staticmethod
-    def _drop_refs(image, kept):
-        from stapel_cdn.collection import release
-        from stapel_cdn.marks import release_marked
-
-        image.refs = kept
-        fields = ["refs", "updated_at"]
-        if not kept:
-            release(image)
-            fields += ["unreferenced_since", "released_at"]
-        image.save(update_fields=fields)
-        if not kept:
-            release_marked(image)

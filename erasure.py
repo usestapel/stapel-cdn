@@ -18,18 +18,21 @@ has to ship a list of refs in metadata.
 
 Two erasure disciplines, matching what the row means:
 
-- **A `file` subject names the bytes** (its ref is the object's identity),
+- **A `file` subject names the bytes, not a person** (its ref is the object's
+  identity). It is the order to take one content down whoever uploaded it,
   so every row over those bytes goes and the blob with them. A host that
   asks for this has already dropped its own reference; any reference still
   attached is counted and logged, never silently kept as a reason to
   refuse — the request is about content, and content is what is destroyed.
 - **A `recording` / `workspace` subject names an entity**, so the entity's
   reference is dropped from every object that carries it, and an object
-  left with no references at all is destroyed. An object another entity is
-  still using keeps serving — that is the same refcount discipline account
-  erasure has always followed (``purge_unreferenced``), and unlinking a
-  content-addressed blob out from under a second holder is the failure it
-  exists to prevent.
+  left with no references at all is destroyed if the entity had claimed it in
+  its uploader's name. Otherwise nothing says whose file it was and it stays.
+  An object another entity is still using keeps serving.
+
+An `account` subject deletes every upload of the account. What a claim that may
+be somebody else's still holds stays without anything that names the account,
+and the receipt lists it (:func:`disown`).
 
 Every entry point returns a counts mapping and is idempotent: a redelivered
 request finds nothing left to remove and receipts zeros.
@@ -37,6 +40,11 @@ request finds nothing left to remove and receipts zeros.
 from __future__ import annotations
 
 import logging
+import os
+import re
+import shutil
+
+from .stripping import TEMP_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +88,9 @@ def erase_account(user_id) -> dict | None:
     """Destroy the user's media, or return ``None`` while some of it remains.
 
     Delegates to the GDPR provider, which is the account policy of record:
-    unreferenced objects are destroyed (rows + bytes), referenced ones lose
-    their uploader and are destroyed when the last reference is released.
+    every object is destroyed (row + bytes), but one that a claim of unknown
+    owner or a holder in ``ERASURE_RETAINED_REFS`` has stays for them without
+    its uploader, and is listed under ``not_deleted`` (:func:`disown`).
     ``None`` means "not yet", which core's protocol answers with no receipt;
     ``marks`` sends it when the last object is gone. Inside a transaction of
     the caller, as in core's handler, every file goes after the commit, so
@@ -102,19 +111,27 @@ def erase_account(user_id) -> dict | None:
 
 
 def disown(row, subject: str, counts: dict) -> None:
-    """Take an erased account off one of its uploads.
+    """Let go of one upload of an erased account; the caller deletes it when
+    nothing holds it any more.
 
-    When somebody else holds the same bytes as an upload of their own, the
-    references move to that row and this one is left unreferenced, to be
-    destroyed: a group records its claims on one row, so without this another
-    person's message would keep the erased account's. Otherwise a referenced row stays, ownerless and marked
-    (``stapel_cdn.marks``), until its last reference goes.
+    What held it is looked at under the lock:
+
+    * the account's own claims end with the account. Where nobody else's row
+      serves the bytes, the ref resolves to nothing from now on: ``cdn.describe``
+      does not know it, its URLs answer 404, a page shows a missing picture;
+    * an ownerless claim may be somebody else's, and so is one of a holder in
+      ``ERASURE_RETAINED_REFS``. Where another row is over the same bytes it has
+      that claim as well (``claims.spread``), so this row goes and the bytes stay.
+      Where there is none, the row stays for them and stops being the account's:
+      no uploader, no private fields, no file name (:func:`make_nameless`). It
+      keeps its mark, is listed in the receipt (``marks.not_deleted``), and is
+      deleted at once when its last claim goes.
     """
     from django.db import transaction
     from django.utils import timezone
 
-    from . import marks
-    from .collection import STAMPS, keep, looks_never_claimed
+    from . import claims, marks
+    from .collection import STAMPS, release
     from .ownership import lock_sibling_group
 
     model = type(row)
@@ -123,33 +140,205 @@ def disown(row, subject: str, counts: dict) -> None:
         row = next((r for r in group if r.pk == row.pk), None)
         if row is None:
             return
-        others = [r for r in group if r.pk != row.pk and r.deleting_since is None]
         marks.mark(row, subject)
-        if row.refs and not others:
-            if not _free_service_slot(group):
-                return  # still theirs and marked: the erasure stays open
-            row.uploaded_by = None
-            fields = ["uploaded_by", *getattr(model, "PRIVATE_FIELDS", ())]
-            for field in fields[1:]:
-                setattr(row, field, None)
-            row.save(update_fields=fields)
-            counts["objects_anonymized"] += 1
+        claims.spread(group)
+        if not row.refs:
             return
-        if row.refs:
-            # Somebody's own copy before one another erased account left.
-            marked = {r.pk for r in others if marks.is_marked(r)}
-            keeper = min(others, key=lambda r: (r.pk in marked, r.created_at, r.pk))
-            never_claimed = looks_never_claimed(keeper)
-            keeper.refs = list(dict.fromkeys([*(keeper.refs or []), *row.refs]))
-            keeper.unreferenced_since = keeper.released_at = None
-            if never_claimed:
-                keep(keeper)
-            keeper.save(update_fields=["refs", *STAMPS, "updated_at"])
-            if keeper.pk in marked:
-                marks.mark(keeper, subject)
-            row.refs = []
-            row.unreferenced_since = row.released_at = timezone.now()
-            row.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+        others = [
+            r for r in group
+            if r.pk != row.pk and r.deleting_since is None
+            # Any other marked row is about to go itself.
+            and (not marks.is_marked(r) or (r.uploaded_by_id is None and r.refs))
+        ]
+        holding = marks.holding(row)
+        fields = ["refs", "declared_claims", *STAMPS, "updated_at"]
+        if holding and not others:
+            if row.uploaded_by_id is not None and not _free_service_slot(group):
+                return  # still theirs and marked: the erasure stays open
+            counts["objects_anonymized"] += row.uploaded_by_id is not None
+            row.uploaded_by = None
+            row.refs = [key for key in row.refs if key in holding]
+            # Whoever they named is not the uploader of this row any more.
+            row.declared_claims = {k: False for k in claims.declared(row) if k in holding} or None
+            private = getattr(model, "PRIVATE_FIELDS", ())
+            for field in private:
+                setattr(row, field, None)
+            row.save(update_fields=[
+                "refs", "declared_claims", "uploaded_by", *private, "updated_at",
+            ])
+            nameless = row
+        else:
+            nameless = None
+            if others:
+                # The spread left out retained claims in the account's own name,
+                # and rows an earlier erasure left for their holders.
+                for other in others:
+                    claims.hold_for(other, holding)
+                    if marks.is_marked(other):
+                        marks.mark(other, subject)
+            else:
+                logger.warning(
+                    "cdn: %s %s of an erased account is deleted while still referenced (%s); "
+                    "the ref no longer resolves for its holder", model.__name__, row.pk,
+                    ", ".join(sorted({marks.holder_kind(r) for r in row.refs})),
+                )
+                counts["refs_stranded"] += len(row.refs)
+                # No claim may land on it any more.
+                row.deleting_since = timezone.now()
+                fields.append("deleting_since")
+            row.refs, row.declared_claims = [], None
+            release(row, by_owner=True)
+            row.save(update_fields=fields)
+    if nameless is not None:
+        make_nameless(nameless)
+
+
+#: What a name may keep of the one the client sent.
+_EXTENSION = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+
+
+def nameless_filename(row) -> str:
+    """The name of a file whose uploader is gone: nothing of theirs."""
+    extension = os.path.splitext(row.original.name or row.original_filename or "")[1]
+    return f"media-{row.pk}{extension.lower() if _EXTENSION.match(extension) else ''}"
+
+
+def is_nameless(row) -> bool:
+    """Whether neither the row nor its stored file has the client's file name."""
+    name = nameless_filename(row)
+    stored = os.path.basename(row.original.name or name)
+    return row.original_filename == name and stored.casefold() == name.casefold()
+
+
+def make_nameless(row) -> bool:
+    """Give an ownerless marked row and its stored file a name of our own; False
+    while that is not done (the erasure stays open, ``marks.still_held``).
+
+    Two transactions, so that the row points at a file whatever fails. The first
+    copies the file to the new name and commits the row over it, with the old
+    stored name in ``original_filename``; the second deletes that one and takes
+    it off the row. Any later call goes on from there. Like a deletion it waits
+    for the commit of a caller's transaction, and for a process that sees the
+    storage.
+    """
+    from django.db import transaction
+
+    from . import marks
+    from .gdpr import StorageNotVerified
+    from .storage_identity import before_deletion
+
+    model, pk = type(row), row.pk
+    if row.uploaded_by_id is None and is_nameless(row):
+        return True
+    if in_callers_transaction():
+        transaction.on_commit(lambda: _nameless_after_commit(model, pk))
+        return False
+    before_deletion(row)
+    try:
+        for step in (_move_to_nameless, _drop_old_name):
+            with transaction.atomic():
+                row = _locked_nameless(model, pk)
+                if row is None:
+                    return False
+                require_served_storage(row)
+                step(row)
+                for subject in marks.subjects_of(row):
+                    transaction.on_commit(lambda subject=subject: marks.settle(subject))
+        return True
+    except StorageNotVerified:
+        return False  # reported; collect_released finishes it where the files are
+
+
+def _locked_nameless(model, pk):
+    """The row under its group's lock, or None when it is gone or somebody's."""
+    from .ownership import lock_sibling_group
+
+    row = model.objects.filter(pk=pk).first()
+    if row is None:
+        return None
+    group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
+    return next((r for r in group if r.pk == pk and r.uploaded_by_id is None), None)
+
+
+def _move_to_nameless(row) -> None:
+    from django.utils import timezone
+
+    from .stripping import names_in_use
+
+    storage, old, filename = row.original.storage, row.original.name, nameless_filename(row)
+    directory, stored = os.path.split(old or "")
+    if stored.casefold() in ("", filename.casefold()):
+        return
+    new = f"{directory}/{filename}" if directory else filename
+    if names_in_use(storage, [new], besides=[row]):
+        raise _incomplete(row, f"cannot be renamed: {filename} is taken")
+    try:
+        if storage.exists(old):
+            _copy(storage, old, new)
+    except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
+        raise _incomplete(row, "could not be renamed") from exc
+    type(row).objects.filter(pk=row.pk).update(
+        original=new, original_filename=stored, updated_at=timezone.now(),
+    )
+
+
+def _drop_old_name(row) -> None:
+    from django.utils import timezone
+
+    from .stripping import names_in_use
+
+    storage, name, filename = row.original.storage, row.original.name, nameless_filename(row)
+    old = os.path.join(os.path.dirname(name or ""), os.path.basename(row.original_filename))
+    if name and old.casefold() != name.casefold():
+        try:
+            there = storage.exists(old)
+        except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
+            raise _incomplete(row, "may still have its old name") from exc
+        # Somebody else's upload may be stored under the same name.
+        if there and not names_in_use(storage, [old], besides=[row]):
+            _unlink(row, storage, old)
+    type(row).objects.filter(pk=row.pk).update(
+        original_filename=filename, file_extension=os.path.splitext(filename)[1],
+        updated_at=timezone.now(),
+    )
+
+
+def _nameless_after_commit(model, pk) -> None:
+    """:func:`make_nameless`, put off. Never raises, as :func:`_destroy_after_commit`."""
+    try:
+        row = model.objects.filter(pk=pk, uploaded_by__isnull=True).first()
+        if row is not None:
+            make_nameless(row)
+    except Exception:
+        logger.exception("cdn: %s %s keeps its file name; its erasure stays open", model.__name__, pk)
+
+
+def _copy(storage, old: str, new: str) -> None:
+    """``old`` under the name ``new`` as well, replacing what an interrupted run
+    left there. Raises unless the whole file is there afterwards."""
+    try:
+        source, target = storage.path(old), storage.path(new)
+    except NotImplementedError:  # no local files: S3 and its like
+        if storage.exists(new):
+            storage.delete(new)
+        with storage.open(old, "rb") as content:
+            saved = storage.save(new, content)
+        if saved != new:  # a storage that never overwrites
+            storage.delete(saved)
+            raise OSError("the storage saved the copy under another name") from None
+        if storage.size(new) != storage.size(old):
+            raise OSError("the copy is incomplete") from None
+        return
+    temporary = target + TEMP_SUFFIX
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    if os.path.exists(target) and os.path.samefile(source, target):
+        return  # renaming one link over the other would leave both
+    try:
+        os.link(source, temporary)
+    except OSError:
+        shutil.copyfile(source, temporary)
+    os.replace(temporary, target)
 
 
 def _free_service_slot(group) -> bool:
@@ -209,9 +398,11 @@ def erase_file(ref: str) -> dict | None:
                 ref, len(row.refs), row.refs,
             )
             counts["refs_stranded"] += len(row.refs)
-            row.refs = []
+            row.refs, row.declared_claims = [], None
             row.unreferenced_since = row.released_at = timezone.now()
-            row.save(update_fields=["refs", "unreferenced_since", "released_at", "updated_at"])
+            row.save(update_fields=[
+                "refs", "declared_claims", "unreferenced_since", "released_at", "updated_at",
+            ])
     for row in rows:
         _destroy(row, counts, recheck=Q(refs=[]))
     if rows_of_ref(ref).exists():
@@ -222,8 +413,11 @@ def erase_file(ref: str) -> dict | None:
 
 
 def erase_entity(entity_type: str, entity_id: str) -> dict | None:
-    """Drop an entity's references everywhere, and destroy what it was the
-    last holder of.
+    """Drop an entity's references everywhere, and destroy the files it was the
+    last holder of and had claimed in their uploader's name.
+
+    A file it held without saying whose it is (``claims``: an ownerless claim)
+    loses the reference and stays; ``cdn_audit_claims`` counts it.
 
     The reverse lookup is the ``refs`` list itself: a key is
     ``<service>/<entity_type>/<entity_id>``, so every service's reference to
@@ -235,33 +429,46 @@ def erase_entity(entity_type: str, entity_id: str) -> dict | None:
     from django.db.models import Q
     from django.utils import timezone
 
-    from . import marks
+    from . import claims, marks
+    from .collection import STAMPS, release
     from .ownership import lock_sibling_group
     from .stripping import StrayNames
 
     counts, strays = _zero_counts(), StrayNames()
     subject = marks.subject_name(entity_type, entity_id)
-    for found in rows_of_entity(entity_type, entity_id):
-        model = type(found)
+    contents = dict.fromkeys(
+        (type(row), row.file_hash, getattr(row, "type", None))
+        for row in rows_of_entity(entity_type, entity_id)
+    )
+    for content in contents:
         with transaction.atomic():
-            group = lock_sibling_group(model, found.file_hash, getattr(found, "type", None))
-            row = next((r for r in group if r.pk == found.pk), None)
-            matching = [r for r in row.refs if _matches(r, entity_type, entity_id)] if row else []
-            if not matching:
-                continue
-            row.refs = [r for r in row.refs if r not in matching]
-            counts["refs_removed"] += len(matching)
-            fields = ["refs", "updated_at"]
-            if row.refs or row.uncollectable_since:
-                # Kept too when its bytes may be in use without a claim.
-                counts["objects_kept_referenced"] += 1
-            else:
-                marks.mark(row, subject)
-                row.unreferenced_since = row.released_at = timezone.now()
-                fields += ["unreferenced_since", "released_at"]
-            row.save(update_fields=fields)
-            if row.uncollectable_since and not row.refs:
-                marks.release_marked(row)  # its uploader was erased: goes now
+            group = lock_sibling_group(*content)
+            claims.spread(group)
+            gone = set()
+            for row in group:
+                matching = [r for r in row.refs or [] if _matches(r, entity_type, entity_id)]
+                if not matching:
+                    continue
+                gone.update(matching)
+                proven = all(claims.is_proven(row, key) for key in matching)
+                flags = claims.declared(row)
+                row.refs = [r for r in row.refs if r not in matching]
+                row.declared_claims = {k: v for k, v in flags.items() if k not in matching} or None
+                fields = ["refs", "declared_claims", "updated_at"]
+                goes = proven and not row.refs and not row.uncollectable_since
+                if goes:
+                    marks.mark(row, subject)
+                    row.unreferenced_since = row.released_at = timezone.now()
+                    fields += ["unreferenced_since", "released_at"]
+                else:
+                    counts["objects_kept_referenced"] += 1
+                    if not row.refs:
+                        release(row, by_owner=False)
+                        fields += STAMPS
+                row.save(update_fields=fields)
+                if not goes and not row.refs:
+                    marks.release_marked(row)  # its uploader was erased: goes now
+            counts["refs_removed"] += len(gone)
     for model in media_models():
         # These, and what an earlier attempt could not delete.
         for row in list(marks.marked_rows(model, subject).filter(refs=[])):
@@ -443,6 +650,7 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     from django.db import transaction
     from django.utils import timezone
 
+    from .claims import spread
     from .gdpr import StorageNotVerified
     from .marks import is_marked
     from .ownership import lock_sibling_group
@@ -456,11 +664,14 @@ def _destroy(row, counts: dict, *, recheck=None, strays=None) -> bool:
     group = (model, row.file_hash, getattr(row, "type", None))
     rows = model.objects.filter(pk=pk)
     with transaction.atomic():
-        lock_sibling_group(*group)
+        locked = lock_sibling_group(*group)
         row = rows.first()
         if row is None:
             return False
         if row.deleting_since is None:
+            # An ownerless claim recorded on another row only, by an earlier
+            # release, holds this one: from here on it is on this one too.
+            spread(locked)
             if recheck is not None and not rows.filter(recheck).exists():
                 return False
             try:
@@ -597,6 +808,7 @@ __all__ = [
     "SUBJECT_TYPES",
     "erase",
     "disown",
+    "make_nameless",
     "erase_account",
     "erase_entity",
     "erase_file",

@@ -1,13 +1,14 @@
 """What an erasure still has to delete, and the receipt that follows.
 
-Two things keep an erasure from deleting a file when it is asked to:
+An erasure of an account deletes its files and does not wait for the claims made
+in the account's own name (``erasure.disown``). Two things remain for later:
 
-* other content still points at it. The holder (a chat message, a listing)
-  releases its reference on its own schedule, often after the media owner was
-  asked;
 * it runs inside a transaction it does not own (core's comm handler). A file
   unlinked there is gone even when that transaction rolls back and the row
-  returns, so files are deleted after the commit.
+  returns, so files are deleted after the commit;
+* a file that an ownerless claim or a holder named in ``ERASURE_RETAINED_REFS``
+  has, and that nobody else uploaded, stays until they release it, without
+  anything that names the account. The receipt says so (:func:`not_deleted`).
 
 Either way the erasure leaves a mark (:class:`~stapel_cdn.models.ErasedUpload`)
 on the row, and
@@ -126,6 +127,13 @@ def is_marked(row) -> bool:
     return bool(subjects_of(row))
 
 
+def unmark(row) -> None:
+    """Forget every mark of one row; it stays."""
+    from .models import ErasedUpload
+
+    ErasedUpload.objects.filter(kind=kind_of(type(row)), object_id=row.pk).delete()
+
+
 def drop_marks(subject: str) -> None:
     """Forget the marks of one subject; the rows stay."""
     from .models import ErasedUpload
@@ -185,23 +193,118 @@ def holder_kind(ref_key) -> str:
     return "/".join(str(ref_key).split("/")[:2])
 
 
+def holding(row) -> list[str]:
+    """The claims on ``row`` that its uploader's erasure does not end: ownerless
+    ones, which may be anybody's, and those of ``ERASURE_RETAINED_REFS``."""
+    from .claims import is_proven
+
+    allowed = retained_holders()
+    return [k for k in row.refs or () if not is_proven(row, k) or holder_kind(k) in allowed]
+
+
+#: Why a file of an erased account is still there (:func:`not_deleted`).
+REASON_RETAINED = "retained_holder"
+REASON_UNDECLARED = "claim_without_proven_owner"
+
+
+def not_deleted(subject: str) -> list[dict]:
+    """What the erasure of ``subject`` left for others, for its receipt: at most
+    :data:`NAMED` of ``{ref, reason, holders}``. ``holders`` are kinds
+    (``<service>/<entity_type>``), not entities."""
+    from .erasure import media_models
+    from .services import media_ref
+
+    allowed, found = retained_holders(), []
+    for model in media_models():
+        rows = marked_rows(model, subject).filter(uploaded_by__isnull=True).exclude(refs=[])
+        for row in rows.order_by("pk")[:NAMED - len(found)]:
+            kinds = {holder_kind(key) for key in row.refs}
+            found.append({
+                "ref": media_ref(row),
+                "reason": REASON_RETAINED if kinds <= allowed else REASON_UNDECLARED,
+                "holders": sorted(kinds),
+            })
+    return found
+
+
+def with_not_deleted(counts: dict, subject: str, retained: int) -> dict:
+    """``counts`` of an account's receipt, naming what was not deleted."""
+    return {**counts, "not_deleted": not_deleted(subject)} if retained else counts
+
+
+def marked_among(rows) -> set:
+    """``{(model, pk)}`` of the ``rows`` that carry a mark; a query per model."""
+    from .models import ErasedUpload
+
+    by_model: dict = {}
+    for row in rows:
+        by_model.setdefault(type(row), []).append(row.pk)
+    return {
+        (model, pk)
+        for model, pks in by_model.items()
+        for pk in ErasedUpload.objects.filter(kind=kind_of(model), object_id__in=pks)
+        .values_list("object_id", flat=True)
+    }
+
+
+def finish_open_accounts(*, dry_run: bool = False) -> int:
+    """Let go of the files that open account erasures wait for because something
+    still references them; how many of them go. 0.36.2 and earlier left such
+    erasures open until the holder released. The caller deletes the files and
+    receipts."""
+    from .erasure import _zero_counts, disown, media_models
+    from .ownership import siblings_of
+    from .models import PendingErasure
+
+    subjects = set(
+        PendingErasure.objects.filter(subject_type=SUBJECT_ACCOUNT)
+        .values_list("subject", flat=True)
+    )
+    found = set()
+    for subject in subjects:
+        for model in media_models():
+            for row in list(marked_rows(model, subject).exclude(refs=[])):
+                if row.uploaded_by_id is None:
+                    # Stays for its holders. What is left of the account goes.
+                    if not dry_run:
+                        try_nameless(row)
+                    continue
+                if account_pseudonym(row.uploaded_by_id) != subject:
+                    continue  # merged into an account that lives
+                if not holding(row) or siblings_of(row).exists():
+                    found.add((model, row.pk))
+                if not dry_run:
+                    disown(row, subject, {**_zero_counts(), "objects_anonymized": 0})
+    return len(found)
+
+
+def try_nameless(row) -> bool:
+    """``erasure.make_nameless``; a failure is logged and leaves the erasure open."""
+    from .erasure import make_nameless
+    from .gdpr import MediaErasureIncomplete
+
+    try:
+        return make_nameless(row)
+    except MediaErasureIncomplete:
+        return False
+
+
 def still_held(subject: str) -> tuple[int, int, Counter]:
     """``(open, retained, holders)`` for the marked objects of one subject.
 
-    ``open`` objects keep the erasure from completing: they are referenced by
-    something that has not released them, or wait for a commit or another try
-    at their files (``holders`` counts them per ``<service>/<entity_type>``,
-    the latter as ``"none"``). ``retained`` ones are referenced by a holder the host declared
-    in ``ERASURE_RETAINED_REFS``.
+    ``open`` objects keep the erasure from completing: they wait for a commit
+    or another try at their files (``holders`` counts them as ``"none"``), or
+    were claimed after the erasure went past them (counted per
+    ``<service>/<entity_type>``). ``retained`` ones stay for their holders and
+    have nothing of the account any more: no uploader and no file name.
     """
-    from .erasure import media_models
+    from .erasure import is_nameless, media_models
 
-    allowed = retained_holders()
     open_, retained, holders = 0, 0, Counter()
     for model in media_models():
-        for refs in marked_rows(model, subject).values_list("refs", flat=True):
-            kinds = {holder_kind(r) for r in refs or ()}
-            if kinds & allowed:
+        for row in marked_rows(model, subject):
+            kinds = {holder_kind(r) for r in row.refs or ()}
+            if kinds and row.uploaded_by_id is None and is_nameless(row):
                 retained += 1
                 continue
             open_ += 1
@@ -268,7 +371,7 @@ def delete_if_unreferenced(model, pk) -> bool:
 
     try:
         row = model.objects.filter(pk=pk).first()
-        return row is not None and _destroy(row, _zero_counts(), recheck=Q(refs=[]))
+        return row is not None and is_marked(row) and _destroy(row, _zero_counts(), recheck=Q(refs=[]))
     except StorageNotVerified:
         return False  # reported; collect_released finishes it where the files are
     except Exception:
@@ -331,6 +434,7 @@ def note_open_request(event) -> None:
         _destroy,
         _zero_counts,
         in_callers_transaction,
+        make_nameless,
         media_models,
         rows_of_ref,
     )
@@ -357,6 +461,8 @@ def note_open_request(event) -> None:
     if correlation_id:
         receipt = receipt_id(OWNER, subject_type, key, correlation_id)
         if not claim_once(f"{SECTION_ERASED}:{receipt}"):
+            if subject_type == "file":  # nothing was there
+                _log_file_order(payload, {}, False)
             return  # core's handler receipted it in this delivery
     noted = _put_off.get() or (None, None)
     _put_off.set(None)
@@ -373,6 +479,13 @@ def note_open_request(event) -> None:
                     pass  # reported
                 except MediaErasureIncomplete:
                     failed += 1  # logged by _destroy
+            for row in list(marked_rows(model, subject).filter(uploaded_by__isnull=True).exclude(refs=[])):
+                try:
+                    make_nameless(row)
+                except MediaErasureIncomplete:
+                    failed += 1  # logged
+    if subject_type == "file":
+        _log_file_order(payload, counts, waits)
     if correlation_id:  # without one (user.deleted) nobody waits for a receipt
         with transaction.atomic():
             waiting, created = PendingErasure.objects.select_for_update().get_or_create(
@@ -397,6 +510,28 @@ def note_open_request(event) -> None:
             f"{failed} media object(s) of this {subject_type} still hold their bytes; "
             "their rows were kept so the files remain findable. It is NOT erased."
         )
+
+
+def _log_file_order(payload: dict, counts: dict, waits: bool) -> None:
+    """Who had one content erased for everybody, and how many uploads went.
+    ``requested_by`` is what the requester said; cdn cannot check it. Uploads
+    still there are deleted later (the line of :func:`settle`)."""
+
+    def line() -> None:
+        logger.warning(
+            "cdn: file erasure of %s ordered by %.64r (origin %.32r, correlation %.64r): "
+            "%d upload(s) deleted, %d left",
+            payload.get("subject_key"), payload.get("requested_by") or "unknown",
+            payload.get("origin") or "unknown", payload.get("correlation_id") or "none",
+            counts.get("objects_removed", 0), rows_of_ref(payload["subject_key"]).count(),
+        )
+
+    from .erasure import rows_of_ref
+
+    if waits:
+        transaction.on_commit(line)
+    else:
+        line()
 
 
 def settle(subject: str) -> int:
@@ -432,6 +567,7 @@ def settle(subject: str) -> int:
                         "objects_anonymized": counts.get("objects_anonymized", 0),
                         "objects_retained": retained,
                     }
+                    counts = with_not_deleted(counts, subject, retained)
                 payload = {
                     "owner": OWNER,
                     "subject_type": request.subject_type,
@@ -477,10 +613,14 @@ __all__ = [
     "carry",
     "delete_if_unreferenced",
     "drop_marks",
+    "finish_open_accounts",
     "forget_marks",
     "is_holder_kind",
     "is_marked",
+    "holding",
+    "not_deleted",
     "mark",
+    "marked_among",
     "marked_rows",
     "note_open_request",
     "release_marked",

@@ -81,6 +81,7 @@ class RefSyncRequest:
         entity_id: Entity identifier. Example: 464
         old_hashes: Previous media references. Example: ["product/hash1", "product/hash2"]
         new_hashes: Current media references. Example: ["product/hash2", "product/hash3"]
+        owner_id: Account in whose name the entity holds the files; null or absent when the caller does not say. Example: 42
     """
 
     service: str
@@ -88,6 +89,7 @@ class RefSyncRequest:
     entity_id: str
     old_hashes: List[str]
     new_hashes: List[str]
+    owner_id: Optional[str] = None
 
 
 @dataclass

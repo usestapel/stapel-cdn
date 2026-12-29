@@ -323,7 +323,7 @@ class TestAFoldAndTheCollector:
 
         guest, survivor = user("fold-guest"), user("fold-survivor")
         now = timezone.now()
-        stamps = {"released": {"released_at": now, "unreferenced_since": now - timedelta(days=30)},
+        stamps = {"released": {"released_at": now, "owner_released_at": now, "unreferenced_since": now - timedelta(days=30)},
                   "never": {"released_at": None, "unreferenced_since": now - timedelta(days=30)},
                   "held": {"released_at": None, "unreferenced_since": None, "refs": ["a/b/1"]}}
         kept, folded = store(owner=survivor), store(owner=guest)
@@ -374,6 +374,7 @@ class TestAFoldAndTheCollector:
                 created_at=now - timedelta(days=created),
                 unreferenced_since=now - timedelta(days=clock),
                 released_at=None if released is None else now - timedelta(days=released),
+                owner_released_at=None if released is None else now - timedelta(days=released),
             )
         handle_user_merged(MagicMock(payload={
             "from_user_id": str(owners["guest"].pk), "into_user_id": str(owners["keeper"].pk),

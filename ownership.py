@@ -10,8 +10,8 @@ over the whole deployment — a caller who can guess or obtain a file learns
 whether some other principal holds it, and gets that principal's row
 (identifier, original filename, reference list, timestamps) in the response.
 
-So dedup here is scoped, not global: a lookup answers only for the objects the
-calling principal already owns. Identical bytes held by two principals are two
+So a lookup answers only for the objects the calling principal already owns,
+whatever ``DEDUP_SCOPE`` says. Identical bytes held by two principals are two
 rows over one content-addressed blob — see :func:`shared_binary_exists` for
 the refcount discipline that keeps one owner's deletion from unlinking bytes
 the other one is still serving.
@@ -29,7 +29,8 @@ from .conf import DEFAULTS, cdn_settings
 
 #: A hash lookup matches only objects the calling principal owns.
 SCOPE_OWNER = "owner"
-#: A hash lookup matches any object with the same bytes, whoever uploaded it.
+#: Accepted and the same as ``owner`` since 0.37: every uploader gets a row of
+#: their own (``checks.W006``).
 SCOPE_GLOBAL = "global"
 
 VALID_DEDUP_SCOPES = (SCOPE_OWNER, SCOPE_GLOBAL)
@@ -83,14 +84,11 @@ def owner_id(principal) -> int | None:
 def dedup_scope_q(principal) -> Q:
     """Queryset filter confining a content-hash lookup to what ``principal`` may see.
 
-    Returns an empty ``Q`` under ``DEDUP_SCOPE="global"`` (the caller opted
-    into the deployment-wide pool). Under the default owner scope it pins the
-    lookup to the principal's own rows, and a caller with no identity matches
-    nothing at all rather than falling through to the service-owned rows that
-    ``cdn.import_from_url`` writes with ``uploaded_by=None``.
+    The principal's own rows, under either ``DEDUP_SCOPE``. A caller with no
+    identity matches nothing at all rather than falling through to the
+    service-owned rows that ``cdn.import_from_url`` writes with
+    ``uploaded_by=None``.
     """
-    if dedup_scope() == SCOPE_GLOBAL:
-        return Q()
     pk = owner_id(principal)
     if pk is None:
         return Q(pk__in=[])
@@ -102,10 +100,8 @@ def service_scope_q() -> Q:
 
     ``cdn.import_from_url`` runs on behalf of an opaque caller id with no user
     row behind it. Its pool is its own: it neither reads nor is read by any
-    end user's objects.
+    end user's objects, under either ``DEDUP_SCOPE``.
     """
-    if dedup_scope() == SCOPE_GLOBAL:
-        return Q()
     return Q(uploaded_by__isnull=True)
 
 
@@ -148,6 +144,32 @@ def still_there(row):
     return row if kept else None
 
 
+def adopt_left_behind(row):
+    """``row`` of the service pool for an import of the same bytes.
+
+    What an erased account left with a holder has no uploader either. From here
+    on the service has uploaded these bytes itself, so the row is an ordinary
+    one of the pool, and the erasures that listed it no longer do. None when it
+    was deleted meanwhile.
+    """
+    from django.db import transaction
+
+    from . import marks
+
+    if row is None or not marks.is_marked(row) or (row.refs and not marks.try_nameless(row)):
+        return row
+    with transaction.atomic():
+        group = lock_sibling_group(type(row), row.file_hash, getattr(row, "type", None))
+        row = next((r for r in group if r.pk == row.pk), None)
+        if row is None or row.deleting_since is not None or not row.refs:
+            return None  # on its way out: create_media stores the bytes again
+        subjects = marks.subjects_of(row)
+        marks.unmark(row)
+        for subject in subjects:
+            transaction.on_commit(lambda subject=subject: marks.settle(subject))
+    return row
+
+
 def lock_sibling_group(model, file_hash: str, type: str | None = None) -> list:
     """Row-lock every row serving one content-addressed blob (Postgres).
 
@@ -173,10 +195,12 @@ def create_media(model, **fields):
     whether to unlink the shared blob either finishes first (the upload then
     rewrites the bytes) or sees the new row and keeps the file. A row of the
     same owner whose deletion was interrupted is finished first; it would
-    violate the unique constraint.
+    violate the unique constraint. The ownerless claims on these bytes hold the
+    new row too (``claims.spread``).
     """
     from django.db import IntegrityError, transaction
 
+    from .claims import spread
     from .erasure import finish_deletion
 
     try:
@@ -186,7 +210,9 @@ def create_media(model, **fields):
             for row in group:
                 if row.deleting_since and not row.refs and row.uploaded_by_id == owner:
                     finish_deletion(row)
-            return model.objects.create(**fields)
+            created = model.objects.create(**fields)
+            spread([*group, created])
+            return created
     except IntegrityError:
         # Two identical uploads at the same moment: the other one won the
         # unique (hash, type, owner) constraint. Same answer as the dedup
@@ -277,6 +303,7 @@ def quota_exceeded(principal, incoming_bytes: int = 0) -> dict | None:
 
 
 __all__ = [
+    "adopt_left_behind",
     "QUOTA_CEILING_KEYS",
     "QUOTA_UNLIMITED",
     "SCOPE_GLOBAL",

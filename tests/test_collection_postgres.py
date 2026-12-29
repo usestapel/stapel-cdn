@@ -2,6 +2,7 @@
 ``select_for_update`` is a no-op on SQLite). See test_sweep_race_postgres."""
 import os
 import threading
+import time
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -64,8 +65,10 @@ def test_two_owners_rows_collected_at_once_leave_no_file():
     """Each run deletes one row of the pair; the second of them unlinks."""
     one = released(owner=user("a"))
     two = store(owner=user("b"), name="other.pdf")
-    long_ago = timezone.now() - timedelta(days=30)  # claims land on the oldest row only
-    File.objects.update(released_at=long_ago, unreferenced_since=long_ago)
+    long_ago = timezone.now() - timedelta(days=30)
+    File.objects.update(
+        released_at=long_ago, owner_released_at=long_ago, unreferenced_since=long_ago
+    )
     in_threads(collection.collect_released, collection.collect_released)
     assert not File.objects.exists()
     assert not os.path.exists(one.original.path) and not os.path.exists(two.original.path)
@@ -98,7 +101,7 @@ def test_a_claim_committed_while_the_collector_waits_keeps_the_object():
 
 
 def test_an_erasure_and_the_release_it_waits_for_at_once():
-    """Whichever commits first, the file goes and nothing is left to wait for."""
+    """Whichever commits first, the file goes."""
     from stapel_cdn.erasure import erase
 
     for i in range(10):
@@ -179,7 +182,9 @@ def test_no_row_without_its_file_under_deadlocks():
             for n, owner in enumerate(users):
                 store(file_hash=digest, owner=owner, name=f"o{n}-{i}.pdf", data=digest.encode())
         long_ago = timezone.now() - timedelta(days=30)
-        File.objects.update(released_at=long_ago, unreferenced_since=long_ago)
+        File.objects.update(
+            released_at=long_ago, owner_released_at=long_ago, unreferenced_since=long_ago
+        )
         errors = []
 
         def attempt(call):
@@ -213,3 +218,212 @@ def test_no_row_without_its_file_under_deadlocks():
         rolled_back += len(errors)
         missing = [r.pk for r in File.objects.all() if not os.path.exists(r.original.path)]
         assert missing == [], (round_, rolled_back)
+
+
+def _upload(owner, name="late.pdf"):
+    from django.core.files.base import ContentFile
+
+    return ownership.create_media(
+        File, file_hash=HASH, original_filename=name, file_extension=".pdf",
+        original=ContentFile(b"bytes", name=name), original_size=5, uploaded_by=owner,
+    )
+
+
+@pytest.mark.parametrize("first", ["claim", "upload"])
+def test_an_ownerless_claim_and_an_upload_of_the_same_bytes_at_once(first):
+    """Whichever commits first, the claim holds the new upload."""
+    from stapel_cdn.services import sweep_unclaimed
+
+    store(owner=user("a"))
+    late = user("late")
+    moves = {
+        "claim": lambda: apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"]),
+        "upload": lambda: _upload(late),
+    }
+    done = threading.Event()
+
+    def one():
+        with transaction.atomic():
+            moves[first]()
+            done.set()
+            time.sleep(1)  # the other one waits for the lock meanwhile
+
+    def other():
+        assert done.wait(30)
+        moves["upload" if first == "claim" else "claim"]()
+
+    in_threads(one, other)
+    later = timezone.now() + timedelta(days=400)
+    collection.collect_released(now=later)
+    sweep_unclaimed(now=later)
+    assert [row.refs for row in File.objects.order_by("pk")] == [["chat/message/1"]] * 2
+
+
+def test_an_account_erasure_and_the_release_of_an_ownerless_claim_at_once():
+    """Whichever commits first, nothing is left."""
+    from stapel_cdn.erasure import erase
+
+    for i in range(10):
+        owner = user(f"n{i}")
+        file_hash = f"{i:064d}"
+        row = store(file_hash=file_hash, owner=owner)
+        apply_ref_sync("chat", "message", str(i), [], [f"file/{file_hash}"])
+        in_threads(
+            lambda: erase("account", owner.pk),
+            lambda: apply_ref_sync("chat", "message", str(i), [f"file/{file_hash}"], []),
+        )
+        assert not File.objects.filter(file_hash=file_hash).exists()
+        folder = os.path.dirname(row.original.path)
+        assert not os.path.isdir(folder) or os.listdir(folder) == []
+
+
+class Race:
+    """Two moves on two connections. ``lead`` stops where ``at`` is called, with
+    whatever locks it has, until ``rival`` has either finished or waits for a
+    lock in the database; then it goes on. Nothing is timed."""
+
+    def __init__(self, at, call=1):
+        self.target, self.name = at.rsplit(".", 1)
+        self.call = call
+        self.lead, self.reached = None, threading.Event()
+        self.rival_was = None
+
+    def _stop(self, real, rival, seen):
+        def stopped(*args, **kwargs):
+            if threading.current_thread() is self.lead:
+                seen.append(1)
+                if len(seen) == self.call:
+                    self.reached.set()
+                    self.rival_was = self._until_it_waits_or_ends(rival)
+            return real(*args, **kwargs)
+
+        return stopped
+
+    def _until_it_waits_or_ends(self, rival):
+        for _ in range(3000):
+            if rival["done"].wait(0.01):
+                return "done"
+            if rival.get("pid"):
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted", [rival["pid"]])
+                    if cursor.fetchone():
+                        return "waits"
+        raise AssertionError("the rival neither waits nor ends")
+
+    def run(self, lead_move, rival_move, together=False):
+        """``together``: the rival starts at once; its move waits for ``reached``."""
+        import importlib
+
+        module = importlib.import_module(self.target)
+        rival, answers = {"done": threading.Event()}, {}
+
+        def leads():
+            self.lead = threading.current_thread()
+            try:
+                answers["lead"] = lead_move()
+            finally:
+                self.reached.set()
+
+        def follows():
+            assert together or self.reached.wait(60)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                rival["pid"] = cursor.fetchone()[0]
+            try:
+                answers["rival"] = rival_move()
+            finally:
+                rival["done"].set()
+
+        real = getattr(module, self.name)
+        with patch.object(module, self.name, self._stop(real, rival, [])):
+            in_threads(leads, follows)
+        assert self.rival_was, f"{self.name} was not reached"
+        return answers["lead"], answers["rival"]
+
+
+def _claim_of_b():
+    return apply_ref_sync("chat", "message", "1", [], [f"file/{HASH}"])
+
+
+@pytest.mark.parametrize("own_claim", [False, True], ids=["unclaimed", "claimed by its uploader"])
+@pytest.mark.parametrize("first", ["closing", "claim"])
+def test_an_account_closes_while_somebody_claims_its_file(first, own_claim):
+    """The claim is refused or the file is there for it; never taken and lost."""
+    from stapel_cdn.erasure import erase, is_nameless
+
+    owner = user("a")
+    row = store(owner=owner, name="a-private.pdf")
+    if own_claim:
+        apply_ref_sync("shop", "item", "1", [], [f"file/{HASH}"], owner.pk)
+
+    def closing():
+        return erase("account", owner.pk)
+
+    if first == "closing":
+        at = "stapel_cdn.marks.holding" if own_claim else "stapel_cdn.storage_identity.unverified"
+        race = Race(at)
+        _, claimed = race.run(closing, _claim_of_b)
+    else:
+        race = Race("stapel_cdn.claims.ownerless")
+        claimed, _ = race.run(_claim_of_b, closing)
+    collection.collect_released()
+    left = File.objects.filter(pk=row.pk).first()
+    assert (claimed["added"] == 1) is (left is not None) is (claimed["errors"] == [])
+    if left is not None:
+        assert left.refs == ["chat/message/1"] and left.uploaded_by_id is None and is_nameless(left)
+        assert left.original.read() == b"bytes"
+    else:
+        assert not os.path.exists(row.original.path)
+    assert (left is None) is (first == "closing")
+    assert race.rival_was == "waits"
+
+
+def test_two_accounts_over_the_same_bytes_close_at_once():
+    """Both are marked before either lets go, and somebody's claim is on both
+    rows: exactly one stays for it, and it is nobody's."""
+    from stapel_cdn import gdpr
+    from stapel_cdn.erasure import erase, is_nameless
+
+    one, two = user("a"), user("b")
+    store(owner=one, name="a-private.pdf")
+    store(owner=two, name="b-private.pdf")
+    _claim_of_b()
+    race = Race("stapel_cdn.marks.holding")
+    both = threading.Barrier(2, timeout=60)
+    real = gdpr.CDNGDPRProvider.purge_unreferenced
+
+    def marked(self, *args):
+        both.wait()
+        if threading.current_thread() is not race.lead:
+            assert race.reached.wait(60)
+        return real(self, *args)
+
+    with patch.object(gdpr.CDNGDPRProvider, "purge_unreferenced", marked):
+        race.run(lambda: erase("account", one.pk), lambda: erase("account", two.pk), together=True)
+    collection.collect_released()
+    (left,) = File.objects.all()
+    assert left.uploaded_by_id is None and left.refs == ["chat/message/1"] and is_nameless(left)
+    assert left.original.read() == b"bytes"
+    assert os.listdir(os.path.dirname(left.original.path)) == [f"media-{left.pk}.pdf"]
+    assert race.rival_was == "waits"
+
+
+@pytest.mark.parametrize("name", ["cv.pdf", "late.pdf"], ids=["same name", "another name"])
+@pytest.mark.parametrize("at,call,rival_was", [
+    ("stapel_cdn.erasure._unlink", 1, "waits"),
+    # Between the two transactions of a deletion nothing is locked.
+    ("stapel_cdn.ownership.lock_sibling_group", 2, "done"),
+    ("stapel_cdn.claims.spread", 1, "waits"),
+], ids=["during the unlink", "before the second transaction", "upload first"])
+def test_an_upload_while_the_last_row_over_the_bytes_is_deleted(at, call, rival_was, name):
+    gone, late = released(owner=user("a")), user("late")
+    race = Race(at, call)
+    if at.endswith("spread"):
+        race.run(lambda: _upload(late, name).pk, collection.collect_released)
+    else:
+        race.run(collection.collect_released, lambda: _upload(late, name).pk)
+    (left,) = File.objects.all()
+    assert left.pk != gone.pk and left.uploaded_by == late
+    assert left.original.read() == b"bytes"
+    assert os.listdir(os.path.dirname(left.original.path)) == [name]
+    assert race.rival_was == rival_was

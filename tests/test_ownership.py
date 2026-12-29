@@ -241,7 +241,7 @@ class TestDedupScopeSetting:
 
     @override_settings(STAPEL_CDN={"ASSET_TYPES": ("avatar", "product"),
                                    "DEDUP_SCOPE": "global"})
-    def test_global_is_opt_in_and_reported(self, tenant_a, tenant_b):
+    def test_global_is_reported_and_gives_everybody_a_row(self, tenant_a, tenant_b):
         from stapel_cdn.checks import W006_DEDUP_SCOPE_GLOBAL, check_dedup_scope
 
         assert [w.id for w in check_dedup_scope()] == [W006_DEDUP_SCOPE_GLOBAL]
@@ -252,8 +252,9 @@ class TestDedupScopeSetting:
         second = client_for(tenant_b).post(
             url, {"file": upload_of(content)}, format="multipart"
         )
-        # The audited legacy behaviour, reachable only by asking for it.
-        assert second.status_code == status.HTTP_200_OK
+        assert second.status_code == status.HTTP_201_CREATED
+        assert Image.objects.filter(uploaded_by=tenant_a).count() == 1
+        assert Image.objects.filter(uploaded_by=tenant_b).count() == 1
 
 
 @pytest.mark.django_db

@@ -42,6 +42,11 @@ def _upload(name="pic.jpg", data=b"bytes-of-a-file"):
     return SimpleUploadedFile(name, data, content_type="application/octet-stream")
 
 
+def own(refs):
+    """These claims were made in the uploader's name."""
+    return {key: True for key in refs or ()} or None
+
+
 def _image(user=None, file_hash="a" * 64, refs=None, type="avatar", original=None):
     with patch("stapel_cdn.tasks.process_image_async"):
         return Image.objects.create(
@@ -54,6 +59,7 @@ def _image(user=None, file_hash="a" * 64, refs=None, type="avatar", original=Non
             uploaded_by=user,
             type=type,
             refs=refs or [],
+            declared_claims=own(refs),
             **({"original": original} if original else {}),
         )
 
@@ -66,6 +72,7 @@ def _video(user=None, file_hash="b" * 64, refs=None):
         original_size=200,
         uploaded_by=user,
         refs=refs or [],
+        declared_claims=own(refs),
     )
 
 
@@ -78,6 +85,7 @@ def _file(user=None, file_hash="c" * 64, refs=None):
         original_size=300,
         uploaded_by=user,
         refs=refs or [],
+        declared_claims=own(refs),
     )
 
 
@@ -89,6 +97,7 @@ def _audio(user=None, file_hash="d" * 64, refs=None, original=None):
         original_size=400,
         uploaded_by=user,
         refs=refs or [],
+        declared_claims=own(refs),
         **({"original": original} if original else {}),
     )
 
@@ -295,16 +304,14 @@ class TestEntitySubjects:
 
 
 class TestAccountSubject:
-    def test_erases_orphans_disowns_the_rest_and_sends_no_receipt_yet(self, user):
+    def test_erases_what_is_referenced_too(self, user):
         _image(user, refs=[])
-        referenced = _video(user, refs=["shop/product/1"])
+        _video(user, refs=["shop/product/1"])
 
-        emit = _request("account", user.id)
+        receipt = _receipt(_request("account", user.id))
 
-        assert Image.objects.count() == 0
-        referenced.refresh_from_db()
-        assert referenced.uploaded_by is None
-        emit.assert_not_called()  # the video is still there (tests/test_marks.py)
+        assert Image.objects.count() == 0 and Video.objects.count() == 0
+        assert receipt["counts"]["objects_removed"] == 2
 
     def test_audio_is_erased_too(self, user):
         """Audio was added after the provider's model loop was written, so an

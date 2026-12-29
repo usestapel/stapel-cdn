@@ -14,17 +14,19 @@ object into a URL for a caller asks :func:`may_receive_urls` first:
   :func:`viewer_from_context`;
 * the admin's original link (:func:`viewer_from_request`).
 
-The comm Functions (``cdn.describe`` / ``cdn.describe_many``) answer as
-:data:`SERVICE`: another service asks over the internal channel, and the
-consuming module owns the access decision for its own readers (a chat answers
-participants only).
+The comm Functions (``cdn.describe`` / ``cdn.describe_many``) decide by what
+the call names: ``viewer_id``, for whom the rules below hold, or
+``allow_private_urls``, by which the consuming module takes the decision for its
+own readers (a chat answers participants only). A call that names neither gets
+no such URL.
 
 Who passes, for a private or protected object:
 
-* a service caller (``request.is_service_request``, or the comm Function);
-* the object's owner — a principal holding a row for the same ref (identical
-  bytes uploaded by two principals are two rows over one blob, and each of
-  them owns the ref);
+* a service caller over HTTP (``request.is_service_request``), or a comm call
+  with ``allow_private_urls``;
+* the uploader of this row. Identical bytes uploaded by two principals are two
+  rows over one blob; each is answered from the row that is its own, and
+  neither is handed anything of the other's;
 * staff, only when ``STAPEL_CDN["PRIVATE_URL_AUDIENCE"]`` is
   ``"owner_and_staff"``;
 * anyone the endpoint's guard admits, only when it is ``"any"`` — the
@@ -71,7 +73,7 @@ class Viewer:
     service: bool = False
 
 
-#: A service-to-service caller (the comm Functions).
+#: A service-to-service caller that decides for its own readers.
 SERVICE = Viewer(service=True)
 #: Nobody in particular: gets public URLs only.
 NOBODY = Viewer()
@@ -132,11 +134,32 @@ def _user_pk(user):
     return owner_id(user)
 
 
-def may_receive_urls(obj, viewer: Viewer, *, holds: bool | None = None) -> bool:
+def viewer_key(viewer: Viewer):
+    """The account id whose own rows answer ``viewer``, or None."""
+    return _user_pk(viewer.user)
+
+
+def viewer_named(viewer_id) -> Viewer:
+    """The viewer a comm call names by id; :data:`NOBODY` for an unknown one."""
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ValidationError
+
+    if viewer_id is None or viewer_id == "":
+        return NOBODY
+    model = get_user_model()
+    try:
+        user = model._base_manager.filter(pk=viewer_id).first()
+    except (ValidationError, TypeError, ValueError):
+        return NOBODY
+    return NOBODY if user is None else Viewer(user=user)
+
+
+def may_receive_urls(obj, viewer: Viewer) -> bool:
     """Whether ``viewer`` may be handed a URL to ``obj``'s restricted bytes.
 
-    ``holds`` short-cuts the ownership lookup when the caller already batched
-    it (:func:`held_refs`); ``None`` asks the database for this one object.
+    Asked of this row: holding another row over the same bytes is no answer.
+    The caller resolves a ref to the viewer's own row first
+    (``services._batch_resolve_media`` with ``prefer``).
     """
     if not is_restricted(obj):
         return True
@@ -145,19 +168,12 @@ def may_receive_urls(obj, viewer: Viewer, *, holds: bool | None = None) -> bool:
     mode = audience()
     if mode == AUDIENCE_ANY:
         return True
-    user = viewer.user
-    pk = _user_pk(user)
+    pk = _user_pk(viewer.user)
     if pk is None:
         return False
-    if mode == AUDIENCE_OWNER_AND_STAFF and bool(getattr(user, "is_staff", False)):
+    if mode == AUDIENCE_OWNER_AND_STAFF and bool(getattr(viewer.user, "is_staff", False)):
         return True
-    if getattr(obj, "uploaded_by_id", None) == pk:
-        return True
-    if holds is None:
-        from .metadata import media_ref
-
-        holds = media_ref(obj) in held_refs([media_ref(obj)], user)
-    return bool(holds)
+    return getattr(obj, "uploaded_by_id", None) == pk
 
 
 def held_refs(refs: Iterable[str], user) -> set[str]:
@@ -241,18 +257,23 @@ def withhold(snapshot: dict, obj) -> dict:
         for key in _SNAPSHOT_URL_KEYS:
             if key in out:
                 out[key] = None
-    out["meta_reason"] = REASON_NOT_AUTHORIZED
+    return refused(out)
+
+
+def refused(snapshot: dict) -> dict:
+    """``snapshot`` saying that something the caller asked for is not in it."""
+    out = {**snapshot, "meta_reason": REASON_NOT_AUTHORIZED}
     if out.get("meta_status") == "ok":
         out["meta_status"] = "partial"
     return out
 
 
-def snapshot_for(obj, viewer: Viewer, *, holds: bool | None = None, clean: bool = False) -> dict:
+def snapshot_for(obj, viewer: Viewer) -> dict:
     """The render-metadata snapshot of ``obj`` as ``viewer`` may see it."""
     from .metadata import build_render_metadata
 
-    snapshot = build_render_metadata(obj, clean=clean and viewer.service)
-    if may_receive_urls(obj, viewer, holds=holds):
+    snapshot = build_render_metadata(obj)
+    if may_receive_urls(obj, viewer):
         return snapshot
     return withhold(snapshot, obj)
 
@@ -283,9 +304,12 @@ __all__ = [
     "may_receive_urls",
     "original_url_for",
     "owners_by_ref",
+    "refused",
     "snapshot_for",
     "viewer_from_context",
     "viewer_from_request",
+    "viewer_key",
+    "viewer_named",
     "visibility",
     "withhold",
 ]

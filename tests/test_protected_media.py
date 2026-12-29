@@ -129,7 +129,8 @@ class TestUploadAndPublicSnapshot:
 class TestInternalReaders:
     def test_clean_describe_signs_clean_copies_that_serve(self, uploaded):
         snapshot = call(
-            "cdn.describe", {"ref": f"product/{uploaded.file_hash}", "clean": True}
+            "cdn.describe",
+            {"ref": f"product/{uploaded.file_hash}", "clean": True, "allow_private_urls": True},
         )
         marked = [v for v in snapshot["variants"] if v.get("watermarked")]
         assert marked and all(v["clean_url"].startswith("/cdn/api/v1/media/signed/")

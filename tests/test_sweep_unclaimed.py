@@ -29,7 +29,13 @@ def _upload(name="pic.jpg", data=b"bytes-of-a-file"):
     return SimpleUploadedFile(name, data, content_type="application/octet-stream")
 
 
-def _image(file_hash="a" * 64, refs=None, type="avatar", original=None):
+def _owner():
+    from stapel_cdn.tests.test_collection import user
+
+    return user()
+
+
+def _image(file_hash="a" * 64, refs=None, type="avatar", original=None, uploaded_by=None):
     with patch("stapel_cdn.tasks.process_image_async"):
         return Image.objects.create(
             file_hash=file_hash,
@@ -40,6 +46,7 @@ def _image(file_hash="a" * 64, refs=None, type="avatar", original=None):
             original_size=100,
             type=type,
             refs=refs or [],
+            uploaded_by=uploaded_by,
             **({"original": original} if original else {}),
         )
 
@@ -104,14 +111,14 @@ class TestUnreferencedSinceStamp:
         """The mandated draft scenario at lib level: ref added then removed
         via apply_ref_sync — the clock restarts at the detach, so an old
         upload that was briefly claimed gets the full TTL again."""
-        image = _image()
+        image = _image(uploaded_by=_owner())
         ref = f"avatar/{image.file_hash}"
         # Pretend the upload (and its first stamp) happened long ago.
         Image.objects.filter(pk=image.pk).update(
             created_at=timezone.now() - timedelta(hours=TTL_HOURS * 10),
             unreferenced_since=timezone.now() - timedelta(hours=TTL_HOURS * 10),
         )
-        apply_ref_sync("shop", "product", "1", [], [ref])
+        apply_ref_sync("shop", "product", "1", [], [ref], _owner().pk)
         apply_ref_sync("shop", "product", "1", [ref], [])
         image.refresh_from_db()
         assert image.refs == []
@@ -172,13 +179,13 @@ class TestSweepUnclaimed:
         """The mandated two-claims scenario: with one of two refs gone the
         object survives any sweep; with both gone it is reaped only after
         TTL counted from the second detach — NOT from created_at."""
-        image = _image()
+        image = _image(uploaded_by=_owner())
         ref = f"avatar/{image.file_hash}"
         Image.objects.filter(pk=image.pk).update(
             created_at=timezone.now() - timedelta(hours=TTL_HOURS * 10)
         )
-        apply_ref_sync("shop", "product", "1", [], [ref])
-        apply_ref_sync("chat", "message", "2", [], [ref])
+        apply_ref_sync("shop", "product", "1", [], [ref], _owner().pk)
+        apply_ref_sync("chat", "message", "2", [], [ref], _owner().pk)
 
         apply_ref_sync("shop", "product", "1", [ref], [])
         sweep_unclaimed()
@@ -197,9 +204,9 @@ class TestSweepUnclaimed:
     def test_draft_upload_claimed_then_detached_is_reaped_after_ttl(self):
         """Draft flow end to end: upload, attach to a draft, discard the
         draft — the object is kept for a fresh TTL, then reaped."""
-        image = _image(original=_upload())
+        image = _image(original=_upload(), uploaded_by=_owner())
         ref = f"avatar/{image.file_hash}"
-        apply_ref_sync("shop", "draft", "9", [], [ref])
+        apply_ref_sync("shop", "draft", "9", [], [ref], _owner().pk)
         apply_ref_sync("shop", "draft", "9", [ref], [])
 
         sweep_unclaimed()
@@ -228,7 +235,7 @@ class TestSweepUnclaimed:
                 original_height=10,
                 original_size=100,
                 type="avatar",
-                refs=["shop/product/1"],
+                refs=["shop/product/1"], declared_claims={"shop/product/1": True},
                 uploaded_by=holder,
                 original=_upload(data=data),
             )

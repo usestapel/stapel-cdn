@@ -66,14 +66,14 @@ def test_claimed_media_survives_the_unclaimed_sweep():
 
 
 @pytest.mark.django_db
-def test_a_detach_restamps_the_row():
+def test_a_detach_that_named_nobody_starts_no_clock():
     image = _image()
     sync_cdn_refs("listings", "listing", 42, [], [f"product/{HASH}"])
     sync_cdn_refs("listings", "listing", 42, [f"product/{HASH}"], [])
 
     image.refresh_from_db()
     assert image.refs == []
-    assert image.unreferenced_since is not None
+    assert image.unreferenced_since is None and image.released_at is None
 
 
 @pytest.mark.django_db

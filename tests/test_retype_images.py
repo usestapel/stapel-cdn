@@ -123,6 +123,7 @@ def test_a_copy_keeps_the_source_metadata_of_its_upload():
 def test_an_existing_target_row_absorbs_the_refs():
     owner = _user("seller-d")
     source = _row(owner, "gray", [f"{LISTING}/9"])
+    Image.objects.filter(pk=source.pk).update(declared_claims={f"{LISTING}/9": True})
     target = _row(owner, "gray", [], image_type="product")
 
     _run("--from", "avatar", "--to", "product", "--claimed-by", LISTING)
@@ -131,7 +132,8 @@ def test_an_existing_target_row_absorbs_the_refs():
     target.refresh_from_db()
     assert target.refs == [f"{LISTING}/9"]
     assert target.unreferenced_since is None
-    assert source.refs == []
+    assert target.declared_claims == {f"{LISTING}/9": True}
+    assert source.refs == [] and source.declared_claims is None
     assert source.unreferenced_since is not None
 
 

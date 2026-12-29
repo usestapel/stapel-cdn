@@ -21,6 +21,10 @@ upload stamp then looks like a release, and a file nothing ever claimed would
 be deleted. ``--apply`` therefore needs ``--created-at-is-upload-time``, by which
 the operator states that there are no such rows.
 
+Nor does that clock say **whose** claim was released: before 0.37.0 no claim declared
+an owner. ``--apply`` deletes such a file whoever released it, which the scheduled jobs
+do not do. Without a need to free that space, leave it out.
+
 ``RELEASED_TTL_HOURS`` applies here too. Everything else without a reference is counted as ``undecided`` and
 never deleted: nothing shows that it was ever claimed, and content older than
 claims looks the same.
@@ -121,9 +125,12 @@ class Command(BaseCommand):
         except collection.ClaimsStartUnknown as exc:
             raise CommandError(f"{exc}: --claims-since") from exc
         dry = not options["apply"]
-        report = collection.collect_released_before_upgrade(
-            since=since, dry_run=dry, **bounds_of(options)
-        )
+        try:
+            report = collection.collect_released_before_upgrade(
+                since=since, dry_run=dry, **bounds_of(options)
+            )
+        except collection.InvalidTTL as exc:
+            raise CommandError(str(exc)) from exc
         _released, undecided = collection.find_released_before_upgrade(since=since)
         rowless = self._rowless(options)
         rowless["removed"] = report["objects_removed"] + rowless.pop("directories_removed", 0)

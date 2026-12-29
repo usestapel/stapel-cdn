@@ -91,16 +91,10 @@ def _png(width: int, height: int = 1) -> bytes:
 
 
 def unclaimed_ttl() -> timedelta:
-    """The TTL ``services.sweep_unclaimed`` applies (same fallback rules)."""
-    from .conf import DEFAULTS, cdn_settings
+    """The TTL ``services.sweep_unclaimed`` applies."""
+    from .collection import ttl_hours
 
-    try:
-        hours = float(cdn_settings.UNCLAIMED_TTL_HOURS)
-        if hours <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        hours = float(DEFAULTS["UNCLAIMED_TTL_HOURS"])
-    return timedelta(hours=hours)
+    return timedelta(hours=ttl_hours("UNCLAIMED_TTL_HOURS"))
 
 
 def claim_models(*, root=None) -> list:
@@ -280,7 +274,11 @@ class SweepSurvival:
         self._record(holders)
 
     def assert_reaped(self, ref: str) -> None:
-        """After the release, the sweep reaps the ref: row and bytes."""
+        """After the release, the sweep reaps the ref: row and bytes.
+
+        Only the uploader's own claim makes a file collectable. Where the
+        module's claim declared no owner, or another one, the release must have
+        reached the CDN and the sweep must leave the file."""
         self.flush_commit_hooks()
         row = self.resolve(ref)
         if row is None:
@@ -288,8 +286,17 @@ class SweepSurvival:
         self._remember(row)
         name = row.original.name
         storage = row.original.storage
+        ours = row.refs or (row.released_at and row.released_at == row.owner_released_at)
+        kept = not ours and row.unreferenced_since is None
         self.sweep()
         after = self.resolve(ref)
+        if kept:
+            if after is None or not self._blob_exists(after):
+                raise AssertionError(
+                    f"{ref}: reaped although the claim that was released did not "
+                    "declare its uploader as the owner"
+                )
+            return
         if after is not None:
             raise AssertionError(
                 f"{ref}: still present after the sweep (refs={after.refs}) — "

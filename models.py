@@ -387,6 +387,25 @@ class Image(models.Model):
         editable=False,
         help_text="When it was joined with bytes nothing ever claimed; not collected since",
     )
+    # What the holders said about their claims, ``{ref key: bool}``: whether the
+    # owner a claim declared is this row's uploader. A key that is missing
+    # declared nobody. No ids: the row must not name a user its
+    # ``uploaded_by`` no longer does.
+    declared_claims = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Claims that declared an owner: whether it is the uploader of this row",
+    )
+    # The same moment as ``released_at`` when the last claim released was the
+    # uploader's own (``collection.release``). Both scheduled jobs delete a
+    # released object only while the two are equal.
+    owner_released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the uploader's own claim was the last to be released; null = not so",
+    )
 
     class Meta:
         db_table = "cdn_image"
@@ -846,6 +865,25 @@ class Video(models.Model):
         editable=False,
         help_text="When it was joined with bytes nothing ever claimed; not collected since",
     )
+    # What the holders said about their claims, ``{ref key: bool}``: whether the
+    # owner a claim declared is this row's uploader. A key that is missing
+    # declared nobody. No ids: the row must not name a user its
+    # ``uploaded_by`` no longer does.
+    declared_claims = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Claims that declared an owner: whether it is the uploader of this row",
+    )
+    # The same moment as ``released_at`` when the last claim released was the
+    # uploader's own (``collection.release``). Both scheduled jobs delete a
+    # released object only while the two are equal.
+    owner_released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the uploader's own claim was the last to be released; null = not so",
+    )
 
     class Meta:
         db_table = "cdn_video"
@@ -1055,6 +1093,25 @@ class File(models.Model):
         blank=True,
         editable=False,
         help_text="When it was joined with bytes nothing ever claimed; not collected since",
+    )
+    # What the holders said about their claims, ``{ref key: bool}``: whether the
+    # owner a claim declared is this row's uploader. A key that is missing
+    # declared nobody. No ids: the row must not name a user its
+    # ``uploaded_by`` no longer does.
+    declared_claims = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Claims that declared an owner: whether it is the uploader of this row",
+    )
+    # The same moment as ``released_at`` when the last claim released was the
+    # uploader's own (``collection.release``). Both scheduled jobs delete a
+    # released object only while the two are equal.
+    owner_released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the uploader's own claim was the last to be released; null = not so",
     )
 
     class Meta:
@@ -1294,6 +1351,25 @@ class Audio(models.Model):
         blank=True,
         editable=False,
         help_text="When it was joined with bytes nothing ever claimed; not collected since",
+    )
+    # What the holders said about their claims, ``{ref key: bool}``: whether the
+    # owner a claim declared is this row's uploader. A key that is missing
+    # declared nobody. No ids: the row must not name a user its
+    # ``uploaded_by`` no longer does.
+    declared_claims = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Claims that declared an owner: whether it is the uploader of this row",
+    )
+    # The same moment as ``released_at`` when the last claim released was the
+    # uploader's own (``collection.release``). Both scheduled jobs delete a
+    # released object only while the two are equal.
+    owner_released_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the uploader's own claim was the last to be released; null = not so",
     )
 
     class Meta:

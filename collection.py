@@ -3,11 +3,18 @@
 "Nothing references this row" has two meanings, and only one is safe to act on
 in a deployment that existed before claims did:
 
-* **released** (``released_at`` set): something held the object and let go. This
-  module deletes it once ``RELEASED_TTL_HOURS`` have passed since;
-* **never claimed** (``released_at`` NULL): an abandoned upload, or content in
-  use by a holder that never sent a claim. Never touched here;
-  ``services.sweep_unclaimed`` deletes these for hosts that opted in.
+* **released by its uploader** (``owner_released_at`` equal to ``released_at``):
+  the last claim released was the uploader's own (``claims``: a proven one).
+  This module deletes it once ``RELEASED_TTL_HOURS`` have passed;
+* **never claimed** (``released_at`` NULL, the clock not restarted since the
+  upload): an abandoned upload, or content in use by a holder that never sent a
+  claim. Never touched here; ``services.sweep_unclaimed`` deletes these for
+  hosts that opted in.
+
+Everything else is kept by both jobs: a row whose last claim was ownerless
+starts no clock when that claim goes (:func:`release`), and a claim that is
+there holds it, whichever row over the same bytes it was recorded on. Only the
+erasure of its uploader deletes it. ``claim_audit`` counts what is kept.
 
 ``released_at`` exists since 0.36. :func:`find_released_before_upgrade` finds
 what was released earlier, from the clock 0.35 kept, for an operator to review
@@ -28,6 +35,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -51,40 +59,101 @@ class Report:
     deferred: int = 0
     remaining: int = 0
     stopped: str = ""
+    #: ``COLLECT_RELEASED``: False when only erasures were worked on.
+    collecting: bool = True
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
+#: The longest accepted grace period, in hours (1000 years): what date arithmetic
+#: bears. ``876000`` (100 years) is what hosts set to keep everything.
+MAX_TTL_HOURS = 8_784_000
+
+#: The settings :func:`ttl_hours` reads.
+TTL_KEYS = ("RELEASED_TTL_HOURS", "UNCLAIMED_TTL_HOURS")
+
+
+class InvalidTTL(ImproperlyConfigured):
+    """A grace period that means nothing. Nothing is deleted by age under it."""
+
+
 def ttl_hours(key: str) -> float:
-    """A positive number of hours from settings, else the shipped default."""
-    from .conf import DEFAULTS, cdn_settings
+    """The grace period ``STAPEL_CDN[key]`` in hours; :class:`InvalidTTL` for a
+    value that is not one (``checks.E028`` reports it at start)."""
+    from .conf import cdn_settings
 
     raw = getattr(cdn_settings, key)
     try:
+        if isinstance(raw, bool):
+            raise ValueError
         hours = float(raw)
-        if not 0 < hours < float("inf"):
+        if not 0 < hours <= MAX_TTL_HOURS:  # NaN fails it too
             raise ValueError
         return hours
-    except (TypeError, ValueError):
-        logger.warning(
-            "STAPEL_CDN[%r] is %r, not a positive number of hours; using the shipped "
-            "default %s", key, raw, DEFAULTS[key],
-        )
-        return float(DEFAULTS[key])
+    except (TypeError, ValueError, OverflowError):
+        raise InvalidTTL(
+            f"STAPEL_CDN[{key!r}] is {raw!r}; it has to be a number of hours above 0 and "
+            f"at most {MAX_TTL_HOURS}. Nothing is deleted by age until it is."
+        ) from None
+
+
+_ON = frozenset({"1", "true", "yes", "on"})
+_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def collector_switch() -> bool | None:
+    """``STAPEL_CDN["COLLECT_RELEASED"]``; None for a value that says neither
+    yes nor no: nothing is collected, and ``checks.E028`` reports it."""
+    from .conf import cdn_settings
+
+    raw = cdn_settings.COLLECT_RELEASED
+    if isinstance(raw, bool):
+        return raw
+    word = str(raw).strip().lower()
+    return True if word in _ON else False if word in _OFF else None
+
+
+def released_by_owner_q() -> Q:
+    """The last claim to go was the uploader's own.
+
+    Equality, not a flag: a process of the previous release restamps
+    ``released_at`` on every release and does not know the other column.
+    """
+    return Q(released_at__isnull=False, released_at=F("owner_released_at"))
+
+
+def released_by_others_q() -> Q:
+    """Stamped as released, and nothing shows that its uploader released it."""
+    return Q(refs=[], released_at__isnull=False, deleting_since__isnull=True) & (
+        Q(owner_released_at__isnull=True)
+        | Q(released_at__lt=F("owner_released_at"))
+        | Q(released_at__gt=F("owner_released_at"))
+    )
+
+
+def unclaimed_q(now=None) -> Q:
+    """What ``services.sweep_unclaimed`` deletes: past ``UNCLAIMED_TTL_HOURS``,
+    and never claimed or released by its uploader. The latter not while
+    ``COLLECT_RELEASED`` is off."""
+    cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("UNCLAIMED_TTL_HOURS"))
+    # As in looks_never_claimed.
+    whose = Q(released_at__isnull=True, unreferenced_since__lte=F("created_at") + UPLOAD_SKEW)
+    if collector_switch():
+        whose |= released_by_owner_q()
+    return whose & Q(refs=[], unreferenced_since__lt=cutoff, uncollectable_since__isnull=True)
 
 
 def released_q(now=None) -> Q:
-    """Released, unreferenced, and past ``RELEASED_TTL_HOURS``.
+    """Released by its uploader, unreferenced, and past ``RELEASED_TTL_HOURS``.
 
     The age is read from ``unreferenced_since``: 0.35 restamps it on every
     release but does not know ``released_at``, so during a rolling deploy it is
     the later, true moment.
     """
     cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("RELEASED_TTL_HOURS"))
-    return Q(
-        refs=[], released_at__isnull=False, uncollectable_since__isnull=True,
-        unreferenced_since__lt=cutoff,
+    return released_by_owner_q() & Q(
+        refs=[], uncollectable_since__isnull=True, unreferenced_since__lt=cutoff
     )
 
 
@@ -94,24 +163,44 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
     ``limit`` counts deletions; rows that fail (a file that cannot be unlinked)
     are reported and passed over, so they cannot hold up the queue.
     ``time_budget`` (seconds) starts no new row after it. What is left is the
-    next run's. Idempotent; safe next to a second run. It also receipts the
-    erasures that wait although nothing of their subject is left.
-    """
-    from .marks import marked_rows, settle_complete
+    next run's. Idempotent; safe next to a second run. It also finishes the
+    account erasures that were left open, and receipts them.
 
-    eligible = released_q(now)
-    report = _run(
-        # Interrupted deletions, then what an erasure left unreferenced: no grace.
-        [(lambda model: model.objects.filter(deleting_since__isnull=False), Q(refs=[])),
-         (lambda model: marked_rows(model).filter(refs=[], deleting_since__isnull=True), Q(refs=[])),
-         (lambda model: model.objects.filter(eligible, deleting_since__isnull=True)
-          .exclude(pk__in=marked_rows(model).values("pk")), eligible)],
-        dry_run=dry_run, limit=limit, time_budget=time_budget,
-    )
+    With ``COLLECT_RELEASED`` off only the erasures are worked on. With an
+    unusable ``RELEASED_TTL_HOURS`` as well, and then :class:`InvalidTTL` is raised.
+    """
+    from .marks import finish_open_accounts, marked_rows, settle_complete
+
+    detached = finish_open_accounts(dry_run=dry_run)
+    # Interrupted deletions, then what an erasure left unreferenced: no grace,
+    # and neither the switch nor the TTL stops them.
+    passes = [
+        (lambda model: model.objects.filter(deleting_since__isnull=False), Q(refs=[])),
+        (lambda model: marked_rows(model).filter(refs=[], deleting_since__isnull=True), Q(refs=[])),
+    ]
+    unusable = None
+    switched_on = bool(collector_switch())
+    if switched_on:
+        try:
+            eligible = released_q(now)
+        except InvalidTTL as exc:
+            unusable = exc
+        else:
+            passes.append((
+                lambda model: model.objects.filter(eligible, deleting_since__isnull=True)
+                .exclude(pk__in=marked_rows(model).values("pk")), eligible,
+            ))
+    report = _run(passes, dry_run=dry_run, limit=limit, time_budget=time_budget)
+    report.collecting = switched_on
+    if dry_run:  # still referenced: the passes above do not see them yet
+        report.candidates += detached
+        report.remaining += detached
     if report.candidates:
         logger.info("cdn: collect_released %s", report.as_dict())
     if not dry_run:
         settle_complete()
+    if unusable:
+        raise unusable
     return report.as_dict()
 
 
@@ -178,17 +267,48 @@ def keep(row, since=None) -> None:
     may still use the bytes. Only an erasure deletes it.
     """
     row.uncollectable_since = row.uncollectable_since or since or timezone.now()
-    row.unreferenced_since = row.released_at = None
+    hold(row)
 
 
-def release(row) -> None:
-    """The stamps of a row whose last reference went (the caller saves them)."""
-    now = None if row.uncollectable_since else timezone.now()
-    row.unreferenced_since = row.released_at = now
+def hold(row) -> None:
+    """No clock runs on ``row`` (the caller saves :data:`STAMPS`)."""
+    row.unreferenced_since = row.released_at = row.owner_released_at = None
 
 
-#: What :func:`keep` and :func:`release` write.
-STAMPS = ("unreferenced_since", "released_at", "uncollectable_since")
+def release(row, *, by_owner: bool) -> None:
+    """The stamps of a row whose last reference went (the caller saves them).
+
+    ``by_owner``: the claim that went had declared an owner, and that is the
+    uploader of ``row``. Any other release starts no clock, so neither job
+    deletes the row because of it.
+    """
+    now = timezone.now() if by_owner and not row.uncollectable_since else None
+    row.unreferenced_since = row.released_at = row.owner_released_at = now
+
+
+#: What :func:`keep`, :func:`hold` and :func:`release` write.
+STAMPS = ("unreferenced_since", "released_at", "owner_released_at", "uncollectable_since")
+
+
+def kept_q() -> Q:
+    """Unreferenced, and taken by neither job at any age: nothing shows that its
+    uploader let go of it, nor that it was never claimed."""
+    return Q(refs=[], deleting_since__isnull=True) & (
+        Q(uncollectable_since__isnull=False)
+        | Q(unreferenced_since__isnull=True)
+        | Q(released_at__isnull=True, unreferenced_since__gt=F("created_at") + UPLOAD_SKEW)
+        | released_by_others_q()
+    )
+
+
+def held_by_another_row(row) -> bool:
+    """Whether an ownerless claim on another row over the same bytes holds the
+    unlocked ``row``: what a dry run asks and ``erasure._destroy`` finds out."""
+    from .claims import ownerless
+    from .marks import is_marked
+    from .ownership import siblings_of
+
+    return bool(ownerless(siblings_of(row))) and not is_marked(row)
 
 
 def released_before_upgrade_q(since, now=None) -> Q:
@@ -261,6 +381,8 @@ def _run(passes, *, dry_run, limit, time_budget) -> Report:
                 report.stopped = spent()
                 if report.stopped:
                     break
+                if dry_run and held_by_another_row(row):
+                    continue
                 report.candidates += 1
                 if dry_run:
                     continue
@@ -295,13 +417,22 @@ def _in_batches(rows):
 
 __all__ = [
     "ClaimsStartUnknown",
+    "InvalidTTL",
+    "MAX_TTL_HOURS",
+    "collector_switch",
+    "hold",
+    "released_by_others_q",
+    "released_by_owner_q",
+    "unclaimed_q",
     "Report",
     "claims_recorded_since",
     "deletes_deferred",
     "collect_released",
     "collect_released_before_upgrade",
     "find_released_before_upgrade",
+    "held_by_another_row",
     "keep",
+    "kept_q",
     "looks_never_claimed",
     "release",
     "released_q",

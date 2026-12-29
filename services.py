@@ -809,11 +809,10 @@ class DescribeBatchTooLarge(ValueError):
 def describe_refs(refs, viewer=None) -> dict:
     """``{"items": {ref: snapshot}, "missing": [ref, ...]}`` for a page of refs.
 
-    THE batch describe body — the comm Function ``cdn.describe_many`` and the
-    ``POST /cdn/api/v1/describe/`` endpoint are both thin wrappers over this,
-    so a browser and a service caller get the same snapshots, the same
-    deduplication and the same ceiling rather than two implementations that
-    drift.
+    THE batch describe body of the ``POST /cdn/api/v1/describe/`` endpoint. The
+    comm Function ``cdn.describe_many`` resolves, collapses duplicates and is
+    capped the same way (:func:`resolve_for_describe`), and decides about URLs
+    by what its caller named (``functions``).
 
     Duplicates collapse before the ceiling is applied, so asking for the same
     attachment twice costs one slot. A ref that does not resolve — deleted,
@@ -824,31 +823,29 @@ def describe_refs(refs, viewer=None) -> dict:
     inline a preview, so batch size IS response size.
 
     ``viewer`` (:class:`stapel_cdn.access.Viewer`) is who the snapshots are
-    for; ``None`` is a service caller (the comm Function). For any other
-    viewer a private or protected object it does not own comes back without
-    URLs and with ``meta_reason: "not_authorized"`` (:mod:`stapel_cdn.access`)
-    — never a refusal of the batch, so the public items still describe.
+    for; ``None`` is nobody in particular. A viewer that uploaded these bytes
+    is answered from its own row. A private or protected object of somebody
+    else comes back without URLs and with ``meta_reason: "not_authorized"``
+    (:mod:`stapel_cdn.access`) — never a refusal of the batch, so the public
+    items still describe.
     """
-    from .access import SERVICE, held_refs, is_restricted, snapshot_for
+    from .access import NOBODY, snapshot_for, viewer_key
 
-    viewer = SERVICE if viewer is None else viewer
+    viewer = NOBODY if viewer is None else viewer
+    resolved, missing = resolve_for_describe(refs, prefer=viewer_key(viewer))
+    return {
+        "items": {ref: snapshot_for(obj, viewer) for ref, obj in resolved.items()},
+        "missing": missing,
+    }
+
+
+def resolve_for_describe(refs, *, prefer=None) -> tuple[dict, list]:
+    """``({ref: row}, [refs without one])`` for one describe batch."""
     deduped = list(dict.fromkeys(refs or []))
     if len(deduped) > DESCRIBE_MANY_LIMIT:
         raise DescribeBatchTooLarge(len(deduped), DESCRIBE_MANY_LIMIT)
-    resolved = _batch_resolve_media(deduped)
-    held = None
-    if not viewer.service:
-        restricted = [ref for ref, obj in resolved.items() if is_restricted(obj)]
-        held = held_refs(restricted, viewer.user) if restricted else set()
-    return {
-        "items": {
-            ref: snapshot_for(
-                obj, viewer, holds=None if held is None else ref in held
-            )
-            for ref, obj in resolved.items()
-        },
-        "missing": [ref for ref in deduped if ref not in resolved],
-    }
+    resolved = _batch_resolve_media(deduped, prefer=prefer)
+    return resolved, [ref for ref in deduped if ref not in resolved]
 
 
 def _usable(row) -> bool:
@@ -858,7 +855,7 @@ def _usable(row) -> bool:
     return row.deleting_since is None
 
 
-def _batch_resolve_media(ref_strings, for_update=False):
+def _batch_resolve_media(ref_strings, for_update=False, prefer=None):
     """
     Batch-resolve ref strings to Image/Video/File/Audio instances.
 
@@ -867,102 +864,61 @@ def _batch_resolve_media(ref_strings, for_update=False):
       - video/<hash>                                 → Video
       - file/<hash>                                  → File
       - audio/<hash>                                 → Audio
+
+    A ref names bytes, and every uploader of them has a row. ``prefer`` (an
+    account id, or several in order) picks that account's own; without one, or
+    where it has none, the oldest answers.
     """
+    from .claims import owned_by, principal_key
+
+    wanted = prefer if isinstance(prefer, (list, tuple)) else (prefer,)
+    owners = [key for key in map(principal_key, wanted) if key is not None]
+    result = {}
+    for ref, rows in _rows_by_ref(ref_strings, for_update=for_update).items():
+        rows = [row for row in rows if _usable(row)]
+        if rows:
+            own = (row for owner in owners for row in rows if owned_by(row, owner))
+            result[ref] = next(own, rows[0])
+    return result
+
+
+def _rows_by_ref(ref_strings, *, for_update=False) -> dict:
+    """``{ref: every row over its bytes, oldest first}``, one query per model.
+    Rows whose deletion has started are among them (:func:`_usable`)."""
     from django.db.models import Q
     from .models import Audio, File, Image, Video
 
     image_prefixes = image_ref_prefixes()
-    image_lookups = {}
-    video_lookups = {}
-    file_lookups = {}
-    audio_lookups = {}
-
+    plain = {"video": Video, "file": File, "audio": Audio}
+    lookups = {Image: {}, Video: {}, File: {}, Audio: {}}
     for ref_str in ref_strings:
         parts = ref_str.split("/")
         if len(parts) != 2:
             continue
         prefix, file_hash = parts
         if prefix in image_prefixes:
-            image_lookups[(prefix, file_hash)] = ref_str
-        elif prefix == "video":
-            video_lookups[file_hash] = ref_str
-        elif prefix == "file":
-            file_lookups[file_hash] = ref_str
-        elif prefix == "audio":
-            audio_lookups[file_hash] = ref_str
+            lookups[Image][(prefix, file_hash)] = ref_str
+        elif prefix in plain:
+            lookups[plain[prefix]][file_hash] = ref_str
 
-    result = {}
-
-    if image_lookups:
-        q = Q()
-        for img_type, file_hash in image_lookups:
-            q |= Q(type=img_type, file_hash=file_hash)
-        qs = Image.objects.filter(q).order_by("created_at", "pk")
+    found = {}
+    for model, wanted in lookups.items():
+        if not wanted:
+            continue
+        if model is Image:
+            q = Q()
+            for img_type, file_hash in wanted:
+                q |= Q(type=img_type, file_hash=file_hash)
+        else:
+            q = Q(file_hash__in=list(wanted))
+        qs = model.objects.filter(q).order_by("created_at", "pk")
         if for_update:
             qs = qs.select_for_update()
-        for obj in filter(_usable, qs):
-            key = (obj.type, obj.file_hash)
-            if key in image_lookups and image_lookups[key] not in result:
-                result[image_lookups[key]] = obj
-
-    if video_lookups:
-        qs = Video.objects.filter(file_hash__in=video_lookups.keys()).order_by(
-            "created_at", "pk"
-        )
-        if for_update:
-            qs = qs.select_for_update()
-        for obj in filter(_usable, qs):
-            if obj.file_hash in video_lookups and video_lookups[obj.file_hash] not in result:
-                result[video_lookups[obj.file_hash]] = obj
-
-    if file_lookups:
-        qs = File.objects.filter(file_hash__in=file_lookups.keys()).order_by(
-            "created_at", "pk"
-        )
-        if for_update:
-            qs = qs.select_for_update()
-        for obj in filter(_usable, qs):
-            if obj.file_hash in file_lookups and file_lookups[obj.file_hash] not in result:
-                result[file_lookups[obj.file_hash]] = obj
-
-    if audio_lookups:
-        qs = Audio.objects.filter(file_hash__in=audio_lookups.keys()).order_by(
-            "created_at", "pk"
-        )
-        if for_update:
-            qs = qs.select_for_update()
-        for obj in filter(_usable, qs):
-            if obj.file_hash in audio_lookups and audio_lookups[obj.file_hash] not in result:
-                result[audio_lookups[obj.file_hash]] = obj
-
-    return result
-
-
-def _row_for_claim(obj, ref_key: str):
-    """The row over ``obj``'s bytes that a new claim is recorded on, when
-    ``obj``, the oldest, is marked by an erasure: the one that already has it,
-    else the oldest without a mark, else ``obj``."""
-    from .marks import is_marked
-    from .ownership import lock_sibling_group
-
-    rows = lock_sibling_group(type(obj), obj.file_hash, getattr(obj, "type", None))
-    rows.sort(key=lambda r: (r.created_at, r.pk))
-    for row in rows:
-        if ref_key in (row.refs or []):
-            return row
-    return next((
-        r for r in rows
-        if r.pk != obj.pk and _usable(r) and not is_marked(r)
-    ), obj)
-
-
-def _siblings_holding(obj, ref_key: str) -> list:
-    """The other rows over ``obj``'s bytes that record ``ref_key``. Runs in the
-    caller's transaction and locks the group."""
-    from .ownership import lock_sibling_group
-
-    rows = lock_sibling_group(type(obj), obj.file_hash, getattr(obj, "type", None))
-    return [r for r in rows if r.pk != obj.pk and ref_key in (r.refs or [])]
+        for row in qs:
+            key = (row.type, row.file_hash) if model is Image else row.file_hash
+            if key in wanted:
+                found.setdefault(wanted[key], []).append(row)
+    return found
 
 
 def apply_ref_sync(
@@ -971,6 +927,7 @@ def apply_ref_sync(
     entity_id: str,
     old_hashes: List[str],
     new_hashes: List[str],
+    owner_id=None,
 ) -> dict:
     """
     Update refs JSONField on Image/Video/File objects.
@@ -978,11 +935,20 @@ def apply_ref_sync(
     Called from RefSyncView (HTTP) and consume_cdn_events (Kafka consumer).
     Returns {"added": int, "removed": int, "errors": list[str]}.
     Errors contain ref strings that could not be resolved (asset not found in CDN).
+
+    ``owner_id``: the account in whose name the entity holds the files (the
+    author of a message, the owner of a listing). Where that account uploaded
+    the file, the claim is recorded on its own row, and only such a claim lets
+    that row be deleted after its release or with its entity
+    (``stapel_cdn.claims``). A claim is never refused: one that names nobody, or
+    somebody who uploaded nothing of it, holds every row over the bytes while it
+    lasts and gives no right to delete any. To declare an owner for claims that
+    are there already, send them again with no ``old_hashes``.
     """
-    from .collection import release
-    from .marks import is_marked, release_marked
+    from . import claims
 
     ref_key = f"{service}/{entity_type}/{entity_id}"
+    owner = claims.principal_key(owner_id)
     to_remove = set(old_hashes) - set(new_hashes)
     to_add = set(new_hashes) - set(old_hashes)
 
@@ -994,50 +960,29 @@ def apply_ref_sync(
     errors: List[str] = []
 
     with transaction.atomic():
-        resolved = _batch_resolve_media(to_remove | to_add, for_update=True)
+        # Whole groups: a part of one would deadlock with ``erasure._destroy``.
+        groups = {
+            ref: rows
+            for ref, rows in _rows_by_ref(to_remove | to_add, for_update=True).items()
+            if any(map(_usable, rows))
+        }
 
         for ref_str in to_remove:
-            obj = resolved.get(ref_str)
-            if obj is None:
+            if ref_str not in groups:
                 errors.append(ref_str)
                 continue
-            # Usually `obj` alone. Merges and erasures move references between
-            # the rows of a group, and one left behind would hold it forever.
-            holders = [obj] if ref_key in obj.refs else []
-            holders += _siblings_holding(obj, ref_key)
-            for obj in holders:
-                obj.refs = [r for r in obj.refs if r != ref_key]
-                update_fields = ["refs", "updated_at"]
-                if not obj.refs:
-                    # The LAST ref just went: the unclaimed clock restarts
-                    # NOW, not at created_at — a year-old object detached
-                    # this morning gets the full TTL again.
-                    # Not at all on a row that is kept (collection.keep).
-                    release(obj)
-                    update_fields += ["unreferenced_since", "released_at"]
-                obj.save(update_fields=update_fields)
-                if not obj.refs:
-                    release_marked(obj)
+            # Usually one. Merges and erasures move references between the rows
+            # of a group, and one left behind would hold it forever.
+            holders = [row for row in groups[ref_str] if ref_key in (row.refs or [])]
+            for row in holders:
+                claims.drop(row, [ref_key], released_by=owner)
             removed += bool(holders)
 
         for ref_str in to_add:
-            obj = resolved.get(ref_str)
-            if obj is None:
+            if ref_str not in groups:
                 errors.append(ref_str)
                 continue
-            if ref_key not in obj.refs and is_marked(obj):
-                # An erased account's row: a new use of these bytes is not a
-                # reason to keep it when there is another row over them.
-                obj = _row_for_claim(obj, ref_key)
-            if ref_key not in obj.refs:
-                obj.refs = obj.refs + [ref_key]
-                update_fields = ["refs", "updated_at"]
-                if obj.unreferenced_since is not None:
-                    # Claimed: the object is off the sweeper's clock.
-                    obj.unreferenced_since = obj.released_at = None
-                    update_fields += ["unreferenced_since", "released_at"]
-                obj.save(update_fields=update_fields)
-                added += 1
+            added += claims.put(groups[ref_str], ref_key, owner)
 
     if errors:
         logger.warning(
@@ -1096,10 +1041,14 @@ def _describe_candidates(candidate_rows: list[tuple]) -> list[dict]:
 def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     """Reap media that is zero-ref AND expired: bytes and row.
 
+    Only what nothing ever claimed, and what its own uploader released
+    (``collection.unclaimed_q``): the release of an ownerless claim never makes
+    a row a candidate, and one that is there holds every row over the bytes.
+
     The reference counter's collector. An upload starts claimed by nobody
     (``unreferenced_since`` stamped at creation); attaching it to an entity
     via :func:`apply_ref_sync` clears the stamp, detaching the last entity
-    restamps it — so the TTL (``STAPEL_CDN["UNCLAIMED_TTL_HOURS"]``) always
+    restamps it when that was the uploader's own claim — so the TTL (``STAPEL_CDN["UNCLAIMED_TTL_HOURS"]``) always
     counts from the moment the object *became* unreferenced, never from
     ``created_at``. Anything with a live ref is untouchable here regardless
     of age; anything zero-ref gets the full grace window before it goes.
@@ -1119,32 +1068,26 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
     ``now`` moves the clock; only a dry run or the survival harness
     (``stapel_cdn.testing``) should pass it.
     """
-    from datetime import timedelta
-
     from django.db.models import Q
 
-    from .collection import ttl_hours
+    from .collection import held_by_another_row, unclaimed_q
     from .erasure import _destroy, _zero_counts, media_models
     from .gdpr import MediaErasureIncomplete
     from .stripping import StrayNames
 
-    cutoff = (now or timezone.now()) - timedelta(hours=ttl_hours("UNCLAIMED_TTL_HOURS"))
+    now = now or timezone.now()
+    eligible = unclaimed_q(now)
     counts, strays = _zero_counts(), StrayNames()
     candidates = 0
     stranded = 0
     candidate_refs: list[str] = []
     candidate_rows: list[tuple] = []
     for model in media_models():
-        # `unreferenced_since__lt` excludes NULL (claimed) rows by itself;
-        # `refs=[]` is a belt-and-braces guard so a row whose stamp went
-        # stale through some path outside apply_ref_sync is still never
-        # reaped while anything references it.
-        eligible = Q(
-            refs=[], unreferenced_since__lt=cutoff, uncollectable_since__isnull=True
-        )
         # And what an interrupted deletion left (_destroy).
         rows = model.objects.filter(eligible | Q(deleting_since__isnull=False))
         for row in rows.iterator():
+            if dry_run and held_by_another_row(row):
+                continue
             candidates += 1
             if dry_run:
                 candidate_refs.append(media_ref(row))
@@ -1169,5 +1112,5 @@ def sweep_unclaimed(*, now=None, dry_run: bool = False) -> dict:
         report["candidate_refs"] = sorted(candidate_refs)
         report["candidate_details"] = _describe_candidates(candidate_rows)
     if candidates:
-        logger.info("cdn: sweep_unclaimed cutoff=%s %s", cutoff.isoformat(), report)
+        logger.info("cdn: sweep_unclaimed now=%s %s", now.isoformat(), report)
     return report

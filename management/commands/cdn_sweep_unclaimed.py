@@ -11,6 +11,10 @@ when the last ref is detached — never ``created_at``, so nothing that is
 referenced is ever touched and nothing recently detached goes before its
 grace window (``STAPEL_CDN["UNCLAIMED_TTL_HOURS"]``) has passed.
 
+A candidate is what nothing ever claimed, or what its own uploader's claim
+released last. Media that an ownerless claim holds, or was the last to hold, stay
+(``cdn_audit_claims`` counts them).
+
 Idempotent: a second run over a swept table removes nothing.
 
 The probe: ``--dry-run --as-of +49h --json`` lists the refs the sweep WOULD
@@ -81,6 +85,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        from ...collection import InvalidTTL
         from ...services import sweep_unclaimed
 
         dry_run = options["dry_run"]
@@ -91,7 +96,10 @@ class Command(BaseCommand):
             )
         now = parse_as_of(as_of) if as_of is not None else None
 
-        report = sweep_unclaimed(dry_run=dry_run, now=now)
+        try:
+            report = sweep_unclaimed(dry_run=dry_run, now=now)
+        except InvalidTTL as exc:
+            raise CommandError(str(exc)) from exc
         if options.get("as_json"):
             details = report.get("candidate_details")
             payload = {

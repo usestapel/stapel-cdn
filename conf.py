@@ -291,16 +291,10 @@ DEFAULTS = {
     #
     #   "owner"  — a hash lookup only ever matches objects the *calling*
     #              principal already owns. The default.
-    #   "global" — a hash lookup matches any object with the same bytes,
-    #              whoever uploaded it.
+    #   "global" — accepted, and the same as "owner" since 0.37 (checks.W006).
     #
-    # "global" is a disclosure channel, not just a storage optimisation: an
-    # upload that reports "already exists" answers "does somebody in this
-    # deployment hold exactly these bytes?" for any file the caller can guess
-    # or obtain, and the response carries the other holder's row — id,
-    # filename, refs, timestamps. A host that accepts that (single-tenant
-    # deployments, or a deliberately shared public asset pool) can opt back
-    # in; nothing in this library assumes it.
+    # Every uploader of the same bytes has a row of their own; the bytes are
+    # stored once.
     "DEDUP_SCOPE": "owner",
     # Per-owner storage ceilings across images + videos + files. The defaults
     # are deliberately generous rather than absent: an identity that costs one
@@ -350,8 +344,8 @@ DEFAULTS = {
     # created_at, and referenced media is never swept regardless of age.
     # 48 h is a weekend-long draft: an upload attached to nothing survives
     # a Friday-evening form abandoned until Monday morning. An unusable
-    # value falls back to this default rather than sweeping with a garbage
-    # window (same fail-closed rule as the owner quotas).
+    # value (0, negative, not a number, over 1000 years) is an Error at start
+    # (checks.E028) and the sweep refuses to run.
     "UNCLAIMED_TTL_HOURS": 48,
     # Cadence of the sweep, as crontab kwargs, consumed by
     # `tasks.get_cdn_beat_schedule()` alongside RETRY_UNPROCESSED_SCHEDULE.
@@ -366,16 +360,22 @@ DEFAULTS = {
     # claimed, so it is safe in a deployment older than claims. 8 days: longer
     # than the 7 between two full `cdn_claims_sync` scans, so a claim lost in
     # delivery is asserted again before the file goes. Files of an erased
-    # account do not wait for it. An unusable value falls back to this default.
+    # account do not wait for it. An unusable value is an Error at start
+    # (checks.E028) and nothing is deleted by age.
     "RELEASED_TTL_HOURS": 192,
+    # Whether released objects are deleted at all. False: neither job takes one,
+    # whatever its age; `collect_released` still finishes erasures, so keep it
+    # scheduled.
+    "COLLECT_RELEASED": True,
     # Cadence of the collector, as crontab kwargs, consumed by
     # `tasks.get_cdn_collect_beat_schedule()`. Nothing schedules itself;
     # checks.W023 warns when this process runs beat without it.
     "COLLECT_RELEASED_SCHEDULE": {"minute": "30"},
     # Holders ("<service>/<entity_type>", as in `refs`) that legitimately keep
-    # a file after the account that uploaded it is erased, e.g. a workspace
-    # logo. Such a file loses its uploader and stays, and does not keep the
-    # account's erasure open. Empty: every reference does, until it is released.
+    # a file after the account that uploaded it is erased, also when they claimed
+    # it in that account's name, e.g. a workspace logo. Such a file stays without
+    # its uploader and file name and is listed in the erasure's receipt. A claim
+    # without a proven owner holds a file in any case (stapel_cdn.claims).
     "ERASURE_RETAINED_REFS": (),
     # --- location privacy ------------------------------------------------
     # Re-encode every image original BEFORE it is written so no metadata of
@@ -500,8 +500,9 @@ cdn_settings = AppSettings(
     defaults=DEFAULTS,
     import_strings=("WATERMARK",),
     # The quotas take the word "unlimited" as well as a number; ownership.py
-    # parses the string itself.
-    env_raw=("MAX_OBJECTS_PER_OWNER", "MAX_BYTES_PER_OWNER"),
+    # parses the string itself. So does collection.py for its switch: core's
+    # answer to a value that is no boolean is the default, which is to delete.
+    env_raw=("MAX_OBJECTS_PER_OWNER", "MAX_BYTES_PER_OWNER", "COLLECT_RELEASED"),
 )
 
 __all__ = [

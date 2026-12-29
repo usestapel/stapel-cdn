@@ -34,6 +34,7 @@ def apply_ref_sync_event(event) -> dict | None:
         entity_id=entity_id,
         old_hashes=p.get("old_hashes", []),
         new_hashes=p.get("new_hashes", []),
+        owner_id=p.get("owner_id"),
     )
     if result["errors"]:
         logger.warning(

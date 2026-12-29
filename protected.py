@@ -154,11 +154,10 @@ def download_name(path: str) -> str | None:
         return None
     from .models import File
 
-    name = (
-        File.objects.filter(original=rel)
-        .values_list("original_filename", flat=True)
-        .first()
-    )
+    # Two uploaders of the same bytes can share a path and not the name: then
+    # neither is told the other's.
+    names = set(File.objects.filter(original=rel).values_list("original_filename", flat=True))
+    name = names.pop() if len(names) == 1 else ""
     name = os.path.basename(str(name or "").replace("\\", "/")) or os.path.basename(rel)
     # Control characters cannot travel in a header value.
     return "".join(ch for ch in name if ch.isprintable()) or "download"

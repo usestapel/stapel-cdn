@@ -37,13 +37,12 @@ class StorageNotVerified(MediaErasureIncomplete):
 
 
 class MediaStillReferenced(MediaErasureIncomplete):
-    """Files the erased account uploaded are still referenced by other content.
+    """Files of the erased account are still there after the erasure ran.
 
-    Not a failure of this module: whoever holds them releases them in its own
-    erasure. The rows are already ownerless and marked, and each one is deleted
-    when its last reference goes (``stapel_cdn.marks``). Also raised for files
-    that wait for the commit of a surrounding transaction, and for uploads that
-    landed while the erasure ran. The class name is what
+    Not a failure: they wait for the commit of a surrounding transaction
+    (``stapel_cdn.marks`` deletes them right after it and sends the receipt), or
+    were uploaded or claimed while the erasure ran. What stays for others is no
+    reason (it is in the receipt). The class name is what
     the orchestrator records as the reason; the message counts the holders.
     ``counts`` is what was removed, still growing while files wait for a commit.
     """
@@ -191,14 +190,17 @@ class CDNGDPRProvider(GDPRProvider):
            here on they are found again, also when a deletion fails and the
            user row is gone by the next attempt;
         2. unreferenced ones are deleted (:meth:`purge_unreferenced`);
-        3. referenced ones lose their uploader and private fields
-           (``erasure.disown``), so that the last release deletes them;
+        3. claims in the account's own name end (``erasure.disown``). A file
+           that a claim of unknown owner or a holder in ``ERASURE_RETAINED_REFS``
+           has, and that nobody else uploaded, stays for them and loses its
+           uploader, private fields and file name;
         4. marked ones that nothing references any more are deleted;
         5. if anything is left, :class:`MediaStillReferenced` is raised.
            Everything above stays committed; a repeated call is cheap.
 
-        ``objects_retained`` counts what a holder declared in
-        ``STAPEL_CDN["ERASURE_RETAINED_REFS"]`` keeps.
+        ``objects_retained`` counts what stays, and ``not_deleted``, present
+        only then, lists it with the reason (``marks.not_deleted``). It is not
+        part of ``objects_removed``.
         """
         from django.db import transaction
         from django.db.models import Q
@@ -216,29 +218,32 @@ class CDNGDPRProvider(GDPRProvider):
         counts["objects_anonymized"] = 0
         self.purge_unreferenced(user_id, counts)
         for model in media_models():
-            for row in list(model.objects.filter(uploaded_by_id=user_id).order_by("pk")):
+            theirs = list(model.objects.filter(uploaded_by_id=user_id).order_by("pk"))
+            # And what an erasure by 0.36.2 or earlier left with its holders.
+            left = marks.marked_rows(model, subject).filter(uploaded_by__isnull=True)
+            for row in [*theirs, *left.exclude(refs=[]).order_by("pk")]:
                 disown(row, subject, counts)
             for row in list(marks.marked_rows(model, subject).filter(refs=[]).order_by("pk")):
                 _destroy(row, counts, recheck=Q(refs=[]), strays=strays)
         open_, retained, holders = marks.remains(marks.SUBJECT_ACCOUNT, user_id, subject)
         if open_:
             left = MediaStillReferenced(
-                f"{open_} media object(s) of this account are left, held by "
-                + ", ".join(f"{kind} ({n})" for kind, n in sorted(holders.items()))
-                + "; each is deleted when its last reference is released. This "
-                "section is NOT erased yet."
+                f"{open_} media object(s) of this account are left ("
+                + ", ".join(f"{kind}: {n}" for kind, n in sorted(holders.items()))
+                + "); those that nothing references go after the commit or with the "
+                "next collect_released. This section is NOT erased yet."
             )
             left.counts = counts
             raise left
         transaction.on_commit(lambda: marks.settle(subject))
-        return {
+        return marks.with_not_deleted({
             "objects_removed": counts["objects_removed"],
             "objects_anonymized": counts["objects_anonymized"],
             "objects_retained": retained,
-        }
+        }, subject, retained)
 
     def anonymize(self, user_id: int) -> None:
-        # Handled in delete() — files still referenced lose the uploaded_by link.
+        # Handled in delete(): only a retained file stays, without its uploader.
         pass
 
 

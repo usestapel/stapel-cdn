@@ -5,9 +5,14 @@
 
 The command form of ``stapel_cdn.tasks.collect_released`` for hosts that
 schedule outside celery beat. An object goes once
-``STAPEL_CDN["RELEASED_TTL_HOURS"]`` have passed since its last reference was
-released; one referenced again before that stays. An object nothing ever
-claimed is never touched (``cdn_sweep_unclaimed`` is the command for those).
+``STAPEL_CDN["RELEASED_TTL_HOURS"]`` have passed since its uploader's own claim,
+the last one on it, was released; one referenced again before that stays. An
+object nothing ever claimed is never touched (``cdn_sweep_unclaimed`` is the
+command for those), nor is one that an ownerless claim holds or was the last to
+hold (``cdn_audit_claims`` counts these).
+
+With ``STAPEL_CDN["COLLECT_RELEASED"]`` off it says so and only finishes erasures;
+an unusable TTL is an error, after the erasures were worked on.
 
 Idempotent, safe next to another run, and resumable: ``--limit`` (deletions)
 and ``--time-budget`` stop between objects and the next run goes on. The last
@@ -21,7 +26,7 @@ line on stdout is stable::
 see the storage the files are served from (``cdn_probe_storage``); run the
 command where the uploads are stored.
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from stapel_cdn.management.bounded import add_bounds, bounds_of, write_report
 
@@ -39,8 +44,15 @@ class Command(BaseCommand):
         add_bounds(parser)
 
     def handle(self, *args, **options):
-        from stapel_cdn.collection import collect_released
+        from stapel_cdn.collection import InvalidTTL, collect_released
 
         dry = options["dry_run"]
-        report = collect_released(dry_run=dry, **bounds_of(options))
+        try:
+            report = collect_released(dry_run=dry, **bounds_of(options))
+        except InvalidTTL as exc:
+            raise CommandError(str(exc)) from exc
+        if not report["collecting"] and not options["as_json"]:
+            self.stdout.write(
+                "cdn_collect_released: COLLECT_RELEASED is off, released media are kept"
+            )
         write_report(self, "cdn_collect_released", report, dry, options["as_json"])

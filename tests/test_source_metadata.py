@@ -544,9 +544,10 @@ class TestErasure:
         image.delete()
         assert not Image.objects.filter(pk=pk).exists()
 
-    def test_owner_erasure_destroys_unreferenced_and_clears_referenced(self):
+    def test_owner_erasure_destroys_unreferenced_and_clears_retained(self, settings):
         from stapel_cdn import erasure
 
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ERASURE_RETAINED_REFS": ["shop/product"]}
         user = _user("subject")
         orphan = _make(jpeg_with_gps(size=(32, 24)), "o.jpg", user=user)
         held = _make(jpeg_with_gps(size=(40, 30)), "h.jpg", user=user)
@@ -555,7 +556,7 @@ class TestErasure:
 
         counts = erasure.erase("account", user.pk)
 
-        assert counts is None  # held is still there: no receipt (tests/test_marks.py)
+        assert (counts["objects_removed"], counts["objects_retained"]) == (1, 1)
         assert not Image.objects.filter(pk=orphan.pk).exists()
         held.refresh_from_db()
         assert held.uploaded_by_id is None

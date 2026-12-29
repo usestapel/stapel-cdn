@@ -87,7 +87,8 @@ def _fold_refs(keeper, duplicate) -> None:
     sends no claims. The row that stays then stands for those bytes too, so no
     release, earlier or later, makes it collectable (``collection.keep``).
     """
-    from .collection import STAMPS, keep, looks_never_claimed
+    from .claims import merged_flags
+    from .collection import STAMPS, hold, keep, looks_never_claimed
 
     pair = (keeper, duplicate)
     kept_since = keeper.uncollectable_since or duplicate.uncollectable_since
@@ -95,15 +96,21 @@ def _fold_refs(keeper, duplicate) -> None:
     never_claimed = any(looks_never_claimed(r) for r in pair)
     clocks = [r.unreferenced_since for r in pair]
     keeper.refs = list(dict.fromkeys([*keeper_refs, *theirs]))
+    keeper.declared_claims = merged_flags(*pair)
+    both_by_owner = all(
+        r.released_at is not None and r.released_at == r.owner_released_at for r in pair
+    )
     if kept_since or never_claimed:
         keep(keeper, kept_since)
     elif keeper.refs:
-        keeper.unreferenced_since = keeper.released_at = None
+        hold(keeper)
     else:  # both released
         keeper.unreferenced_since = max((c for c in clocks if c), default=None)
         if duplicate.released_at is None:
             keeper.released_at = None
-    keeper.save(update_fields=["refs", *STAMPS, "updated_at"])
+        if not both_by_owner:
+            keeper.owner_released_at = None
+    keeper.save(update_fields=["refs", "declared_claims", *STAMPS, "updated_at"])
 
 
 def _finish(ending) -> bool:

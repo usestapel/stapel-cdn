@@ -191,10 +191,10 @@ class TestDescribeOverHttp:
             for r in _refs(private)
         )
 
-    def test_the_comm_function_answers_services(self, private):
+    def test_the_comm_function_needs_consent(self, private):
         from stapel_core.comm import call
 
-        body = call("cdn.describe_many", {"refs": _refs(private)})
+        body = call("cdn.describe_many", {"refs": _refs(private), "allow_private_urls": True})
         assert all(SIGNED in _urls(body["items"][r])[0] for r in _refs(private))
 
 

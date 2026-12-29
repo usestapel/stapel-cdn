@@ -701,8 +701,8 @@ class TestReuse:
         data = jpeg_with_gps(**SMALL)
         image = legacy(settings, data)
         settings.STAPEL_CDN = {**settings.STAPEL_CDN, "DEDUP_SCOPE": "global"}
-        assert post("upload/avatar/", data, who="second").status_code == 200
-        assert_no_location(content(image))
+        assert post("upload/avatar/", data, name="new.jpg", who="second").status_code == 201
+        assert_no_location(content(Image.objects.exclude(pk=image.pk).get()))
 
     def test_the_lost_race_does_not_hand_back_an_unjudged_file(self, settings):
         """create_media's fallback after the unique constraint fired."""

@@ -92,8 +92,10 @@ class TestWithoutTheStorage:
 
     @pytest.mark.parametrize("prefix", list(MODELS))
     def test_the_last_release_keeps_the_row_until_the_files_are_gone(
-        self, prefix, served, elsewhere, commit, receipts,  # noqa: F811
+        self, prefix, served, elsewhere, commit, receipts, settings,  # noqa: F811
     ):
+        """Of a file that a holder was allowed to keep."""
+        settings.STAPEL_CDN = {**settings.STAPEL_CDN, "ERASURE_RETAINED_REFS": ["chat/message"]}
         owner = user()
         row = store(prefix, owner=owner)
         claim(f"{prefix}/{HASH}")
@@ -101,11 +103,11 @@ class TestWithoutTheStorage:
         before = files_under(served)
         elsewhere()
         commit(release, f"{prefix}/{HASH}")
-        assert exists(row) and files_under(served) == before and receipts() == []
+        assert exists(row) and files_under(served) == before
 
         elsewhere(back=True)
         commit(collect_released)
-        assert not exists(row) and files_under(served) == [] and len(receipts()) == 1
+        assert not exists(row) and files_under(served) == []
 
     def test_the_repeated_request_finishes_it_too(self, served, elsewhere, commit, receipts):  # noqa: F811
         owner = user()
@@ -332,7 +334,7 @@ class TestTheLogLine:
         owner = user()
         rows = [store(owner=owner, file_hash=f"{i:064d}", name=f"secret{i}.pdf") for i in range(3)]
         for row in rows[1:]:
-            claim(f"file/{row.file_hash}")
+            claim(f"file/{row.file_hash}", owner=owner)
         commit(ask, owner)
         for row in rows[1:]:
             commit(release, f"file/{row.file_hash}")

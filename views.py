@@ -1398,6 +1398,7 @@ class RefSyncView(SerializerSeamMixin, APIView):
             entity_id=str(data.entity_id),
             old_hashes=list(data.old_hashes or []),
             new_hashes=list(data.new_hashes or []),
+            owner_id=data.owner_id,
         )
         dto = RefSyncResponse(
             added=result["added"],

@@ -10,7 +10,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from stapel_core.gdpr import register_gdpr_owner
 
 from stapel_cdn.erasure import OWNER, SUBJECT_TYPES, erase
-from stapel_cdn.gdpr import CDNGDPRProvider, MediaStillReferenced, _serialize_dates
+from stapel_cdn.gdpr import CDNGDPRProvider, _serialize_dates
 from stapel_cdn.models import File, Image, Video
 from stapel_cdn.tests.test_erasure import deliver
 from stapel_core.django.users.models import User
@@ -126,13 +126,11 @@ class TestDelete:
         assert Image.objects.count() == 0
         assert File.objects.count() == 0
 
-    def test_referenced_media_anonymized(self, user):
-        video = _make_video(user, refs=['shop/product/1'])
-        with pytest.raises(MediaStillReferenced, match=r"shop/product \(1\)"):
-            CDNGDPRProvider().delete(user.id)
-        video.refresh_from_db()
-        assert video.uploaded_by is None
-        assert Video.objects.count() == 1
+    def test_referenced_media_deleted(self, user):
+        _make_video(user, refs=['shop/product/1'])
+        Video.objects.update(declared_claims={'shop/product/1': True})
+        assert CDNGDPRProvider().delete(user.id)["objects_removed"] == 1
+        assert Video.objects.count() == 0
 
     def test_anonymize_is_noop(self, user):
         CDNGDPRProvider().anonymize(user.id)

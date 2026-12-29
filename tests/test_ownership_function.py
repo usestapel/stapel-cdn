@@ -137,7 +137,7 @@ class TestOwnershipFunction:
         ref = f"file/{private['file'].file_hash}"
         mine = self._ask([ref], owner.pk)[ref]
         assert mine == {"ref": ref, "exists": True, "owner_id": str(owner.pk),
-                        "owned": True, "visibility": "private"}
+                        "owned": True, "shared": False, "visibility": "private"}
         assert self._ask([ref], str(stranger.pk))[ref]["owned"] is False
 
     def test_identifiers_compare_as_strings(self, private, owner):
@@ -149,7 +149,7 @@ class TestOwnershipFunction:
         ghost = "file/" + "f" * 64
         items = self._ask([ghost, PUBLIC, "nonsense"], owner.pk)
         assert items[ghost] == {"ref": ghost, "exists": False, "owner_id": None,
-                                "owned": False, "visibility": None}
+                                "owned": False, "shared": False, "visibility": None}
         assert items[PUBLIC]["visibility"] == "public" and items[PUBLIC]["owned"] is True
         assert items["nonsense"]["exists"] is False
         assert self._ask([ghost])[ghost]["owned"] is None
@@ -158,7 +158,8 @@ class TestOwnershipFunction:
         _file(stranger)
         ref = f"file/{private['file'].file_hash}"
         assert self._ask([ref], stranger.pk)[ref]["owned"] is True
-        assert self._ask([ref], stranger.pk)[ref]["owner_id"] == str(owner.pk)
+        assert self._ask([ref], stranger.pk)[ref]["owner_id"] == str(stranger.pk)
+        assert self._ask([ref])[ref]["owner_id"] == str(owner.pk)
 
     def test_order_is_kept_and_duplicates_collapse(self, private, owner):
         from stapel_core.comm import call
