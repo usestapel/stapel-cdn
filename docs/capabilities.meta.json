@@ -17,7 +17,7 @@
   "surface": {
     "validate_image_file": {
       "kind": "gate_function",
-      "intent": "Validate an uploaded image before it touches hashing or storage: extension allowlist + the decompression-bomb pixel cap (STAPEL_CDN['MAX_IMAGE_PIXELS']) + a real decode with libvips — the SAME decoder stapel_cdn.services uses to process the file, so this gate can never refuse input the pipeline behind it would have handled. Reach for this on ANY image-intake path in the deployment, not only cdn's own upload views. Catch stapel_cdn.decoders.ImageDecoderUnavailable separately from ValidationError: it is a ValidationError subclass meaning 'this deployment has no decoder for that format', an operator's problem, and answering it as bad input is the defect that produced this note — a valid HEIC was refused as 'Invalid image file' because the guard asked Pillow while the pipeline read HEIC natively.",
+      "intent": "Validate an uploaded image before it touches hashing or storage: extension allowlist + the decompression-bomb pixel cap (STAPEL_CDN['MAX_IMAGE_PIXELS']) + a real decode with libvips — the SAME decoder the pipeline uses, so this gate never refuses input the pipeline would have handled. Reach for this on ANY image-intake path in the deployment, not only cdn's own upload views. Catch stapel_cdn.decoders.ImageDecoderUnavailable separately from ValidationError: it is a subclass meaning 'this deployment has no decoder for that format', an operator's problem and not bad input.",
       "instead_of": [
         "PIL.Image.open() ad-hoc checks",
         "pyvips.Image.new_from_file() ad-hoc checks",
@@ -26,7 +26,7 @@
     },
     "sniff_is_active_content": {
       "kind": "gate_function",
-      "intent": "Answer, from the leading BYTES alone, whether an upload is markup or script a browser would execute — HTML, SVG, XML, PHP, a shebang — ignoring the caller-supplied filename and Content-Type, and ignoring leading whitespace or a UTF-8 BOM used to walk past a naive prefix check. Reach for this on any non-image intake whose bytes end up under a path that a web server hands to a browser: extension and Content-Type are both written by the uploader, so a '.csv' or '.pdf' that actually starts with <script> runs in the media origin. Returns a bool; it is a refusal test, not a sanitiser — keep the extension/MIME allowlists in front of it.",
+      "intent": "Answer, from the leading BYTES alone, whether an upload is markup or script a browser would execute — HTML, SVG, XML, PHP, a shebang — ignoring the caller-supplied filename and Content-Type. Reach for this on any non-image intake whose bytes a web server hands to a browser: extension and Content-Type are both written by the uploader. Returns a bool; it is a refusal test, not a sanitiser — keep the extension/MIME allowlists in front of it.",
       "instead_of": [
         "trusting the upload's extension or Content-Type",
         "hand-rolled startswith(b'<') checks"

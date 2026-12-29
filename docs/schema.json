@@ -2840,6 +2840,12 @@
               "product/hash2",
               "product/hash3"
             ]
+          },
+          "owner_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Account in whose name the entity holds the files; null or absent when the caller does not say",
+            "example": 42
           }
         },
         "required": [

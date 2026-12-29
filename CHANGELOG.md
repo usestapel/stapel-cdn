@@ -1,5 +1,175 @@
 # Changelog
 
+## [0.37.0] - 2026-12-29
+
+**A file is deleted only on its own uploader's account, and a private file's URL goes
+only to somebody the call names or vouches for.** Migration `0018_claim_owners` (two
+nullable columns on the four media tables).
+
+### Upgrade
+
+1. **Do not raise stapel-cdn until every library of this list that the host uses is
+   released with the check and raised.** They store media refs that arrive in requests,
+   and their release with the check asks `cdn.ownership` whose a ref is before storing
+   it. Order: stapel-chat and stapel-moderation, then cms, posts, feed, classified and
+   profiles, then the avatar in stapel-core, then the others.
+
+   | Library | Release with the check |
+   |---|---|
+   | stapel-chat | 0.21.2 |
+   | stapel-moderation | 0.10.4 |
+   | stapel-cms | later than 0.2.0 |
+   | stapel-posts | later than 0.4.0 |
+   | stapel-feed | later than 0.2.0 |
+   | stapel-classified | later than 0.12.0 |
+   | stapel-profiles | later than 0.24.1 |
+   | stapel-core (avatar) | later than 0.109.5 |
+   | stapel-listings | later than 0.31.0 |
+   | stapel-courses | later than 0.2.0 |
+   | stapel-categories | later than 0.26.1 |
+   | stapel-orders | later than 0.3.0 |
+   | stapel-reservations | later than 0.2.0 |
+
+   <!-- RELEASE-NUMBERS: before the tag replace every "later than X" above by the number of the release that has the check. -->
+
+   **`RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both stay at `876000` until every
+   library of the list that the host uses is past the version given here.** A library of
+   the host's own that stores refs from requests belongs in the list too.
+2. **Migrate before the new code starts**, then replace every process: web, workers and
+   consumers. The previous version keeps working on the new schema; the new one does not
+   work on the old.
+3. **Then, in this order:** install 0.37.0 everywhere, audit, repair, restore the TTLs.
+   - `manage.py cdn_audit_claims` reads only.
+   - `manage.py cdn_repair_released` counts, `manage.py cdn_repair_released --apply`
+     writes. Not before the last process of an earlier version has stopped.
+   - Restoring the TTLs means removing the two keys. It comes last, with no process of an
+     earlier version left, and under the condition of step 1.
+4. **Raise the modules that show private files before or together with this version.**
+   `cdn.describe` and `cdn.describe_many` return the URLs of a private object only when
+   the call names a `viewer_id` that may have them or passes `allow_private_urls: true`.
+   Without either the call succeeds and the object comes without URLs, with
+   `meta_reason: "not_authorized"`, and one WARNING per call names the consumer and the
+   kinds of the refs. Public images are not affected. Earlier versions ignore the new
+   parameters, so a consumer can send them already. stapel-chat up to 0.21.1 does not:
+   voice messages and documents in a chat have no links until it does.
+   `clean: true` needs `allow_private_urls` as well (stapel-moderation up to 0.10.3
+   does not send it and screens the public rendition).
+5. **More files stay.** A file is deleted by age only when nothing ever claimed it, or
+   when its last claim was its uploader's own: made with `owner_id`, by a holder whose
+   owner uploaded the file. No claim made through stapel-core up to 0.109.5 has an
+   `owner_id`, so on such a host released files stay. `cdn_audit_claims` shows how many
+   and how large (`held_*`, `kept_*`). A host may raise its libraries one by one: a claim
+   of one that declares no owner holds the file, whatever the others declare.
+6. **A `recording` or `workspace` erasure deletes only files that the entity had claimed
+   with `owner_id` for their uploader.** It takes every other reference of the entity away
+   and the file stays, counted in `objects_kept_referenced`. A host that relied on such an
+   erasure to delete the files declares the owner first: send the claims of those entities
+   again with `owner_id` (`cdn.refs_sync`, no `old_hashes`), then erase. Without it, erase
+   the uploader's account, or the file itself by its ref.
+7. **The erasure of an account** deletes every upload of it. A file that a claim without
+   a proven owner holds, and that nobody else uploaded, stays for that claim: without its
+   uploader, its private metadata and its file name. The receipt lists it under
+   `counts.not_deleted` with ref, reason and the kind of its holders, and does not count
+   it as removed. It is deleted when that claim goes. **Show `not_deleted` where the host
+   reports an erasure to a person.** An erasure that an earlier version left open because
+   of a holder completes with the next `cdn_collect_released`, or when it is requested
+   again. The stored ref, `cdn.describe` and every rendition URL work as before. The
+   file is renamed, so a link to the **original** made earlier answers 404: a public URL
+   of a picture or video, and a signed link before its time. The next `cdn.describe`
+   gives the new one. A page or cache that keeps URLs of originals has to expire
+   (stapel-chat after `ATTACHMENT_URL_CACHE_S`, 60 s; stapel-cms after
+   `CACHE_TTL_SECONDS`, 300 s); store refs, not URLs.
+8. **`DEDUP_SCOPE = "global"` is now the same as `"owner"`**: everybody who uploads gets a
+   row of their own, which counts towards their quota, and the bytes are stored once.
+   Remove the setting (`checks.W006`). People who were answered with another person's row
+   before have none; their claims are claims without a proven owner until they upload the
+   file again and the claim is sent again.
+9. **Check the configuration.** `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` take a
+   number above 0 and at most 8784000. Anything else (`0`, `-1`, `None`, `"off"`) used
+   to mean the default and is now the Error `stapel_cdn.collection.E028`, which stops
+   `migrate`; until it is corrected nothing is deleted by age. To keep released files, set
+   `STAPEL_CDN["COLLECT_RELEASED"] = False`.
+
+**The migration** adds nullable columns without a default: no table is rewritten, no
+index is built. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
+queues behind transactions that use them, so set a `lock_timeout` on a busy database.
+Measured on PostgreSQL 16.15 in a container on a loaded laptop, one table with 200,000
+rows and no other traffic: 0.36 s for the migration, 121 s for
+`cdn_repair_released --apply` over all 200,000 (batches of 500, each its own statement).
+To go back, deploy the old code; the migration may stay. Reversing it drops what the
+claims declared, and they have to be sent again.
+
+### Added
+
+- **An owner for a claim**: `owner_id` in `cdn.refs_sync`, `POST /refs/sync/`, the
+  `cdn.ref.sync` event and `services.apply_ref_sync`. Optional. Where that account
+  uploaded the bytes, the claim is recorded on its own upload. Declare an account only
+  when the holder knows that the file is that account's (`cdn.ownership`). Sending a claim
+  again with `owner_id` declares it for one that is there already.
+- `manage.py cdn_audit_claims`: counts per holder the claims whose owner uploaded the
+  file, those whose owner did not, those on shared files and those of unknown owner; the
+  released files; and what no job deletes for want of a declared owner, in files and
+  bytes. `--owner <service>/<entity_type>=<app>.<Model>.<field>` tells it where the owner
+  of an entity is written.
+- `manage.py cdn_repair_released`: takes the release stamp off files that nothing shows
+  to have been released by their uploader. A dry run without `--apply`. It deletes
+  nothing.
+- `STAPEL_CDN["COLLECT_RELEASED"]` (default `True`): whether released files are deleted.
+- `cdn.describe` / `cdn.describe_many`: `viewer_id`, `allow_private_urls`, `owner_id`
+  (whose upload is meant when several people have the bytes) and `consumer` (a name for
+  the log line). `cdn.ownership`: `shared` per item.
+- A WARNING for every `file` erasure: who ordered it, the ref, how many uploads went.
+- `counts.not_deleted` in the receipt of an account erasure, present when something stays.
+
+### Changed
+
+- A claim without an owner, or with one who did not upload the file, is recorded on every
+  upload of the bytes, holds them all, and gives no right to delete any. An upload made
+  later gets it as well.
+- `collect_released` and `sweep_unclaimed` take a released file only after the release of
+  its uploader's own claim. A release of any other claim starts no clock.
+- The erasure of an account ends the claims made in its own name. A holder whose file went
+  with them has a ref that no longer resolves: `cdn.describe_many` lists it in `missing`,
+  `cdn.describe` raises `LookupError`, a stored URL answers 404. Where somebody else
+  uploaded the same bytes, the ref goes on resolving.
+- What a holder in `ERASURE_RETAINED_REFS` keeps loses its file name too.
+- `cdn.import_from_url` of bytes that an erased account left with a holder makes them an
+  import of the service's own.
+- Where several people uploaded the same bytes, `cdn.describe`, `POST /describe/` and
+  `cdn.ownership` answer from the row of the person asked about: type, size and
+  owner are that person's. A download link names the file only when all of its uploaders
+  gave it the same name; otherwise it carries the stored name.
+- `services.describe_refs(refs)` without a viewer returns no private URL (it answered as
+  a service).
+- `cdn_collect_released` and `cdn_sweep_unclaimed` exit non-zero under an unusable TTL;
+  the first one works on the erasures before that.
+- `testing.sweep_survival().assert_reaped` checks, for a claim that did not declare the
+  uploader, that the release arrived and that the file is still there.
+
+### Known limits
+
+- `cdn.refs_sync` is a call between services, and cdn takes the holder's word for who the
+  owner of an entity is. What it checks is that this account uploaded the bytes.
+- A `file` erasure is an order about one content, not about a person: it deletes every
+  upload of it, whoever made them and whatever claims it. cdn does not check who orders
+  it. Today that is any staff member (`POST /erasures/` of stapel-gdpr), whoever a host's
+  own `ERASURE_AUTHORIZER` lets, and any service that may call `gdpr.erasure.request` or
+  publish `gdpr.erasure.requested`. A WARNING names who asked, the ref and how many
+  uploads were deleted.
+- What stays after an account erasure is the content itself. cdn does not look into it for
+  what it shows or says, nor into metadata inside a file that the sanitiser did not
+  process.
+- `cdn_repair_released` cannot tell who released a file before 0.37.0, so it takes every
+  such stamp off, also those of an uploader's own release. These files stay until their
+  uploader is erased, or until a claim that declares the uploader is made and released.
+- Files whose clock does not start at their upload carry no sign of who released them:
+  released by 0.35 or earlier, or uploaded before migration `0008` started the clock. The
+  sweep no longer takes them, also not those that nothing ever claimed.
+  `cdn_audit_orphans --apply` deletes released ones among them whoever released them, so
+  leave `--apply` out unless you want that.
+- `POST /describe/` with service credentials (`X-API-KEY`) answers with private URLs, as
+  before.
+
 ## [0.36.2] - 2026-12-25
 
 Patch. **The start of an account closure deletes nothing.** No migration.

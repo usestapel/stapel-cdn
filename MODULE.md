@@ -46,8 +46,8 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   JPEG `shrink=8`), optional watermark via a pluggable engine (off by default). Runs
   async on Celery queues `thumbnails` (high priority) and `previews`;
   `retry_unprocessed` task re-queues stuck images, videos and recordings;
-  `collect_released` deletes media whose last reference was released, `sweep_unclaimed`
-  reaps anything left zero-ref past its TTL (see *Background work*).
+  `collect_released` deletes media their uploader released, `sweep_unclaimed`
+  reaps what nothing claimed past its TTL (see *Background work*).
   `manage.py regenerate_media` wipes generated variants and re-runs the pipeline
   (the operational relaunch step — no compatibility file layouts are kept);
   narrow it with `--type`, `--ids 1,2 --ids 3`, `--uploaded-by <user id>` and
@@ -206,16 +206,16 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
 - **Comm surface**: provides functions `cdn.media_exists`, `cdn.describe`,
   `cdn.describe_many` (the render-metadata snapshot for one ref / a page of
   refs — see the contract table below; consumers keep the non-expiring facts
-  with the ref and resolve URLs on every read; `describe_many` and
-  `POST /describe/` share one body, and the HTTP form withholds private URLs
-  from non-owners), `cdn.ownership` (who holds each ref, and its visibility —
+  with the ref and resolve URLs on every read; private URLs only for a named
+  viewer who has access or with the caller's consent, see *Who gets a signed
+  link*), `cdn.ownership` (who holds each ref, and its visibility —
   the write-side check of a consumer) and `cdn.refs_sync`
   (`stapel_cdn.functions`, called via `stapel_core.comm.call` — no import of this package
   needed); subscribes to actions `user.deleted` / `user.deletion_initiated` / `user.deletion_cancelled` / `user.merged` (`stapel_cdn.actions`); Kafka consumer
   `manage.py consume_cdn_events` for `cdn.ref.sync` events (topic
   `stapel.cdn.ref-sync`, overridable via `STAPEL_TOPIC_CDN_REF_SYNC` in stapel-core).
 - **GDPR** (`stapel_cdn.gdpr.CDNGDPRProvider`, section `media`): export / staged export /
-  delete (ref-counted: unreferenced files deleted, referenced files anonymized),
+  delete (referenced files too, except for `ERASURE_RETAINED_REFS` holders),
   registered in `CdnConfig.ready()`. A blob that cannot be unlinked raises
   `MediaErasureIncomplete` and keeps its row — returning normally is the
   receipt the gdpr orchestrator acts on, so it may only mean the bytes are
@@ -405,9 +405,10 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `PREVIEW_SIZES` | `(160, 240, 480, 560, 720, 1080)` | Preview tiers: two branches per tier (`{T}w.webp` / `{T}h.webp`), watermark-capable. |
 | `THUMBNAILS_QUEUE` / `PREVIEWS_QUEUE` | `None` | Celery queue each variant-generation task is sent on. `None` sends **no** `queue` option, so the task lands on the app's own default queue and a vanilla single-queue worker drains it. Set them only in a fleet that shards queues per service. See *Background work* below. |
 | `RETRY_UNPROCESSED_SCHEDULE` | `{"minute": "*/5"}` | Crontab kwargs for the `retry_unprocessed` safety net, consumed by `tasks.get_cdn_beat_schedule()`. |
-| `UNCLAIMED_TTL_HOURS` | `48` | Hours an upload may stay claimed by nothing before `services.sweep_unclaimed` reaps it (bytes + row). The clock is `unreferenced_since` (stamped at upload, cleared by a claim, restamped when the last ref detaches) — never `created_at`; referenced media is never swept. |
+| `UNCLAIMED_TTL_HOURS` | `48` | Hours an upload may stay claimed by nothing before `services.sweep_unclaimed` reaps it (bytes + row). The clock is `unreferenced_since` (stamped at upload, cleared by a claim, restamped when its uploader's own claim, the last one, is released) — never `created_at`; referenced media is never swept, nor is media last released by anybody else. A value that is no number of hours in `0 < h <= 8784000` is an Error (`checks.E028`) and the sweep refuses to run. |
 | `SWEEP_UNCLAIMED_SCHEDULE` | `{"minute": "0"}` | Crontab kwargs for the unclaimed-media sweep, consumed by `tasks.get_cdn_beat_schedule()`. See *Background work* below. |
-| `RELEASED_TTL_HOURS` | `192` (8 days) | Hours an object is kept after its last reference was released, before `collection.collect_released` deletes it. Longer than the week between two full `cdn_claims_sync` scans, so a claim lost in delivery is asserted again first. Not applied to files of an erased account. |
+| `RELEASED_TTL_HOURS` | `192` (8 days) | Hours an object is kept after its uploader released it, before `collection.collect_released` deletes it. Longer than the week between two full `cdn_claims_sync` scans, so a claim lost in delivery is asserted again first. Not applied to files of an erased account. An unusable value: as above, nothing is deleted by age. |
+| `COLLECT_RELEASED` | `True` | Whether released objects are deleted at all. `False`: neither job takes one, whatever its age, while `collect_released` still finishes erasures (keep it scheduled). A value that is neither yes nor no counts as off and is an Error (`checks.E028`). |
 | `COLLECT_RELEASED_SCHEDULE` | `{"minute": "30"}` | Crontab kwargs for that collection, consumed by `tasks.get_cdn_collect_beat_schedule()`. |
 | `ERASURE_RETAINED_REFS` | `()` | Holders (`"<service>/<entity_type>"`) that may keep a file after its uploader's erasure. See *Erasure of an account*. |
 | `MAX_IMAGE_SIZE` | `20 * 1024 * 1024` (20 MiB) | Upload size cap, checked before hashing. |
@@ -489,10 +490,10 @@ class MyImageUpload(ImageUploadView):
 | Name | Direction | Contract |
 |---|---|---|
 | `cdn.media_exists` | provides (function) | `call("cdn.media_exists", {"ref": "<type>/<hash>"})` → `{"exists": bool}`. Ref prefixes: any configured `STAPEL_CDN["ASSET_TYPES"]` value (default `avatar`), `video`, `file`, `audio`. |
-| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. |
-| `cdn.describe_many` | provides (function) | `call("cdn.describe_many", {"refs": [...]})` → `{"items": {ref: snapshot}, "missing": [ref, ...]}`. One query per model for a whole page of attachments; an unknown ref is data, not an error. Max 50 refs per call. |
-| `cdn.ownership` | provides (function) | `call("cdn.ownership", {"refs": [...], "owner_id": "<principal>"})` → `{"items": [{ref, exists, owner_id, owned, visibility}]}`, one item per distinct ref in the order asked, one query per model, at most `functions.OWNERSHIP_LIMIT` (100) refs. `owned` — the principal holds a row for the ref (identical bytes uploaded by two principals are two rows, each owns the ref; `null` when no `owner_id` is given); `owner_id` — the uploader of the row `describe` resolves to (`null` for the service-owned pool); `visibility` — `public` / `private` / `protected` (`null` for an unknown ref). Service-to-service: the write-side check a consumer runs before accepting a ref from a sender (stapel-chat refuses a private ref the sender does not own). |
-| `cdn.refs_sync` | provides (function) | `call("cdn.refs_sync", {"service", "entity_type", "entity_id", "old_hashes", "new_hashes"})` → `{"added", "removed", "errors"}`. Same logic as `RefSyncView` / `services.apply_ref_sync`. |
+| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. Optional: `viewer_id` (the account the answer is for), `allow_private_urls: true` (the caller has checked its own readers), `owner_id` (whose upload is meant when several people uploaded the bytes; grants nothing), `consumer` (a name for the log). Without `allow_private_urls` or a `viewer_id` that has access, a private object comes without URLs, with `meta_reason: "not_authorized"`. `clean: true` needs `allow_private_urls`. |
+| `cdn.describe_many` | provides (function) | `call("cdn.describe_many", {"refs": [...]})` → `{"items": {ref: snapshot}, "missing": [ref, ...]}`. One query per model for a whole page of attachments; an unknown ref is data, not an error. Max 50 refs per call. The options of `cdn.describe` except `clean`, for the whole page. |
+| `cdn.ownership` | provides (function) | `call("cdn.ownership", {"refs": [...], "owner_id": "<principal>"})` → `{"items": [{ref, exists, owner_id, owned, shared, visibility}]}`, one item per distinct ref in the order asked, one query per model, at most `functions.OWNERSHIP_LIMIT` (100) refs. `owned` — the principal holds a row for the ref (identical bytes uploaded by two principals are two rows, each owns the ref; `null` when no `owner_id` is given); `owner_id` — the uploader of the row that answers: the principal's own, else the oldest (`null` for the service-owned pool); `shared` — a public file without an uploader, which anybody may reference; `visibility` — `public` / `private` / `protected` (`null` for an unknown ref). Service-to-service: the write-side check a consumer runs before accepting a ref from a sender (see *Checking a ref before storing it*). |
+| `cdn.refs_sync` | provides (function) | `call("cdn.refs_sync", {"service", "entity_type", "entity_id", "old_hashes", "new_hashes", "owner_id"})` → `{"added", "removed", "errors"}`. Same logic as `RefSyncView` / `services.apply_ref_sync` / the `cdn.ref.sync` event. `owner_id` (optional) is the account in whose name the entity holds the files; see *Whose release deletes a file*. |
 | `gdpr.erasure.requested` | subscribes (action) | Subject-scoped erasure — `account` \| `workspace` \| `file` \| `recording` (see **Erasure** below), confirmed with `gdpr.section.erased` carrying `{owner: "media", subject_type, subject_key, receipt_id, counts}` in the same transaction. Subscribed by `stapel_core.gdpr.register_gdpr_owner` from `apps.ready()` over `erasure.erase`. Schema: `schemas/consumes/gdpr.erasure.requested.json`. Idempotent. |
 | `gdpr.owner.probe` | subscribes (action) | Answered with `gdpr.owner.alive {owner: "media", subject_types}` from the *same* subscriber that erases (same registration). Schema: `schemas/consumes/gdpr.owner.probe.json`. |
 | `gdpr.section.erased` / `gdpr.owner.alive` | emits (action) | The receipt and the probe answer above. Schemas: `schemas/emits/`. |
@@ -534,10 +535,10 @@ to it matches.
 
 | Subject | `subject_key` | What is erased | Counts |
 |---|---|---|---|
-| `file` | a media ref, `<prefix>/<hash>` | **the bytes**: every row over that content (identical bytes held by two principals are two rows over one blob) and the blob itself. References still attached are counted as `refs_stranded` and logged — the host is expected to have released its own first; leaving the bytes because a stale reference exists would be the wrong failure | `objects_removed`, `blobs_unlinked`, `renditions_removed`, `refs_stranded` |
-| `recording` | the recording id | **the entity's reference**: dropped from every object carrying `*/recording/<id>`; an object left with no references at all is destroyed with its blob, an object another entity still uses keeps serving | `refs_removed`, `objects_removed`, `blobs_unlinked`, `renditions_removed`, `objects_kept_referenced` |
+| `file` | a media ref, `<prefix>/<hash>` | **the bytes**, not a person's upload of them; an order for staff: every row over that content (identical bytes held by two principals are two rows over one blob) and the blob itself. References still attached are counted as `refs_stranded` and logged — the host is expected to have released its own first; leaving the bytes because a stale reference exists would be the wrong failure | `objects_removed`, `blobs_unlinked`, `renditions_removed`, `refs_stranded` |
+| `recording` | the recording id | **the entity's reference**: dropped from every object carrying `*/recording/<id>`; an object left with no references at all is destroyed with its blob if the recording had claimed it in its uploader's name (a proven claim, see "Whose claim can delete a file"), else it stays; an object another entity still uses keeps serving | `refs_removed`, `objects_removed`, `blobs_unlinked`, `renditions_removed`, `objects_kept_referenced` |
 | `workspace` | the workspace id | the same, for `*/workspace/<id>`. Media attached to *entities inside* the workspace is erased through those entities' own subjects — each owner library requests its own | same as `recording` |
-| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): the user's unreferenced media is destroyed (rows + bytes), media other content still references keeps serving with `uploaded_by` nulled and its `PRIVATE_FIELDS` (`Image.source_metadata`: where the photo was taken) cleared | `objects_removed`, `objects_anonymized` |
+| `account` | the user id | the policy of record (`CDNGDPRProvider.delete`): every upload of the user is destroyed (rows + bytes); what a claim that may be somebody else's still holds, and nobody else uploaded, stays without uploader, `PRIVATE_FIELDS` (`Image.source_metadata`: where the photo was taken) and file name, and is listed | `objects_removed`, `objects_anonymized`, `objects_retained`, `not_deleted` |
 
 Rules the subscriber keeps:
 
@@ -579,12 +580,12 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `checks.W022` (`stapel_cdn.tasks.W022`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but none for `stapel_cdn.tasks.retry_unprocessed`: an upload whose processing message was lost then never gets its variants. Silent with no schedule at all and with django-celery-beat, whose schedule it cannot read. |
 | `tasks.generate_thumbnails` / `tasks.generate_previews` | **No-ops when their result exists**, because `retry_unprocessed` may duplicate messages that are still queued. To force a re-render run `manage.py regenerate_media`, use the admin action, or before sending them reset `is_processed` (previews) and drop the `branch: null` entries of `variants_meta` (thumbnails). Known limits: two workers holding duplicates at the same moment both render; a lost thumbnail message is not noticed by `retry_unprocessed` once previews succeeded; an admin regeneration queued while the same image is rendering can end as a no-op. |
 | `tasks.get_cdn_collect_beat_schedule(limit=5000, time_budget=900)` | `CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...}` — schedules `collect_released` and nothing else. Do not add `get_cdn_beat_schedule()` for it: that also schedules `sweep_unclaimed`, which deletes every upload without a claim after 48 h, media older than claims included. For the retry alone take `get_cdn_beat_schedule()["cdn-retry-unprocessed-images"]`. |
-| `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects whose **last reference was released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `released_at` is set only when a recorded reference is removed, so an object nothing ever claimed is never touched, and the task is safe in a deployment older than claims. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
+| `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects that **their uploader released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `owner_released_at` is set only when the last recorded reference goes and was the uploader's own, so an object nothing ever claimed, or that an ownerless claim holds or was the last to hold, is never touched, and the task is safe in a deployment older than claims. With `COLLECT_RELEASED` off, or a TTL that is an error, only erasures are worked on. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
 | `checks.W023` (`stapel_cdn.tasks.W023`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but neither `collect_released` nor `sweep_unclaimed`. It cannot see whether claims are in use; they are sent by other processes. |
 | `manage.py cdn_audit_orphans [--apply --created-at-is-upload-time] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json] [--delete-rowless --sole-database [--allow-majority]]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. The clock is compared with `created_at`, so it misjudges rows whose `created_at` a host wrote itself; the flag says there are none. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. Every run also counts, with their size, the files no row accounts for (`leftovers`): hash directories without a row (`rowless`) and unnamed files beside a row (`stray`), older than 24 h. `--delete-rowless` deletes the directories, `--apply` does not; stray files are named and never deleted. It means without a row in *this* database: never where another database uses the volume, a cloned one included (`--sole-database` is always required and states that there is none), nor on a database older than the files (refused when more than half of the directories have no row, without `--allow-majority`). |
 | `storage_identity` / `manage.py cdn_probe_storage [--json] [--all-trees-mounted \| --adopt [--assert-serving-volume]]` | Whether this process sees the storage the files are served from: a marker file (`.stapel-cdn-storage`) against `StorageIdentity`, in each tree that may be a volume of its own: `MEDIA_ROOT` (public), the protected and the private prefix. An object is confirmed only against the trees its files are in (original, renditions, clean copies); a mount below them is not looked at. Every process that records references, erases or collects needs that volume; without it nothing is deleted and no erasure is confirmed (`gdpr.StorageNotVerified`, reason `storage_not_verified`), and `cdn_collect_released` in a process that has it finishes the work. Meanwhile stapel-gdpr shows `media:Timeout` over events (`gdpr.section.erased` has no field for a reason) and `media:StorageNotVerified` in process; the reason is in this command and in the ERROR this service logs per object. Exit status 1 when not verified or not writable, so without options it serves as a health check, safe in every container; prints `deletes_deferred` and `erasures_open`. The marker is written by itself where at least half of a sample of the files is, never inside a transaction. `--all-trees-mounted` states that all three trees are mounted in this process, and also marks a tree that holds files no row records; for the upgrade, never for a health check; refused where none of the sampled files of a tree is here. States: `verified`, `empty` (no row has a file there; blocks nothing), `unpinned` (no marker, most files not here), `unadopted` (a marker this database did not write: another database's), `mismatch`, `unreadable`. `--adopt` is for files moved without the marker and for `unadopted`; `--assert-serving-volume` with it states that this is the serving volume and that missing files are lost; it prints how many of the sampled files are here. |
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
-| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it, so the TTL always counts from *becoming* unreferenced. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
+| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
 ### Signals
@@ -598,16 +599,97 @@ Error keys: `errors.py` registers `error.400.*` / `error.413.*` / `error.404.*` 
 `stapel_core` `register_service_errors`; `CdnErrorKeysView.get_service_errors()` is an
 overridable listing seam.
 
+## Whose claim can delete a file
+
+A ref names bytes that several people may have uploaded, each with a row of their own
+whatever `DEDUP_SCOPE` says; the stored bytes go with the last of the rows. A claim
+(`cdn.refs_sync`, `services.apply_ref_sync`, `POST /refs/sync/`, the `cdn.ref.sync`
+event) is one of two kinds (`claims`):
+
+| Claim | Recorded on | While it lasts | When it goes last |
+|---|---|---|---|
+| **proven**: `owner_id` names an account that uploaded these bytes | that account's row | keeps that row | `unreferenced_since`, `released_at` and `owner_released_at` are set; `collect_released` deletes the row after `RELEASED_TTL_HOURS`, `sweep_unclaimed`, where it runs, after `UNCLAIMED_TTL_HOURS`. The erasure of the claiming entity deletes it at once |
+| **ownerless**: no `owner_id`, or one who uploaded none of it | every row over the bytes, and any uploaded later | keeps them all | all three stamps are empty: no job deletes the rows, and the erasure of the entity does not either |
+
+An ownerless claim says nothing about whose file it is, so it only holds. Libraries of
+one host may differ in what they declare: a file is held while any of them holds it.
+What it declared is remembered in `declared_claims` (true, or false for another account);
+no id is stored there. A claim that is there already becomes proven by sending it again
+with `owner_id` and no `old_hashes`. A release that names another owner than the uploader
+is not the uploader's.
+
+The erasure of the uploader's account deletes the row in every case, see below.
+
+**No claim made through stapel-core up to 0.109.5 declares an owner**
+(`sync_cdn_refs`, `CdnRefField`), so on such a host neither job deletes released files.
+Storage grows by them until core and the holding libraries declare owners.
+
+`manage.py cdn_audit_claims [--owner KIND=WHERE] [--json]` counts, per holder, claims whose
+owner uploaded the file, whose owner did not, on a shared file, and those of unknown
+owner; `--owner listings/listing=listings.Listing.owner` says where the owner of an
+entity is written. Its last line has what stays for want of a declared owner, in files
+and bytes: `held_*` under an ownerless claim now, `kept_*` with no claim any more. It reads
+only. `manage.py cdn_repair_released [--apply] [--json]` takes the release stamp off files
+that nothing shows to have been released by their uploader (all stamps written before
+0.37.0); without `--apply` it only counts.
+
+## Checking a ref before storing it
+
+A module that takes a media ref from a request asks whose it is first, over comm:
+
+```python
+call("cdn.ownership", {"refs": new_refs, "owner_id": str(request.user.pk)})
+```
+
+Store a ref only when its item says `owned: true`, or `shared: true` (a public file without
+an uploader). Refuse all others with one answer, and refuse when there was no complete
+answer. Refs the entity has stored already, read from the database, pass without a
+question. Ask for the account that acts; a service that acts for a user asks for the user.
+Only then declare that account as the `owner_id` of the claim.
+
 ## Erasure of an account
 
 `gdpr.erasure.requested` for an account (or `CDNGDPRProvider.delete` in process):
 
 | The upload | What happens | When |
 |---|---|---|
-| nothing references it | row, original and renditions deleted | at once; over comm after the commit of core's handler |
-| referenced, and somebody else uploaded the same bytes | the references move to their row, this row and its own file are deleted | at once |
-| referenced | `uploaded_by` and `PRIVATE_FIELDS` cleared, an `ErasedUpload` mark written; the file goes on serving its holder | at once |
-| ... and its last reference is released | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
+| nothing references it, or only claims made in the account's own name | row, original and renditions deleted | at once; over comm after the commit of core's handler |
+| somebody else uploaded the same bytes | this row and its own file are deleted; ownerless claims are on the other rows too, and go on holding the bytes there | as the first |
+| held by an ownerless claim, or by a holder in `ERASURE_RETAINED_REFS`, and uploaded by nobody else | stays for them. `uploaded_by`, `PRIVATE_FIELDS` and the file name are gone from the row, the stored file is renamed to `media-<row id>.<ext>`, an `ErasedUpload` mark is written; the receipt lists it | as the first |
+| ... and its last claim goes | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
+
+**What is left of the account** in the third case, and under whose name: the content, its
+renditions, hash, size, dimensions, type and upload time, on a row without an uploader; the
+claims of its holders; and the mark, a keyed digest that nobody can turn into the account
+without its id and the salt. The row answers `shared: false`, so nobody can adopt the file
+by its ref, and a private one yields a URL only to a call with `allow_private_urls`. cdn
+does not look into the content: a photo still shows whom it shows. The receipt of the
+erasure says so instead of counting the file as done:
+
+```json
+"counts": {"objects_removed": 4, "objects_anonymized": 1, "objects_retained": 1,
+           "not_deleted": [{"ref": "file/<hash>", "reason": "claim_without_proven_owner",
+                            "holders": ["listings/listing"]}]}
+```
+
+`reason` is `claim_without_proven_owner` or `retained_holder`; at most 50 are listed,
+`objects_retained` counts all. Such a claim may turn out to be the erased person's own: when
+their listing is erased by its library and the claim released, the file goes.
+
+**What a holder of such a file goes on showing**: the ref is the hash, so it resolves;
+`cdn.describe` and `cdn.describe_many` answer as before, with a working link; rendition and
+poster URLs are the same. Only links to the *original* made earlier answer 404, because it
+was renamed: a public URL of a picture or a video, and a signed one before its time. Keep
+refs and describe them when a page is rendered. The renaming copies the file, moves the row
+over and only then deletes the old name, so the row points at a whole file at every step,
+also on a storage that cannot rename; what fails is taken up by the next
+`collect_released`, and the erasure stays open until then.
+
+**What a holder sees whose file went** (a claim made in the erased account's name): the ref
+it stored resolves to nothing. `cdn.describe_many` lists it in `missing`, `cdn.describe`
+raises `LookupError`, a URL stored earlier answers 404, and a page shows a placeholder or a
+broken picture. A later release is answered with the ref in `errors`. One WARNING per file
+names the kind of the holder.
 
 **No file is deleted inside a caller's transaction**: a rollback would bring the row
 back without it. `erasure._destroy` commits `deleting_since` first and deletes files
@@ -618,31 +700,33 @@ dedup and merges avoid it, and the next collection, sweep or erasure finishes it
 
 A row with `uncollectable_since` absorbed bytes that nothing ever claimed
 (`collection.keep`); a release starts no clock on it, and only the erasure of its owner
-(or of the `file` ref) deletes it. Code of yours that releases a last reference calls
-`collection.release(row)`.
+(or of the `file` ref) deletes it. Code of yours that takes references off a row calls
+`claims.drop(row, keys)` on each locked row that has them, which does the rest.
 Core's comm handler is such a caller, so `erase` returns `None` there and
 `marks.note_open_request`, the next subscriber of the same event, sends the receipt.
 
-**The `media` part is done when nothing is left**, asked of the database after the
-deletions: no marked object, no upload that landed meanwhile. Until then there is no
+**The `media` part is done when nothing of the account is left**, asked of the database
+after the deletions: no marked object but those that stay for others and name nobody, no
+upload that landed meanwhile. Until then there is no
 `gdpr.section.erased` receipt; the request is kept in `PendingErasure` and receipted
-when the last marked object goes. In process, `delete` raises `MediaStillReferenced`,
-whose message counts the holders (`chat/message (2)`); the orchestrator records the
-class name and retries, and the marks already written stay. The holder has to release
-its references in its own erasure (a claim field emptied or its row deleted does
-that) and must not wait for `media` to be done first. If it never does, the closure
-is stuck after the orchestrator's last attempt, and after the release somebody has to
-run `gdpr_stuck_erasures --redrive <id>`.
+when the last marked object goes. In process, `delete` raises `MediaStillReferenced`
+or `MediaErasureIncomplete` (a file could not be deleted); the orchestrator records the
+class name and retries, and the marks already written stay. No holder has to release
+anything first. Erasures that 0.36.2 or earlier left open because of a holder are
+finished by the next `collect_released`, or when the request is repeated.
+
+A `recording` or `workspace` subject takes the references of that entity away and deletes
+what the entity had claimed in its uploader's name and nothing else references. Other
+files stay and `cdn_audit_claims` counts them.
 
 Marks and open requests name the subject by HMAC-SHA256 under a random salt stored in
 the database (`ErasureSalt`), so rotating `SECRET_KEY` loses none. A lost salt is not
 replaced while marks or requests exist: `marks.ErasureSaltMissing`. An open
 `PendingErasure` also holds the raw key, which the receipt has to repeat.
 
-A holder that rightly keeps a file after its uploader is gone (the logo of a
-workspace) goes in `STAPEL_CDN["ERASURE_RETAINED_REFS"]`: its files stay, ownerless
-and with their file name, do not keep the part open and are counted as
-`objects_retained` in the receipt.
+A holder that rightly keeps a file after its uploader is gone, also one it claimed in
+that person's name (the logo of a workspace), goes in
+`STAPEL_CDN["ERASURE_RETAINED_REFS"]`: its files stay as in the third case.
 
 `collect_released` also retries marked objects whose deletion failed.
 
@@ -666,7 +750,7 @@ def test_post_media_survives_sweep(client, user):
         post_id = create_post_over_http(client, images=[ref], cover=ref)
         media.assert_survives(ref)                    # row and bytes still there
         delete_post_over_http(client, post_id)
-        media.assert_reaped(ref)                      # released, then reaped
+        media.assert_reaped(ref)                      # released; reaped if the claim declared the uploader
 ```
 
 - Write through the module's own public path (HTTP, or the service function
@@ -676,6 +760,9 @@ def test_post_media_survives_sweep(client, user):
 - Each sweep uploads an unattached control first and raises `SweepSawNothing`
   unless that control was reaped: a sweep that saw no candidates proves
   nothing.
+- `assert_reaped` fails unless the release reached the CDN. The file must then be gone
+  if the claim had declared its uploader, and still be there if not (see *Whose release
+  deletes a file*).
 - `assert_survives` records the claim models whose key (`service/entity_type`)
   the surviving row carries. A ref nobody claimed fails with `no claim reached
   the CDN`.
@@ -886,13 +973,12 @@ a caller asks it:
 | upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none |
 | `GET images/<type>/random/` (staff) | owner, service — staff only with `owner_and_staff` |
 | admin original link | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)" |
-| `cdn.describe` / `cdn.describe_many` (comm, with or without `clean`) | the calling service — it owns the access decision for its own readers |
+| `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; nobody else |
 | `images/<type>/<hash>/original/` | streams bytes (no URL) to the owner or a service |
 
-"Owner" means a principal holding a row for the ref: identical bytes uploaded
-by two principals are two rows over one blob and each owns the ref. Under
-`DEDUP_SCOPE = "global"` a second uploader of the same bytes gets no row and so
-is not an owner (`checks.W006` says so). `PRIVATE_URL_AUDIENCE`: `"owner"`
+"Owner" means the uploader of the row. Identical bytes uploaded by two principals
+are two rows over one blob: each is answered from their own row (its file name, type
+and size), and neither gets anything of the other's. `PRIVATE_URL_AUDIENCE`: `"owner"`
 (default), `"owner_and_staff"` (staff are owners-by-role — off by default,
 because a support desk reading customers' documents is a decision, not a
 side-effect of `is_staff`), or `"any"` (the behaviour up to 0.30.0: whoever the
@@ -921,9 +1007,11 @@ Rotating `SECRET_KEY` invalidates every outstanding link.
 
 **What remains with the consumer.** A signed link expires. A service that
 stores a `cdn.describe` snapshot (chat attachments) and serves it later must
-re-describe at read time instead of replaying stored URLs. The comm Functions
-answer services, so who may *see* a private ref is the consuming service's
-decision, and whether a sender may *share* one is answered by `cdn.ownership`.
+re-describe at read time instead of replaying stored URLs. Who may *see* a private
+ref is decided here for a `viewer_id`, and by the consuming service where it passes
+`allow_private_urls`; a call with neither gets the descriptor without URLs and one
+WARNING naming the consumer and the kinds of the refs. Whether a sender may *share*
+one is answered by `cdn.ownership`.
 
 ## App-layer override vs upstream contribution — rule of thumb
 
