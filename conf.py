@@ -490,8 +490,8 @@ DEFAULTS = {
     # object's bytes to (stapel_cdn.access): "owner" — the principal holding
     # the ref, or a service caller; "owner_and_staff" — staff as well;
     # "any" — whoever the endpoint's guard admits (checks.W017). Any other
-    # value is "owner". The comm Functions answer services and are not
-    # affected.
+    # value is "owner". It holds for the viewer_id of the comm Functions as
+    # well; with "any" they give the URLs of a private object to every call.
     "PRIVATE_URL_AUDIENCE": "owner",
 }
 

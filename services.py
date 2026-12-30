@@ -826,8 +826,8 @@ def describe_refs(refs, viewer=None) -> dict:
     for; ``None`` is nobody in particular. A viewer that uploaded these bytes
     is answered from its own row. A private or protected object of somebody
     else comes back without URLs and with ``meta_reason: "not_authorized"``
-    (:mod:`stapel_cdn.access`) — never a refusal of the batch, so the public
-    items still describe.
+    (:mod:`stapel_cdn.access`; not where ``PRIVATE_URL_AUDIENCE`` lets the viewer
+    have them) — never a refusal of the batch, so the public items still describe.
     """
     from .access import NOBODY, snapshot_for, viewer_key
 

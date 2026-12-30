@@ -32,8 +32,9 @@ nullable columns on the four media tables, one small table).
 
    <!-- RELEASE-NUMBERS: before the tag replace every "later than X" above by the number of the release that has the check. -->
 
-   **`RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both stay at `876000` until every
-   library of the list that the host uses is past the version given here.** A library of
+   **Set `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both to `876000` (the defaults are
+   192 and 48 hours) before the install, and keep them there until every library of the
+   list that the host uses is past the version given here.** A library of
    the host's own that stores refs from requests belongs in the list too.
 2. **Migrate before the new code starts**, then replace every process: web, workers and
    consumers. The previous version keeps working on the new schema; the new one does not
@@ -59,6 +60,9 @@ nullable columns on the four media tables, one small table).
    kinds of the refs. Public images are not affected. Earlier versions ignore the new
    parameters, so a consumer can send them already. stapel-chat up to 0.21.1 does not:
    voice messages and documents in a chat have no links until it does.
+   A host that has set `PRIVATE_URL_AUDIENCE = "any"` (`checks.W017`) is the exception:
+   there every call gets the URLs of a private object, also one that names neither, and no
+   WARNING is logged, as in 0.36.2.
    `clean: true` needs `allow_private_urls` as well (stapel-moderation before 0.11.0
    does not send it and screens the public rendition).
 5. **More files stay.** A file is deleted by age only when nothing ever claimed it, or
@@ -89,6 +93,9 @@ nullable columns on the four media tables, one small table).
    gives the new one. A page or cache that keeps URLs of originals has to expire
    (stapel-chat after `ATTACHMENT_URL_CACHE_S`, 60 s; stapel-cms after
    `CACHE_TTL_SECONDS`, 300 s); store refs, not URLs.
+   A picture that was imported from a sign-in provider without `owner_id`
+   (stapel-profiles up to 0.24.1 sends none) is not in the receipt: when its last claim has
+   gone, the picture of an erased person stays until the TTLs of step 1 are restored.
 8. **`DEDUP_SCOPE = "global"` is now the same as `"owner"`**: everybody who uploads gets a
    row of their own, which counts towards their quota, and the bytes are stored once.
    Remove the setting (`checks.W006`). People who were answered with another person's row
@@ -103,8 +110,17 @@ nullable columns on the four media tables, one small table).
 10. **`cdn_claims_audit` and the receipts.** `counts.not_deleted` holds refs, and
    stapel-gdpr stores receipts, so the audit of stapel-core reports them as refs outside
    a claim. They are not. With stapel-gdpr up to 0.10.3 name the columns in
-   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`: `gdpr.ErasurePart.counts`, and
-   `gdpr.ErasureRequest.subject_key` where files are erased by their ref.
+   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`, a dict of column to reason (a list is ignored).
+   The second one is needed where files are erased by their ref:
+
+   ```python
+   STAPEL_CDN_CLAIMS = {
+       "EXEMPT_FIELDS": {
+           "gdpr.ErasurePart.counts": "a receipt lists the files that were not deleted",
+           "gdpr.ErasureRequest.subject_key": "the ref of a file that was erased",
+       },
+   }
+   ```
 
 ### Going back
 
@@ -202,7 +218,7 @@ To go back see above; after the migration was reversed the claims have to be sen
   logged there without file names. `cdn_claims_audit` no longer reads it, nor the columns
   of an open erasure (`PendingErasure`).
 - `services.describe_refs(refs)` without a viewer returns no private URL (it answered as
-  a service).
+  a service), except with `PRIVATE_URL_AUDIENCE = "any"`.
 - `cdn_collect_released` and `cdn_sweep_unclaimed` exit non-zero under an unusable TTL;
   the first one works on the erasures before that.
 - `testing.sweep_survival().assert_reaped` checks, for a claim that did not declare the

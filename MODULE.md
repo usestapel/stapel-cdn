@@ -208,8 +208,8 @@ boto3 and changes nothing; not part of `all`). See the submodule table below and
   `cdn.describe_many` (the render-metadata snapshot for one ref / a page of
   refs — see the contract table below; consumers keep the non-expiring facts
   with the ref and resolve URLs on every read; private URLs only for a named
-  viewer who has access or with the caller's consent, see *Who gets a signed
-  link*), `cdn.ownership` (who holds each ref, and its visibility —
+  viewer who has access or with the caller's consent, or for every call where
+  `PRIVATE_URL_AUDIENCE` is `"any"`, see *Who gets a signed link*), `cdn.ownership` (who holds each ref, and its visibility —
   the write-side check of a consumer) and `cdn.refs_sync`
   (`stapel_cdn.functions`, called via `stapel_core.comm.call` — no import of this package
   needed); subscribes to actions `user.deleted` / `user.deletion_initiated` / `user.deletion_cancelled` / `user.merged` (`stapel_cdn.actions`); Kafka consumer
@@ -427,7 +427,7 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `WATERMARK_KEEP_CLEAN` | `True` | Keep a clean copy of each watermarked rendition in the protected tree, for machine readers (`cdn.describe` `{"clean": true}` → signed `clean_url`). |
 | `PROTECTED_MEDIA_PREFIX` | `"protected"` | Stored-but-not-public image bytes: a watermarked image's original and clean copies. The operator denies it on the public media route. |
 | `SIGNED_MEDIA_TTL_SECONDS` | `900` | Lifetime of a signed protected- or private-media link. |
-| `PRIVATE_URL_AUDIENCE` | `"owner"` | Who an HTTP path of this library hands a URL to a private or protected object: `"owner"` (the principal holding the ref, or a service caller), `"owner_and_staff"`, `"any"` (up to 0.30.0; `checks.W017`). See **Who gets a signed link**. |
+| `PRIVATE_URL_AUDIENCE` | `"owner"` | Who an HTTP path of this library hands a URL to a private or protected object: `"owner"` (the principal holding the ref, or a service caller), `"owner_and_staff"`, `"any"` (up to 0.30.0; `checks.W017`). Holds for the `viewer_id` of the comm Functions too; with `"any"` they answer every call with the URLs of a private object. See **Who gets a signed link**. |
 | `PRIVATE_MEDIA_URLS` | `"signed"` | The URL handed out for an object under `PRIVATE_MEDIA_PREFIX` (documents, archives, voice notes). `"signed"`: a short-lived app-served link; `"public"`: `MEDIA_URL` + path, world-readable (`checks.W016`). See **Private and protected media on the public route**. |
 
 ### Media submodules — extras, opt-in, and system checks (tag `stapel_cdn`)
@@ -491,7 +491,7 @@ class MyImageUpload(ImageUploadView):
 | Name | Direction | Contract |
 |---|---|---|
 | `cdn.media_exists` | provides (function) | `call("cdn.media_exists", {"ref": "<type>/<hash>"})` → `{"exists": bool}`. Ref prefixes: any configured `STAPEL_CDN["ASSET_TYPES"]` value (default `avatar`), `video`, `file`, `audio`. |
-| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. Optional: `viewer_id` (the account the answer is for), `allow_private_urls: true` (the caller has checked its own readers), `owner_id` (whose upload is meant when several people uploaded the bytes; grants nothing), `consumer` (a name for the log). Without `allow_private_urls` or a `viewer_id` that has access, a private object comes without URLs, with `meta_reason: "not_authorized"`. `clean: true` needs `allow_private_urls`. |
+| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. Optional: `viewer_id` (the account the answer is for), `allow_private_urls: true` (the caller has checked its own readers), `owner_id` (whose upload is meant when several people uploaded the bytes; grants nothing), `consumer` (a name for the log). Without `allow_private_urls` or a `viewer_id` that has access, a private object comes without URLs, with `meta_reason: "not_authorized"` (with them where `PRIVATE_URL_AUDIENCE` is `"any"`). `clean: true` needs `allow_private_urls`. |
 | `cdn.describe_many` | provides (function) | `call("cdn.describe_many", {"refs": [...]})` → `{"items": {ref: snapshot}, "missing": [ref, ...]}`. One query per model for a whole page of attachments; an unknown ref is data, not an error. Max 50 refs per call. The options of `cdn.describe` except `clean`, for the whole page. |
 | `cdn.ownership` | provides (function) | `call("cdn.ownership", {"refs": [...], "owner_id": "<principal>"})` → `{"items": [{ref, exists, owner_id, owned, shared, visibility}]}`, one item per distinct ref in the order asked, one query per model, at most `functions.OWNERSHIP_LIMIT` (100) refs. `owned` — the principal holds a row for the ref (identical bytes uploaded by two principals are two rows, each owns the ref; `null` when no `owner_id` is given); `owner_id` — the uploader of the row that answers: the principal's own, else the oldest (`null` for the service-owned pool); `shared` — a public file without an uploader, which anybody may reference; `visibility` — `public` / `private` / `protected` (`null` for an unknown ref). Service-to-service: the write-side check a consumer runs before accepting a ref from a sender (see *Checking a ref before storing it*). |
 | `cdn.refs_sync` | provides (function) | `call("cdn.refs_sync", {"service", "entity_type", "entity_id", "old_hashes", "new_hashes", "owner_id"})` → `{"added", "removed", "errors"}`. Same logic as `RefSyncView` / `services.apply_ref_sync` / the `cdn.ref.sync` event. `owner_id` (optional) is the account in whose name the entity holds the files; see *Whose release deletes a file*. |
@@ -681,7 +681,8 @@ Only then declare that account as the `owner_id` of the claim.
 renditions, hash, size, dimensions, type and upload time, on a row without an uploader; the
 claims of its holders; and the mark, a keyed digest that nobody can turn into the account
 without its id and the salt. The row answers `shared: false`, so nobody can adopt the file
-by its ref, and a private one yields a URL only to a call with `allow_private_urls`. cdn
+by its ref, and a private one yields a URL only to a call with `allow_private_urls` (or
+to whom `PRIVATE_URL_AUDIENCE` admits besides the owner). cdn
 does not look into the content: a photo still shows whom it shows. The receipt of the
 erasure says so instead of counting the file as done:
 
@@ -994,7 +995,7 @@ a caller asks it:
 | upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none |
 | `GET images/<type>/random/` (staff) | owner, service — staff only with `owner_and_staff` |
 | admin original link | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)" |
-| `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; nobody else |
+| `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; with `"any"` every call gets the URLs of a private object, also one that names neither, and no WARNING is logged |
 | `images/<type>/<hash>/original/` | streams bytes (no URL) to the owner or a service |
 
 "Owner" means the uploader of the row. Identical bytes uploaded by two principals
@@ -1031,7 +1032,8 @@ stores a `cdn.describe` snapshot (chat attachments) and serves it later must
 re-describe at read time instead of replaying stored URLs. Who may *see* a private
 ref is decided here for a `viewer_id`, and by the consuming service where it passes
 `allow_private_urls`; a call with neither gets the descriptor without URLs and one
-WARNING naming the consumer and the kinds of the refs. Whether a sender may *share*
+WARNING naming the consumer and the kinds of the refs (with `PRIVATE_URL_AUDIENCE =
+"any"`: the URLs of a private object, and no WARNING). Whether a sender may *share*
 one is answered by `cdn.ownership`.
 
 ## App-layer override vs upstream contribution — rule of thumb

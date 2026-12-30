@@ -18,7 +18,8 @@ The comm Functions (``cdn.describe`` / ``cdn.describe_many``) decide by what
 the call names: ``viewer_id``, for whom the rules below hold, or
 ``allow_private_urls``, by which the consuming module takes the decision for its
 own readers (a chat answers participants only). A call that names neither gets
-no such URL.
+no such URL, unless ``PRIVATE_URL_AUDIENCE`` is ``"any"``: then it gets the URLs of
+private objects, and nothing is logged.
 
 Who passes, for a private or protected object:
 
@@ -29,9 +30,9 @@ Who passes, for a private or protected object:
   neither is handed anything of the other's;
 * staff, only when ``STAPEL_CDN["PRIVATE_URL_AUDIENCE"]`` is
   ``"owner_and_staff"``;
-* anyone the endpoint's guard admits, only when it is ``"any"`` — the
-  behaviour before this decision existed, an explicit opt-out
-  (``checks.W017``).
+* anyone the endpoint's guard admits and, for a private object, every comm call,
+  only when it is ``"any"`` — the behaviour before this decision existed, an
+  explicit opt-out (``checks.W017``).
 
 Everyone else gets the object's non-sensitive metadata and no URL to its
 bytes: ``meta_reason: "not_authorized"`` (:func:`withhold`). A public object
@@ -75,7 +76,7 @@ class Viewer:
 
 #: A service-to-service caller that decides for its own readers.
 SERVICE = Viewer(service=True)
-#: Nobody in particular: gets public URLs only.
+#: Nobody in particular: gets public URLs only, unless the audience is ``"any"``.
 NOBODY = Viewer()
 
 
@@ -99,7 +100,8 @@ def viewer_from_context(context) -> Viewer:
     An explicit ``context["cdn_viewer"]`` wins, then ``context["request"]``.
     A serializer rendered with neither is rendering for nobody in particular
     and gets public URLs only — fail closed, so a host that serializes a
-    private object without saying for whom never leaks its link.
+    private object without saying for whom does not leak its link (it does with
+    ``PRIVATE_URL_AUDIENCE = "any"``).
     """
     context = context or {}
     viewer = context.get("cdn_viewer")

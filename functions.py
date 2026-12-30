@@ -94,7 +94,8 @@ _READER_PROPERTIES = {
             "The caller has decided that whoever it passes the answer to may "
             "receive every object named: include signed URLs of private and "
             "protected ones. Without it, and without a viewer_id that has "
-            "access, they come without URLs."
+            "access, they come without URLs (private ones with them where "
+            "STAPEL_CDN['PRIVATE_URL_AUDIENCE'] is 'any')."
         ),
     },
     "owner_id": {
@@ -224,8 +225,10 @@ def describe(payload: dict) -> dict:
 
     Otherwise the snapshot comes without them and with
     ``meta_reason: "not_authorized"``, and a call that named neither is logged
-    once at WARNING with the consumer and the kinds. ``owner_id`` picks the row
-    when several people uploaded the same bytes.
+    once at WARNING with the consumer and the kinds. With
+    ``PRIVATE_URL_AUDIENCE = "any"`` every call gets the URLs of a private
+    object, also one that names neither, and nothing is logged. ``owner_id``
+    picks the row when several people uploaded the same bytes.
 
     ``{"clean": true}`` is for machine readers (moderation, vision models):
     watermarked variants gain a signed ``clean_url`` and a protected original
