@@ -31,8 +31,10 @@ nullable columns on each of the four media tables).
    and it runs until its last process has stopped. A library without the check may have
    claimed a file for somebody who did not upload it, and cdn does not see a use that no
    claim was sent for. With the default TTLs a file that its uploader has not let go of can
-   be deleted in that time, row and bytes, and cdn cannot bring it back. It takes both keys,
-   because `cdn_sweep_unclaimed` deletes released files too, after `UNCLAIMED_TTL_HOURS`.
+   be deleted, row and bytes, and cdn cannot bring it back. 0.37.0 itself deletes by age only
+   what step 5 names; there the keys are for the uses it does not see, and for a host that
+   goes back. It takes both, because `cdn_sweep_unclaimed` deletes released files too, after
+   `UNCLAIMED_TTL_HOURS`.
 
    The libraries of this table store media refs that arrive in requests. Their release with
    the check asks `cdn.ownership` whose a ref is before storing it. The numbers that are
