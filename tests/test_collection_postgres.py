@@ -125,13 +125,22 @@ def test_an_erasure_and_the_release_it_waits_for_at_once():
 
 
 def test_the_partial_index_serves_the_queue():
+    """One released file among many that were never claimed: with statistics over so
+    many rows every other way to it costs many times as much."""
     released()
-    File.objects.filter(refs=[]).update(unreferenced_since=timezone.now() - timedelta(days=30))
+    long_ago = timezone.now() - timedelta(days=30)
+    File.objects.bulk_create(
+        File(
+            file_hash=f"{i:064x}", original_filename="a.pdf", file_extension=".pdf",
+            original=f"none/{i}.pdf", original_size=1, unreferenced_since=long_ago,
+        )
+        for i in range(5000)
+    )
     with connection.cursor() as cursor:
-        cursor.execute("SET enable_seqscan = off")
-        plan = File.objects.filter(collection.released_q()).explain()
-        cursor.execute("RESET enable_seqscan")
-    assert "cdn_file_released" in plan
+        cursor.execute("ANALYZE cdn_file")
+    queue = File.objects.filter(collection.released_q())
+    assert queue.count() == 1
+    assert "cdn_file_released" in queue.explain()
 
 
 def test_an_entity_erasure_keeps_a_claim_that_lands_while_it_reads():
