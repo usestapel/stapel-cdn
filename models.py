@@ -10,7 +10,7 @@ import re
 
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
 
@@ -1507,27 +1507,6 @@ class ErasedUpload(models.Model):
         return f"{self.kind} {self.object_id} of an erasure"
 
 
-class ImportedFor(models.Model):
-    """For whom a service imported an image (``stapel_cdn.service_imports``), so
-    that their erasure finds it; an empty ``account`` for nobody named.
-
-    No foreign keys: a process of the previous release deletes images and users
-    without knowing this table.
-    """
-
-    image_id = models.BigIntegerField(help_text="Primary key of the image")
-    account = models.CharField(max_length=255, db_index=True, blank=True, editable=False)
-
-    class Meta:
-        db_table = "cdn_imported_for"
-        constraints = [
-            models.UniqueConstraint(fields=["image_id", "account"], name="cdn_imported_for_unique"),
-        ]
-
-    def __str__(self):
-        return f"image {self.image_id}, imported for an account"
-
-
 class ErasureSalt(models.Model):
     """The one row (pk 1) whose random salt names the subjects of open erasures.
 
@@ -1613,6 +1592,35 @@ def enqueue_image_processing(image_id) -> None:
             "`manage.py regenerate_media --ids %s` does it now.",
             image_id, e, image_id,
         )
+
+
+def insert_first(sender, instance, **kwargs):
+    """``pre_save``, for ``ownership.create_media``: the INSERT names the file and
+    :func:`store_inserted` writes it, in the same transaction. The other order
+    leaves the file of a refused insert behind, and it cannot be deleted for sure:
+    an upload that has not committed yet may be about to name it."""
+    original = instance.original
+    if instance.__dict__.pop("insert_first", False) and original and not original._committed:
+        instance._to_store = original.file
+        original.name = original.field.generate_filename(instance, original.name)
+        original._committed = True
+
+
+def store_inserted(sender, instance, **kwargs):
+    """``post_save``, connected before every other receiver: they may read the file."""
+    content = instance.__dict__.pop("_to_store", None)
+    if content is None:
+        return
+    original = instance.original
+    saved = original.storage.save(original.name, content, max_length=original.field.max_length)
+    if saved != original.name:  # a storage that never overwrites
+        original.name = saved
+        sender.objects.filter(pk=instance.pk).update(original=saved)
+
+
+for _model in (Image, Video, File, Audio):
+    pre_save.connect(insert_first, sender=_model)
+    post_save.connect(store_inserted, sender=_model)
 
 
 # Signals for automatic variant generation

@@ -332,7 +332,6 @@ def remains(subject_type: str, subject_key, subject: str) -> tuple[int, int, Cou
     that landed while its account was being erased, a new row over an erased
     file. Read last, after every deletion."""
     from .erasure import media_models, rows_of_entity, rows_of_ref
-    from .service_imports import made_for
 
     if subject_type == SUBJECT_ACCOUNT:
         open_, retained, holders = still_held(subject)
@@ -341,7 +340,6 @@ def remains(subject_type: str, subject_key, subject: str) -> tuple[int, int, Cou
             .exclude(pk__in=marked_rows(m, subject).values("pk")).count()
             for m in media_models()
         )
-        owned += made_for(subject_key)
         if owned:
             holders["uploaded meanwhile"] = owned
         return open_ + owned, retained, holders

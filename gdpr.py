@@ -186,10 +186,10 @@ class CDNGDPRProvider(GDPRProvider):
         so it means that no object of this user is left, asked of the database
         after the deletions and not derived from them. The order:
 
-        1. every upload of the account, and every image a service imported for it
-           alone (``service_imports``), gets a mark (``stapel_cdn.marks``). From
+        1. every upload of the account gets a mark (``stapel_cdn.marks``). From
            here on they are found again, also when a deletion fails and the
-           user row is gone by the next attempt;
+           user row is gone by the next attempt. An image that a service imported
+           for it is none (``service_imports``): it goes after its last claim;
         2. unreferenced ones are deleted (:meth:`purge_unreferenced`);
         3. claims in the account's own name end (``erasure.disown``). A file
            that a claim of unknown owner or a holder in ``ERASURE_RETAINED_REFS``
@@ -206,7 +206,7 @@ class CDNGDPRProvider(GDPRProvider):
         from django.db import transaction
         from django.db.models import Q
 
-        from . import marks, service_imports
+        from . import marks
         from .erasure import _destroy, _zero_counts, disown, media_models
         from .stripping import StrayNames
 
@@ -215,7 +215,6 @@ class CDNGDPRProvider(GDPRProvider):
             for model in media_models():
                 for row in model.objects.filter(uploaded_by_id=user_id).order_by("pk"):
                     marks.mark(row, subject)
-        service_imports.let_go_of(user_id, subject)
         counts, strays = _zero_counts(), StrayNames()
         counts["objects_anonymized"] = 0
         self.purge_unreferenced(user_id, counts)

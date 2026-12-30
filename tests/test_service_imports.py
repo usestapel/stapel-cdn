@@ -1,5 +1,5 @@
 """Files that a service imported and nobody uploaded (``cdn.import_from_url``):
-they go with their last claim, and with the person they were imported for."""
+they go with their last claim, whoever made it."""
 import hashlib
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,13 +10,14 @@ from django.core.files.base import ContentFile
 from django.utils import timezone
 from stapel_core.comm import call
 
-from stapel_cdn import actions, marks
+from stapel_cdn import marks
 from stapel_cdn.claim_audit import (
     kept_for_want_of_an_owner, released_counts, repair_released, unowned_files,
 )
 from stapel_cdn.collection import collect_released, kept_q
 from stapel_cdn.erasure import erase, erase_entity
-from stapel_cdn.models import Image, ImportedFor, PendingErasure
+from stapel_cdn.gdpr import MediaErasureIncomplete
+from stapel_cdn.models import Image, PendingErasure
 from stapel_cdn.ownership import create_media
 from stapel_cdn.services import apply_ref_sync, sweep_unclaimed
 from stapel_cdn.tests.test_collection import files_under, media_root, user  # noqa: F401
@@ -172,165 +173,31 @@ class TestReleasedByAnEarlierVersion:
         assert unowned_files() == []
 
 
-class TestThePersonItIsFor:
-    def test_their_erasure_finds_it(self, commit, receipts, media_root):  # noqa: F811
+class TestAnErasureOfAPersonLeavesIt:
+    @pytest.mark.parametrize("named", [False, True], ids=["as documented", "with owner_id"])
+    def test_until_its_holder_lets_go(self, commit, receipts, media_root, named):  # noqa: F811
+        """``owner_id`` is no parameter of the import: accepted, as every other
+        unknown one, and nothing is recorded."""
         jane = user("jane")
-        imported(jane)
-        assert commit(ask, jane) is None
-        assert files_under(media_root) == [] and not ImportedFor.objects.exists()
-        (receipt,) = receipts()
-        assert receipt["counts"]["objects_removed"] == 1
-
-    def test_held_it_is_listed_and_goes_with_the_claim(self, commit, receipts, media_root):  # noqa: F811
-        jane = user("jane")
-        imported(jane)
-        hold(owner=jane)
+        assert imported(jane if named else None) == REF
+        hold()
         commit(ask, jane)
         (receipt,) = receipts()
-        assert receipt["counts"]["not_deleted"] == [{
-            "ref": REF, "reason": "claim_without_proven_owner", "holders": ["profiles/profile"],
-        }]
-        commit(let_go, owner=jane)
-        assert files_under(media_root) == []  # at once, no grace period
-
-    def test_the_holder_lets_go_first(self, commit, receipts, media_root):  # noqa: F811
-        jane = user("jane")
-        imported(jane)
-        hold(owner=jane)
-        commit(let_go, owner=jane)
-        commit(ask, jane)
-        assert files_under(media_root) == [] and len(receipts()) == 1
-
-    @pytest.mark.parametrize("other", [None, "bob"], ids=["for nobody named", "for somebody else"])
-    @pytest.mark.parametrize("first", [True, False], ids=["jane first", "jane second"])
-    def test_imported_for_others_as_well_it_stays(self, commit, media_root, other, first):  # noqa: F811
-        jane, bob = user("jane"), other and user(other)
-        for owner in (jane, bob) if first else (bob, jane):
-            imported(owner)
-        commit(erase, "account", jane.pk)
-        assert len(files_under(media_root)) == 1
-        assert not ImportedFor.objects.filter(account=str(jane.pk)).exists()
-        if bob:
-            commit(erase, "account", bob.pk)
-            assert files_under(media_root) == []
-
-    def test_one_an_earlier_version_imported_is_not_theirs_alone(self, commit, media_root):  # noqa: F811
-        jane = user("jane")
-        imported()
-        ImportedFor.objects.all().delete()  # as 0.36.2 left it
-        imported(jane)
-        commit(erase, "account", jane.pk)
-        assert len(files_under(media_root)) == 1
-
-    def test_beside_an_upload_of_somebody_else(self, commit):  # noqa: F811
-        jane, bob = user("jane"), user("bob")
-        imported(jane)
-        theirs = uploaded(bob)
-        hold()
-        commit(erase, "account", jane.pk)
-        assert list(Image.objects.all()) == [theirs]
-        theirs.refresh_from_db()
-        assert theirs.refs == ["profiles/profile/1"]
-        assert theirs.original.storage.exists(theirs.original.name)
-
-    def test_a_merge_takes_it_along(self, commit, media_root):  # noqa: F811
-        jane, bob = user("jane"), user("bob")
-        imported(jane)
-        event = SimpleNamespace(
-            payload={"from_user_id": jane.pk, "into_user_id": bob.pk}, event_id="1",
-        )
-        commit(actions.handle_user_merged, event)
-        commit(erase, "account", jane.pk)
-        assert len(files_under(media_root)) == 1
-        commit(erase, "account", bob.pk)
-        assert files_under(media_root) == []
-
-    def test_a_merge_of_two_it_was_imported_for(self, commit, media_root):  # noqa: F811
-        jane, bob = user("jane"), user("bob")
-        imported(jane)
-        imported(bob)
-        event = SimpleNamespace(
-            payload={"from_user_id": jane.pk, "into_user_id": bob.pk}, event_id="1",
-        )
-        commit(actions.handle_user_merged, event)
-        assert [n.account for n in ImportedFor.objects.all()] == [str(bob.pk)]
-        commit(erase, "account", bob.pk)
-        assert files_under(media_root) == []
-
-    def test_nobody_is_not_a_person(self):
-        from stapel_cdn.service_imports import made_for
-
-        imported()
-        assert ImportedFor.objects.count() == 1 and made_for(None) == made_for("") == 0
-
-    def test_one_that_is_being_deleted_is_stored_again(self, media_root):  # noqa: F811
-        from stapel_cdn.service_imports import note
-
-        imported()
-        row = Image.objects.get()
-        Image.objects.update(deleting_since=timezone.now())
-        assert note(row, None) is False
-        assert imported() == REF
-        assert Image.objects.get().pk != row.pk
-
-    @pytest.mark.parametrize("there", [False, True], ids=["a copy", "a row that was there"])
-    def test_a_row_of_another_type_stands_for_it(self, commit, there):  # noqa: F811
-        from io import StringIO
-
-        from django.core.management import call_command
-
-        jane = user("jane")
-        imported(jane)
-        hold()
-        hold("9", kind=("shop", "item"))
-        if there:  # without a note, as an earlier version imported it
-            Image.objects.create(
-                file_hash=HASH, type="product", original_filename=f"import_{HASH[:16]}.png",
-                file_extension=".png", original=ContentFile(DATA, name=f"import_{HASH[:16]}.png"),
-                original_size=len(DATA),
-            )
-        call_command(
-            "retype_images", "--from", "avatar", "--to", "product", "--claimed-by", "shop/item",
-            stdout=StringIO(),
-        )
-        row = Image.objects.get(type="product")
-        accounts = {n.account for n in ImportedFor.objects.filter(image_id=row.pk)}
-        assert accounts == ({"", str(jane.pk)} if there else {str(jane.pk)})
-
-    def test_a_merge_waits_for_the_other_account(self):
-        jane = user("jane")
-        imported(jane)
-        event = SimpleNamespace(payload={"from_user_id": jane.pk, "into_user_id": 987654}, event_id="1")
-        with pytest.raises(actions.MergeTargetNotReady):
-            actions.handle_user_merged(event)
-
-    def test_an_import_that_lands_meanwhile_keeps_the_erasure_open(self):
-        jane = user("jane")
-        imported(jane)
-        subject = marks.account_pseudonym(jane.pk)
-        assert marks.remains("account", str(jane.pk), subject)[0] == 1
-
-    def test_the_answer_does_not_name_them(self):
-        jane = user("jane")
-        imported(jane)
-        (item,) = call("cdn.ownership", {"refs": [REF], "owner_id": str(jane.pk)})["items"]
-        assert item["owner_id"] is None and item["owned"] is False and item["shared"] is True
-
-    def test_the_user_row_deleted_directly(self, commit):  # noqa: F811
-        jane = user("jane")
-        imported(jane)
-        hold()
-        commit(jane.delete)
-        assert not ImportedFor.objects.exists()
+        assert receipt["counts"]["objects_removed"] == 0 and "not_deleted" not in receipt["counts"]
+        assert not marks.is_marked(Image.objects.get())
         commit(let_go)
+        assert collect_released()["objects_removed"] == 0
         assert collect_released(now=later())["objects_removed"] == 1
+        assert files_under(media_root) == []
 
-    def test_the_row_goes_and_the_note_with_it(self, commit):  # noqa: F811
-        imported(user("jane"))
-        hold()
-        commit(let_go)
-        collect_released(now=later())
-        assert not ImportedFor.objects.exists()
+    def test_an_answered_import_is_there_for_the_claim(self, commit):  # noqa: F811
+        jane, bob = user("jane"), user("bob")
+        imported(jane)
+        assert imported(bob) == REF
+        commit(erase, "account", jane.pk)
+        hold(owner=bob)
+        row = Image.objects.get()
+        assert row.original.storage.exists(row.original.name)
 
 
 class TestWhatAnErasedAccountLeftAndTheServiceImports:
@@ -359,3 +226,69 @@ class TestWhatAnErasedAccountLeftAndTheServiceImports:
         commit(let_go)
         assert collect_released(now=later())["objects_removed"] == 1
         assert files_under(media_root) == []
+
+
+class TestTheUserRowOfAnUploaderWasDeletedDirectly:
+    """The service has the bytes itself once it imports them."""
+
+    @pytest.fixture
+    def left(self, commit):  # noqa: F811
+        def run(claims, earlier=False):
+            jane = user("jane")
+            row = uploaded(jane, name="jane-doe.png")
+            if claims:
+                hold("5", kind=("shop", "item"))
+            if claims == "released":
+                commit(let_go, "5", kind=("shop", "item"))
+            commit(jane.delete)
+            if earlier:  # 0.36.2 left the name
+                row.refresh_from_db()
+                storage, new = row.original.storage, row.original.name.replace(f"media-{row.pk}", "jane-doe")
+                storage.save(new, ContentFile(DATA))
+                storage.delete(row.original.name)
+                Image.objects.update(original=new, original_filename="jane-doe.png")
+        return run
+
+    @pytest.mark.parametrize("earlier", [False, True], ids=["by this version", "by 0.36.2"])
+    @pytest.mark.parametrize("claims", ["", "held", "released"])
+    def test_it_goes_after_its_last_claim(self, left, commit, media_root, claims, earlier):  # noqa: F811
+        left(claims, earlier)
+        commit(imported)
+        row = Image.objects.get()
+        assert "jane" not in row.original_filename + "".join(files_under(media_root))
+        assert row.old_name is None and row.original.storage.exists(row.original.name)
+        assert unowned_files() == []
+        hold()
+        assert collect_released(now=later())["objects_removed"] == 0
+        commit(let_go)
+        if claims == "held":
+            assert collect_released(now=later())["objects_removed"] == 0
+            commit(let_go, "5", kind=("shop", "item"))
+        assert collect_released()["objects_removed"] == 0
+        assert collect_released(now=later())["objects_removed"] == 1
+        assert files_under(media_root) == []
+
+    def test_released_before_and_never_claimed_again(self, left, commit, media_root):  # noqa: F811
+        left("released")
+        commit(imported)
+        assert collect_released()["objects_removed"] == 0
+        assert collect_released(now=later())["objects_removed"] == 1
+        assert files_under(media_root) == []
+
+    def test_a_renaming_that_fails_is_finished_and_it_stays_an_import(self, left, commit, media_root):  # noqa: F811
+        left("held", earlier=True)
+        with patch("stapel_cdn.erasure._unlink", side_effect=MediaErasureIncomplete):
+            commit(imported)
+        assert Image.objects.get().old_name
+        collect_released()
+        assert [f for f in files_under(media_root) if "jane" in f] == []
+        commit(let_go, "5", kind=("shop", "item"))
+        assert collect_released(now=later())["objects_removed"] == 1
+        assert files_under(media_root) == []
+
+    def test_one_that_nothing_ever_claimed_is_left_to_the_other_job(self, left, commit):  # noqa: F811
+        """A holder that sends no claims may use it."""
+        left("")
+        commit(imported)
+        assert collect_released(now=later())["objects_removed"] == 0
+        assert sweep_unclaimed(now=later())["objects_removed"] == 1

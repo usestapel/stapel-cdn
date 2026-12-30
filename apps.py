@@ -82,13 +82,6 @@ class CdnConfig(AppConfig):
                 dispatch_uid=f"stapel_cdn.forget_marks:{media_model._meta.label}",
             )
 
-        from . import service_imports
-        from .models import Image
-
-        post_delete.connect(
-            service_imports.forget, sender=Image, dispatch_uid="stapel_cdn.imported_for"
-        )
-
         # Whether this process sees the storage the files are served from.
         from django.db.models.signals import post_save
 

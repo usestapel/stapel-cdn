@@ -204,6 +204,13 @@ def nameless_filename(row) -> str:
     return f"media-{row.pk}{extension.lower() if _EXTENSION.match(extension) else ''}"
 
 
+def _shown_name(row) -> str:
+    """``original_filename`` of a row that is being renamed: an import keeps its own."""
+    from .service_imports import is_import
+
+    return row.original_filename if is_import(row) else nameless_filename(row)
+
+
 #: What :func:`forget_name` writes.
 NAME_FIELDS = ("original_filename", "old_name")
 
@@ -301,7 +308,7 @@ def _move_to_nameless(row) -> None:
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
         raise _incomplete(row, "could not be renamed") from exc
     type(row).objects.filter(pk=row.pk).update(
-        original=new, original_filename=filename, old_name=old, updated_at=timezone.now(),
+        original=new, original_filename=_shown_name(row), old_name=old, updated_at=timezone.now(),
     )
 
 
@@ -311,7 +318,7 @@ def _drop_old_name(row) -> None:
     filename = nameless_filename(row)
     _unlink_old_name(row)
     type(row).objects.filter(pk=row.pk).update(
-        original_filename=filename, file_extension=os.path.splitext(filename)[1],
+        original_filename=_shown_name(row), file_extension=os.path.splitext(filename)[1],
         old_name=None, updated_at=timezone.now(), **fields_of_owner(type(row)),
     )
 
@@ -613,12 +620,9 @@ def clear_private_fields_on_user_delete(sender, instance, **kwargs) -> None:
     from django.contrib.auth import get_user_model
     from django.db import transaction
 
-    from .service_imports import forget_account
-
     if not isinstance(instance, get_user_model()._meta.concrete_model) or instance.pk is None:
         return
     cleared = clear_private_fields_of_owner(instance.pk)
-    forget_account(instance.pk)
     for model in media_models():
         for row in model.objects.filter(uploaded_by_id=instance.pk).order_by("pk"):
             forget_name(row)

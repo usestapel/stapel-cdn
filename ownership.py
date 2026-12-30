@@ -23,14 +23,12 @@ are the same sentence unless something counts, so the intake paths ask
 """
 from __future__ import annotations
 
-import logging
+import os
 
 from django.db import transaction
 from django.db.models import Q, Sum
 
 from .conf import DEFAULTS, cdn_settings
-
-logger = logging.getLogger(__name__)
 
 #: A hash lookup matches only objects the calling principal owns.
 SCOPE_OWNER = "owner"
@@ -152,26 +150,47 @@ def still_there(row):
 def adopt_left_behind(row):
     """``row`` of the service pool for an import of the same bytes.
 
-    What an erased account left with a holder has no uploader either. From here
-    on the service has uploaded these bytes itself, so the row is an ordinary
-    one of the pool, and the erasures that listed it no longer do. None when it
-    was deleted meanwhile.
+    What an erased account left with a holder has no uploader either, nor has the
+    upload of an account whose user row was deleted directly. From here on the
+    service has these bytes itself, so the row is an import (``service_imports``),
+    the client's file name goes, and the erasures that listed it no longer do.
+    None when it was deleted meanwhile.
     """
-    from . import marks, service_imports
+    from . import erasure, marks
+    from .collection import STAMPS, looks_never_claimed, release
+    from .service_imports import import_name, is_import
 
-    if row is None or not marks.is_marked(row) or (row.refs and not marks.try_nameless(row)):
+    if row is None:
+        return None
+    if marks.is_marked(row):
+        if row.refs and not marks.try_nameless(row):
+            return row
+    elif is_import(row):
         return row
+    model = type(row)
     with transaction.atomic():
-        group = lock_sibling_group(type(row), row.file_hash, getattr(row, "type", None))
+        group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
         row = next((r for r in group if r.pk == row.pk), None)
-        if row is None or row.deleting_since is not None or not row.refs:
-            return None  # on its way out: create_media stores the bytes again
+        if row is None or row.deleting_since is not None:
+            return None
         subjects = marks.subjects_of(row)
+        if subjects and not row.refs:
+            return None  # on its way out: create_media stores the bytes again
         marks.unmark(row)
-        service_imports.adopt_name(row)
+        if not is_import(row):
+            if not erasure.is_nameless(row):
+                erasure.forget_name(row)
+            extension = os.path.splitext(erasure.nameless_filename(row))[1]
+            row.original_filename = import_name(row.file_hash, extension)
+            untouched = row.unreferenced_since is not None and looks_never_claimed(row)
+            if not row.refs and not untouched:  # its last claim has gone already
+                release(row, by_owner=False)
+            row.save(update_fields=[*erasure.NAME_FIELDS, *STAMPS, "updated_at"])
+        if row.old_name:
+            transaction.on_commit(lambda: erasure._nameless_after_commit(model, row.pk))
         for subject in subjects:
             transaction.on_commit(lambda subject=subject: marks.settle(subject))
-    return row
+    return model.objects.filter(pk=row.pk).first()  # its file may have another name now
 
 
 def lock_sibling_group(model, file_hash: str, type: str | None = None) -> list:
@@ -201,6 +220,9 @@ def create_media(model, **fields):
     same owner whose deletion was interrupted is finished first; it would
     violate the unique constraint. The ownerless claims on these bytes hold the
     new row too (``claims.spread``).
+
+    The row is inserted before the file is stored (``models.insert_first``), so an
+    insert that the database refuses has written nothing, nor over anything.
     """
     from django.db import IntegrityError
 
@@ -214,14 +236,15 @@ def create_media(model, **fields):
             for row in group:
                 if row.deleting_since and not row.refs and row.uploaded_by_id == owner:
                     finish_deletion(row)
-            created = model.objects.create(**fields)
+            created = model(**fields)
+            created.insert_first = True
+            created.save(force_insert=True)
             spread([*group, created])
             return created
     except IntegrityError:
         # Two identical uploads at the same moment: the other one won the
         # unique (hash, type, owner) constraint. Same answer as the dedup
         # path -- hand back the row that exists.
-        _unlink_refused(model(**fields))
         lookup = {k: fields[k] for k in ("file_hash", "type", "uploaded_by") if k in fields}
         existing = model.objects.filter(**lookup).first()
         if existing is None or existing.deleting_since:
@@ -235,22 +258,6 @@ def create_media(model, **fields):
                 if existing is None:
                     raise  # deleted meanwhile
         return existing
-
-
-def _unlink_refused(row) -> None:
-    """Delete the file of an insert that the database refused, unless a row has it:
-    it is stored under the name the client sent, and nothing records it."""
-    from .stripping import names_in_use
-
-    storage = row.original.storage
-    name = row.original.field.generate_filename(row, row.original.name)  # as the insert did
-    try:
-        with transaction.atomic():
-            lock_sibling_group(type(row), row.file_hash, getattr(row, "type", None))
-            if not names_in_use(storage, [name]):
-                storage.delete(name)
-    except OSError:
-        logger.exception("cdn: %s could not be deleted after its row was refused", name)
 
 
 def owner_usage(principal) -> tuple[int, int]:

@@ -209,8 +209,7 @@ def handle_user_merged(event):
     Re-points ``uploaded_by`` on every media model this module owns —
     :class:`~stapel_cdn.models.Image`, :class:`~stapel_cdn.models.Video`,
     :class:`~stapel_cdn.models.File` and :class:`~stapel_cdn.models.Audio` —
-    from the guest that ceased to exist onto the account that absorbed it. What was
-    imported for the guest is the survivor's from then on (``service_imports``).
+    from the guest that ceased to exist onto the account that absorbed it.
     Nothing is erased: a merge is the opposite instruction to a deletion.
 
     Without this handler the loss is silent rather than loud. ``uploaded_by``
@@ -235,7 +234,6 @@ def handle_user_merged(event):
     from django.contrib.auth import get_user_model
     from django.db import transaction
 
-    from . import service_imports
     from .erasure import media_models
 
     payload = event.payload or {}
@@ -255,7 +253,7 @@ def handle_user_merged(event):
             owns_something = any(
                 model.objects.filter(uploaded_by_id=from_user_id).exists()
                 for model in media_models()
-            ) or service_imports.made_for(from_user_id) > 0
+            )
             # The survivor probe is read here, under the same guard, because a
             # malformed *into* id must not escape as a poison pill either.
             survivor_exists = (
@@ -286,7 +284,6 @@ def handle_user_merged(event):
             )
             moved += model_moved
             folded += model_folded
-        service_imports.merge_accounts(from_user_id, into_user_id)
 
     logger.info(
         "user.merged %s -> %s: %s media object(s) carried over, %s folded into "

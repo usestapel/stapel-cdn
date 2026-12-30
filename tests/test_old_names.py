@@ -293,15 +293,18 @@ def test_marks_are_not_needed(commit, media_root):  # noqa: F811
 @pytest.mark.parametrize("name", ["first.pdf", "second.pdf"])
 def test_an_upload_that_came_second_leaves_no_file(name, media_root):  # noqa: F811
     """The database refuses its row; the other one is the answer, and nothing
-    would name the file it had stored."""
+    would name a file it had stored."""
     from django.core.files.base import ContentFile
 
     from stapel_cdn.ownership import create_media
 
     bob = user("bob")
     row = store(owner=bob, name="first.pdf")
-    again = create_media(
-        File, file_hash=HASH, original_filename=name, file_extension=".pdf",
-        original=ContentFile(b"bytes", name=name), original_size=5, uploaded_by=bob,
-    )
+    with patch.object(OverwriteStorage, "_save") as written, \
+            patch.object(OverwriteStorage, "delete") as deleted:
+        again = create_media(
+            File, file_hash=HASH, original_filename=name, file_extension=".pdf",
+            original=ContentFile(b"bytes", name=name), original_size=5, uploaded_by=bob,
+        )
+    assert not written.called and not deleted.called  # the row is refused before the file is stored
     assert again == row and named(media_root) == ["first.pdf"] and row.original.read() == b"bytes"
