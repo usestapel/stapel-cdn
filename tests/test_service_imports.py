@@ -242,7 +242,8 @@ class TestWhatAnErasedAccountLeftAndTheServiceImports:
         assert adopt_left_behind(row) is None
         assert Image.objects.values().get() == before and marks.is_marked(row) is (going == "marked")
 
-    def test_an_erasure_that_waited_for_it_is_receipted(self, commit, receipts):  # noqa: F811
+    @pytest.mark.django_db(transaction=True)  # what waits for a commit runs at once
+    def test_an_erasure_that_waited_for_it_is_receipted(self, receipts):  # noqa: F811
         jane = user("jane")
         imported()
         hold()
@@ -251,7 +252,7 @@ class TestWhatAnErasedAccountLeftAndTheServiceImports:
         PendingErasure.objects.create(
             subject=subject, subject_type="account", subject_key=str(jane.pk), correlation_id="1",
         )
-        commit(imported)
+        imported()
         assert len(receipts()) == 1 and not PendingErasure.objects.exists()
 
     def test_an_uploader_of_what_was_imported(self, commit, media_root):  # noqa: F811
