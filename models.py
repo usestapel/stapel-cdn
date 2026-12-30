@@ -190,12 +190,17 @@ class Image(models.Model):
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
         "source_metadata": "text the uploaded file carried (EXIF/XMP/IPTC), not a holder's ref",
         "reencode_report": "the sanitiser's own geometry/byte counts, not a holder's ref",
+        "processing_log": "the pipeline's own log, which names files of this row, not a holder's ref",
     }
 
     #: Columns that must never leave the server: no serializer, describe
     #: snapshot, comm Function or file. tests/test_source_metadata.py walks
     #: every public surface of the package against this tuple.
     PRIVATE_FIELDS = ("source_metadata",)
+
+    #: Text columns staff may read that can say something about the uploader;
+    #: emptied together with ``PRIVATE_FIELDS`` when the row loses its owner.
+    OWNER_TEXT_FIELDS = ("processing_log",)
 
     # File identification
     file_hash = models.CharField(
@@ -1481,6 +1486,12 @@ class ErasureSalt(models.Model):
 class PendingErasure(models.Model):
     """An erasure request whose receipt waits for the subject's last object
     (``stapel_cdn.marks.settle``). Deleted when the receipt is sent."""
+
+    #: See ``Image.CDN_EXEMPT_FIELDS``. The key of a ``file`` erasure is a ref.
+    CDN_EXEMPT_FIELDS = {
+        "subject_key": "the subject an erasure request named, not a holder's ref",
+        "counts": "what an erasure removed so far, not a holder's ref",
+    }
 
     correlation_id = models.CharField(max_length=255)
     subject = models.CharField(max_length=64, db_index=True, help_text="As in ErasedUpload")

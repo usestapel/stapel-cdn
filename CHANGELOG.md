@@ -17,7 +17,7 @@ nullable columns on the four media tables).
    | Library | Release with the check |
    |---|---|
    | stapel-chat | 0.21.2 |
-   | stapel-moderation | 0.10.4 |
+   | stapel-moderation | 0.11.0 |
    | stapel-cms | later than 0.2.0 |
    | stapel-posts | later than 0.4.0 |
    | stapel-feed | later than 0.2.0 |
@@ -52,7 +52,7 @@ nullable columns on the four media tables).
    kinds of the refs. Public images are not affected. Earlier versions ignore the new
    parameters, so a consumer can send them already. stapel-chat up to 0.21.1 does not:
    voice messages and documents in a chat have no links until it does.
-   `clean: true` needs `allow_private_urls` as well (stapel-moderation up to 0.10.3
+   `clean: true` needs `allow_private_urls` as well (stapel-moderation before 0.11.0
    does not send it and screens the public rendition).
 5. **More files stay.** A file is deleted by age only when nothing ever claimed it, or
    when its last claim was its uploader's own: made with `owner_id`, by a holder whose
@@ -88,7 +88,34 @@ nullable columns on the four media tables).
    number above 0 and at most 8784000. Anything else (`0`, `-1`, `None`, `"off"`) used
    to mean the default and is now the Error `stapel_cdn.collection.E028`, which stops
    `migrate`; until it is corrected nothing is deleted by age. To keep released files, set
-   `STAPEL_CDN["COLLECT_RELEASED"] = False`.
+   `STAPEL_CDN["COLLECT_RELEASED"] = False`. The new Warning `stapel_cdn.storage.W029`
+   says that `STAPEL_CDN` names S3, which the library does not support.
+10. **`cdn_claims_audit` and the receipts.** `counts.not_deleted` holds refs, and
+   stapel-gdpr stores receipts, so the audit of stapel-core reports them as refs outside
+   a claim. They are not. With stapel-gdpr up to 0.10.3 name the columns in
+   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`: `gdpr.ErasurePart.counts`, and
+   `gdpr.ErasureRequest.subject_key` where files are erased by their ref.
+
+### Going back
+
+- **stapel-chat, while cdn stays at 0.37: not below 0.21.2.** With 0.21.1, 0.21.0 and
+  0.20.0 voice messages and files have no links and `href` answers 404, for messages old
+  and new; pictures and videos are shown. Nothing is lost: the links are back with 0.21.2
+  or later. To run an older chat, take cdn back first.
+- **stapel-cdn to 0.36.2: yes, at any step, with both TTLs at `876000`.** Set
+  `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` to `876000` before the first process of
+  0.36.2 starts, also where `COLLECT_RELEASED` was `False`, which 0.36.2 does not know.
+  It deletes a file by age after the release of any claim. Files released while 0.37 ran
+  are taken only where their uploader's own claim was released.
+  - The migration may stay. Reversing it (`migrate cdn 0017`, with the code of 0.37)
+    works as well and drops what the claims declared.
+  - Rows, files and links stay valid, renamed files included; links given out by 0.37
+    open. What 0.37 deleted or renamed is not undone.
+  - Erasures begun on 0.37 are finished by the `cdn_collect_released` of 0.36.2, by the
+    rules of that version: one whose file a holder still claims stays open until the
+    holder lets go, and a file whose renaming was interrupted keeps its old name until
+    then. Run `cdn_collect_released` on 0.37 before going back.
+- **Forward again:** the steps above from 2, with `cdn_repair_released --apply` once more.
 
 **The migration** adds nullable columns without a default: no table is rewritten, no
 index is built. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
@@ -96,8 +123,7 @@ queues behind transactions that use them, so set a `lock_timeout` on a busy data
 Measured on PostgreSQL 16.15 in a container on a loaded laptop, one table with 200,000
 rows and no other traffic: 0.36 s for the migration, 121 s for
 `cdn_repair_released --apply` over all 200,000 (batches of 500, each its own statement).
-To go back, deploy the old code; the migration may stay. Reversing it drops what the
-claims declared, and they have to be sent again.
+To go back see above; after the migration was reversed the claims have to be sent again.
 
 ### Added
 
@@ -118,6 +144,8 @@ claims declared, and they have to be sent again.
 - `cdn.describe` / `cdn.describe_many`: `viewer_id`, `allow_private_urls`, `owner_id`
   (whose upload is meant when several people have the bytes) and `consumer` (a name for
   the log line). `cdn.ownership`: `shared` per item.
+- `checks.W029` warns when `STAPEL_CDN` names S3. **S3 is not connected**: files are
+  stored under `MEDIA_ROOT`. Django's `STORAGES` and an installed boto3 are not looked at.
 - A WARNING for every `file` erasure: who ordered it, the ref, how many uploads went.
 - `counts.not_deleted` in the receipt of an account erasure, present when something stays.
 
@@ -139,6 +167,10 @@ claims declared, and they have to be sent again.
   `cdn.ownership` answer from the row of the person asked about: type, size and
   owner are that person's. A download link names the file only when all of its uploaders
   gave it the same name; otherwise it carries the stored name.
+- The extra `all` no longer installs boto3. The extra `s3` stays reserved and does nothing.
+- `Image.processing_log` is emptied when the image loses its uploader, and errors are
+  logged there without file names. `cdn_claims_audit` no longer reads it, nor the columns
+  of an open erasure (`PendingErasure`).
 - `services.describe_refs(refs)` without a viewer returns no private URL (it answered as
   a service).
 - `cdn_collect_released` and `cdn_sweep_unclaimed` exit non-zero under an unusable TTL;

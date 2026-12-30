@@ -57,6 +57,7 @@ its own message with it: a duplicate never returns because another worker
 merely *started*.
 """
 import logging
+import re
 from datetime import datetime, timedelta
 
 from stapel_core.background import InlineTask, background_task
@@ -184,8 +185,14 @@ def get_cdn_collect_beat_schedule(*, limit: int = 5000, time_budget: float = 900
     }
 
 
+def _without_file_name(image, text: str) -> str:
+    """``text`` without the names of files in the object's own directory: an
+    error of the image library quotes the path, and the client chose the name."""
+    return re.sub(rf"({re.escape(image.file_hash)}[/\\])[^/\\\s'\":,;]+", r"\1...", text)
+
+
 def _append_log(image, log_text: str):
-    """Append log text to image's processing_log field.
+    """Append log text to image's processing_log field, without file names.
 
     Appends to the stored log under a row lock, not to the caller's copy: the
     two variant tasks run concurrently and each loaded the row before
@@ -193,6 +200,7 @@ def _append_log(image, log_text: str):
     """
     from django.db import transaction
 
+    log_text = _without_file_name(image, log_text)
     with transaction.atomic():
         stored = (
             type(image).objects.select_for_update()

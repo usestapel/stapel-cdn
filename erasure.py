@@ -160,9 +160,9 @@ def disown(row, subject: str, counts: dict) -> None:
             row.refs = [key for key in row.refs if key in holding]
             # Whoever they named is not the uploader of this row any more.
             row.declared_claims = {k: False for k in claims.declared(row) if k in holding} or None
-            private = getattr(model, "PRIVATE_FIELDS", ())
-            for field in private:
-                setattr(row, field, None)
+            private = fields_of_owner(model)
+            for field, empty in private.items():
+                setattr(row, field, empty)
             row.save(update_fields=[
                 "refs", "declared_claims", "uploaded_by", *private, "updated_at",
             ])
@@ -299,7 +299,7 @@ def _drop_old_name(row) -> None:
             _unlink(row, storage, old)
     type(row).objects.filter(pk=row.pk).update(
         original_filename=filename, file_extension=os.path.splitext(filename)[1],
-        updated_at=timezone.now(),
+        updated_at=timezone.now(), **fields_of_owner(type(row)),
     )
 
 
@@ -544,8 +544,16 @@ def media_models() -> tuple:
     return (Image, Video, File, Audio)
 
 
+def fields_of_owner(model) -> dict:
+    """The columns of ``model`` that go with the uploader, and what an empty one holds."""
+    return {
+        **dict.fromkeys(getattr(model, "PRIVATE_FIELDS", ())),
+        **dict.fromkeys(getattr(model, "OWNER_TEXT_FIELDS", ()), ""),
+    }
+
+
 def clear_private_fields_of_owner(user_id) -> int:
-    """Clear every ``PRIVATE_FIELDS`` column on the media ``user_id`` uploaded.
+    """Clear every :func:`fields_of_owner` column on the media ``user_id`` uploaded.
 
     Rows that keep a file after their owner is gone (``uploaded_by`` is
     ``SET_NULL``) must not keep what the file carried about that owner: once
@@ -554,10 +562,10 @@ def clear_private_fields_of_owner(user_id) -> int:
     """
     cleared = 0
     for model in media_models():
-        for field in getattr(model, "PRIVATE_FIELDS", ()):
-            cleared += model.objects.filter(
-                uploaded_by_id=user_id, **{f"{field}__isnull": False}
-            ).update(**{field: None})
+        for field, empty in fields_of_owner(model).items():
+            cleared += model.objects.filter(uploaded_by_id=user_id).exclude(
+                **({f"{field}__isnull": True} if empty is None else {field: empty})
+            ).update(**{field: empty})
     return cleared
 
 

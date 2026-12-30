@@ -18,12 +18,13 @@ from stapel_core.django.management.commands.cdn_claims_audit import (
 )
 from stapel_core.django.users.models import User
 
-from stapel_cdn.models import Audio, File, Image, Video
+from stapel_cdn.models import Audio, File, Image, PendingErasure, Video
 from stapel_cdn.testing import sweep_survival
+from stapel_cdn.tests.claimapp.models import Sloppy
 
 pytestmark = pytest.mark.django_db
 
-OWN = (Image, Video, File, Audio)
+OWN = (Image, Video, File, Audio, PendingErasure)
 
 
 def _audit():
@@ -71,3 +72,29 @@ def test_audit_is_clean_over_a_processed_upload_with_a_hash_shaped_claim_key():
     own = [h for h in report["hits"] if h["model"].startswith("cdn.")]
     assert own == []
     assert report["models"] > 0
+
+
+def test_a_log_that_names_a_path_is_not_a_ref_and_a_hosts_text_field_still_is():
+    path = f"/srv/media/product/{'ab' * 32}/original.jpg"
+    Image.objects.create(
+        file_hash="ab" * 32, original_filename="p.jpg", file_extension=".jpg", type="product",
+        original_width=1, original_height=1, original_size=1, refs=[],
+        processing_log=f"[2026-01-01] THUMBNAIL ERROR: unable to load from file {path}",
+    )
+    assert _audit()["hits"] == []
+    Sloppy.objects.create(pointer=f"product/{'ab' * 32}")
+    assert [(h["model"].split(".")[-1], h["field"]) for h in _audit()["hits"]] == [("Sloppy", "pointer")]
+
+
+def test_only_the_log_column_itself_is_exempt():
+    """By model and name: another text column of the same model is still read."""
+    audited = {f.name for f in audited_fields(Image)}
+    assert "processing_log" not in audited and "original_filename" in audited
+
+
+def test_an_open_erasure_of_a_file_is_not_a_ref():
+    PendingErasure.objects.create(
+        correlation_id="c-1", subject="s", subject_type="file", subject_key=f"file/{'ab' * 32}",
+        counts={"removed": [f"file/{'ab' * 32}"]},
+    )
+    assert _audit()["hits"] == []

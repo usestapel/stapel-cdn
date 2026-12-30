@@ -18,6 +18,7 @@ from stapel_cdn.models import ErasedUpload, File, Image, PendingErasure
 from stapel_cdn.ownership import create_media
 from stapel_cdn.services import apply_ref_sync, sweep_unclaimed
 from stapel_cdn.storage import OverwriteStorage
+from stapel_cdn.tasks import generate_thumbnails
 from stapel_cdn.tests.test_collection import (  # noqa: F401
     HASH, MODELS, exists, files_under, media_root, store, user,
 )
@@ -42,7 +43,10 @@ class TestWhatIsLeft:
     def test_nothing_names_the_account(self, prefix, commit, receipts, media_root):  # noqa: F811
         jane = user("jane-doe")
         name = {"avatar": "jane-doe.png", "video": "jane-doe.mp4", "audio": "jane-doe.ogg"}.get(prefix, NAME)
-        private = {"source_metadata": {"exif": {"Artist": "Jane Doe"}}} if prefix == "avatar" else {}
+        private = {
+            "source_metadata": {"exif": {"Artist": "Jane Doe"}},
+            "processing_log": f"THUMBNAIL ERROR: /srv/media/avatar/{HASH}/jane-doe.png is truncated",
+        } if prefix == "avatar" else {}
         row = store(prefix, owner=jane, name=name, **private)
         ref = f"{prefix}/{HASH}"
         hold(ref=ref)
@@ -56,6 +60,49 @@ class TestWhatIsLeft:
         # And the holder goes on showing it.
         assert call("cdn.describe", {"ref": ref, "allow_private_urls": True})["ref"] == ref
         assert call("cdn.ownership", {"refs": [ref]})["items"][0]["shared"] is False
+
+    def test_the_log_of_an_image_an_earlier_version_left_is_emptied_too(self, commit):  # noqa: F811
+        jane = user("jane")
+        row = store("avatar", owner=jane, name="jane-doe.png")
+        hold(ref=f"avatar/{HASH}")
+        marks.mark(row, marks.subject_name("account", jane.pk))
+        Image.objects.filter(pk=row.pk).update(uploaded_by=None, processing_log="jane-doe.png")
+        PendingErasure.objects.create(
+            correlation_id="c-1", subject=marks.subject_name("account", jane.pk),
+            subject_type="account", subject_key=str(jane.pk),
+        )
+        commit(collect_released)
+        row.refresh_from_db()
+        assert is_nameless(row) and row.processing_log == ""
+
+    def test_what_the_row_says_goes_at_once_also_when_the_renaming_waits(self, commit):  # noqa: F811
+        jane = user("jane")
+        row = store("avatar", owner=jane, name="jane-doe.png", processing_log="jane-doe.png",
+                    source_metadata={"exif": {"Artist": "Jane Doe"}})
+        hold(ref=f"avatar/{HASH}")
+        with patch("stapel_cdn.erasure.make_nameless", return_value=False):
+            commit(erase_account, jane.pk)
+        row.refresh_from_db()
+        assert not is_nameless(row) and row.uploaded_by_id is None
+        assert row.processing_log == "" and row.source_metadata is None
+
+    def test_an_error_logged_later_does_not_bring_the_name_back(self, media_root):  # noqa: F811
+        """A task that read the row before the erasure may fail after it."""
+        row = store("avatar", owner=user("jane"), name="jane-doe.png")
+        with patch("stapel_cdn.services.ImageProcessingService.generate_thumbnails_only",
+                   side_effect=OSError(f"unable to load {row.original.path}: truncated")):
+            with pytest.raises(OSError):
+                generate_thumbnails(row.pk)
+        row.refresh_from_db()
+        assert "jane" not in row.processing_log
+        assert f"{HASH}/...: truncated" in row.processing_log
+
+    def test_the_log_goes_when_the_user_row_is_deleted(self):
+        jane = user("jane")
+        row = store("avatar", owner=jane, name="jane-doe.png", processing_log="jane-doe.png")
+        jane.delete()
+        row.refresh_from_db()
+        assert row.uploaded_by_id is None and row.processing_log == ""
 
     def test_the_receipt_lists_it_and_does_not_count_it_as_removed(self, commit, receipts):  # noqa: F811
         jane = user("jane")

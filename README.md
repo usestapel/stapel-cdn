@@ -23,6 +23,9 @@ pip install 'stapel-cdn[recordings]'  # recordings (audio) submodule marker — 
                                        # ffmpeg-audio compression is a separate, not-yet-implemented opt-in
 ```
 
+Media files are stored under `MEDIA_ROOT` on the local file system. **S3 is not connected**: the `s3`
+extra is reserved, does nothing and is not part of `all`.
+
 ## Quick start
 
 ```python

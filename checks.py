@@ -92,6 +92,7 @@ of at ``manage.py check`` / boot-smoke time.
   ``W026`` — this process does not see the storage the files are served from
   (:mod:`stapel_cdn.storage_identity`); it runs when a consumer starts and with
   ``check --database``.
+  ``W029`` — ``STAPEL_CDN`` itself names S3, which the library does not support.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -99,6 +100,7 @@ of at ``manage.py check`` / boot-smoke time.
 """
 from __future__ import annotations
 
+import re
 import shutil
 
 from django.core import checks
@@ -133,6 +135,7 @@ E006_MEDIA_ROOT_UNUSABLE = "stapel_cdn.storage.E006"
 W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
 W027_MEDIA_ROOT_NOT_A_DIRECTORY = "stapel_cdn.storage.W027"
 E028_COLLECTION_SETTINGS_INVALID = "stapel_cdn.collection.E028"
+W029_S3_NOT_CONNECTED = "stapel_cdn.storage.W029"
 
 
 @checks.register("stapel_cdn")
@@ -556,6 +559,44 @@ def check_collection_settings(app_configs=None, **kwargs):
             id=E028_COLLECTION_SETTINGS_INVALID,
         )
         for message in found
+    ]
+
+
+#: Settings that say S3 by their own name, and values that do.
+_S3_KEY = re.compile(r"(^|_)(S3|AWS|BOTO3?)(_|$)", re.IGNORECASE)
+_S3_VALUE = re.compile(r"^s3(://|$)", re.IGNORECASE)
+
+
+def _names_s3(key, value) -> bool:
+    if _S3_KEY.search(str(key)):
+        return True
+    if re.search("STORAGE|BACKEND", str(key), re.IGNORECASE):
+        return re.search("s3|boto", repr(value), re.IGNORECASE) is not None
+    values = value if isinstance(value, (list, tuple, set, frozenset)) else [value]
+    return any(isinstance(v, str) and _S3_VALUE.match(v) for v in values)
+
+
+@checks.register("stapel_cdn")
+def check_s3_not_connected(app_configs=None, **kwargs):
+    """W029 — ``STAPEL_CDN`` names S3. Django's ``STORAGES`` and an installed
+    boto3 say nothing about this library and are not looked at."""
+    from django.conf import settings
+
+    configured = getattr(settings, "STAPEL_CDN", None)
+    named = sorted(
+        str(key) for key, value in (configured.items() if isinstance(configured, dict) else ())
+        if _names_s3(key, value)
+    )
+    if not named:
+        return []
+    return [
+        checks.Warning(
+            f"STAPEL_CDN names S3 ({', '.join(named)}), and stapel-cdn has no S3 storage: "
+            "media are written to MEDIA_ROOT on the local file system.",
+            hint="Remove these settings and keep MEDIA_ROOT on a volume that every process "
+                 "of this service mounts.",
+            id=W029_S3_NOT_CONNECTED,
+        )
     ]
 
 

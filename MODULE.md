@@ -11,7 +11,8 @@ Package: `stapel-cdn` (PyPI) · Django app: `stapel_cdn` (app label `cdn`) ·
 Depends on `stapel-core` only · Optional extras: `images` (pyvips — the one image decoder,
 system check), `video`/`recordings` (ffmpeg — a system binary, not a pip package; these
 extras are opt-in markers, paired with `STAPEL_CDN["ENABLED_SUBMODULES"]`), `files` (no
-extra needed — passthrough), `s3` (boto3, reserved). See the submodule table below and
+extra needed — passthrough), `s3` (reserved: **S3 is not connected**, the extra installs
+boto3 and changes nothing; not part of `all`). See the submodule table below and
 `CONFIG.MD` for the full settings registry.
 
 ## What this module provides
@@ -112,7 +113,7 @@ extra needed — passthrough), `s3` (boto3, reserved). See the submodule table b
   (admin "delete user", `user.delete()`, a queryset `delete()`) bypasses the GDPR
   providers and `uploaded_by` is `SET_NULL`, so a `pre_delete` receiver on the user
   model and its proxies (`erasure.clear_private_fields_on_user_delete`) first clears
-  every `PRIVATE_FIELDS` column on that user's media rows, inside the delete's
+  every `PRIVATE_FIELDS` column and `processing_log` on that user's media rows, inside the delete's
   transaction. Not covered: a raw SQL `DELETE`, `QuerySet._raw_delete()` or anything
   else that sends no `pre_delete`; run `erasure.clear_private_fields_of_owner(user_id)`
   before such a delete.
@@ -445,7 +446,7 @@ boot-smoke time, not at first use:
 
 | Seam | Current state | Fork-free? |
 |---|---|---|
-| File storage | `stapel_cdn.storage.cdn_storage` — a module-level `OverwriteStorage(FileSystemStorage)` instance baked into `Image.original` / `File.original` `FileField(storage=...)` | **No dotted-path seam.** Not selectable via `STAPEL_CDN`; S3/remote storage support (the `s3` extra exists in `pyproject.toml` but is unused by code) is an upstream contribution. |
+| File storage | `stapel_cdn.storage.cdn_storage` — a module-level `OverwriteStorage(FileSystemStorage)` instance baked into `Image.original` / `File.original` `FileField(storage=...)` | **No dotted-path seam.** Not selectable via `STAPEL_CDN`; **S3 is not connected**: files are always written under `MEDIA_ROOT` on the local file system, whatever `STORAGES` says and with or without the `s3` extra (`checks.W029` warns when `STAPEL_CDN` itself names S3). Remote storage is an upstream contribution. |
 | Per-site watermark | `STAPEL_CDN["WATERMARKS"]` + `Image.site_key` (stamped at upload by `watermarks.request_site_key`) | **Yes.** Config only; `watermarks.overlay_watermark` is reusable from a custom engine. With a mark configured, public describe/serving exposes only marked renditions; machine readers call `cdn.describe` with `{"clean": true}` and fetch the signed `clean_url`; the uploader downloads the original at `images/<type>/<hash>/original/`. |
 | Watermark engine | `STAPEL_CDN["WATERMARK"]` — dotted path (via `import_strings`) or direct callable `(pyvips.Image) -> pyvips.Image`; off by default | **Yes.** The only dotted-path key in the namespace. Built-in reference: `stapel_cdn.watermarks.text_watermark` (renders `WATERMARK_TEXT`). |
 | Image pipeline | `services.ImageProcessingService` classmethods (`process_image`, `generate_thumbnails_only`, `generate_previews_only`, `WEBP_QUALITY=85`, `JPEG_QUALITY=85`) | Subclassable, but call sites (`tasks.py`, `models.py` post_save signal, `admin.py`) import the class directly — a replacement class cannot be injected via settings. Behavior *is* conf-driven through `THUMBNAIL_SIZES`/`PREVIEW_SIZES` and `WATERMARK`. Anything else (quality, formats) is upstream. |
@@ -585,6 +586,7 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `manage.py cdn_audit_orphans [--apply --created-at-is-upload-time] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json] [--delete-rowless --sole-database [--allow-majority]]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. The clock is compared with `created_at`, so it misjudges rows whose `created_at` a host wrote itself; the flag says there are none. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. Every run also counts, with their size, the files no row accounts for (`leftovers`): hash directories without a row (`rowless`) and unnamed files beside a row (`stray`), older than 24 h. `--delete-rowless` deletes the directories, `--apply` does not; stray files are named and never deleted. It means without a row in *this* database: never where another database uses the volume, a cloned one included (`--sole-database` is always required and states that there is none), nor on a database older than the files (refused when more than half of the directories have no row, without `--allow-majority`). |
 | `storage_identity` / `manage.py cdn_probe_storage [--json] [--all-trees-mounted \| --adopt [--assert-serving-volume]]` | Whether this process sees the storage the files are served from: a marker file (`.stapel-cdn-storage`) against `StorageIdentity`, in each tree that may be a volume of its own: `MEDIA_ROOT` (public), the protected and the private prefix. An object is confirmed only against the trees its files are in (original, renditions, clean copies); a mount below them is not looked at. Every process that records references, erases or collects needs that volume; without it nothing is deleted and no erasure is confirmed (`gdpr.StorageNotVerified`, reason `storage_not_verified`), and `cdn_collect_released` in a process that has it finishes the work. Meanwhile stapel-gdpr shows `media:Timeout` over events (`gdpr.section.erased` has no field for a reason) and `media:StorageNotVerified` in process; the reason is in this command and in the ERROR this service logs per object. Exit status 1 when not verified or not writable, so without options it serves as a health check, safe in every container; prints `deletes_deferred` and `erasures_open`. The marker is written by itself where at least half of a sample of the files is, never inside a transaction. `--all-trees-mounted` states that all three trees are mounted in this process, and also marks a tree that holds files no row records; for the upgrade, never for a health check; refused where none of the sampled files of a tree is here. States: `verified`, `empty` (no row has a file there; blocks nothing), `unpinned` (no marker, most files not here), `unadopted` (a marker this database did not write: another database's), `mismatch`, `unreadable`. `--adopt` is for files moved without the marker and for `unadopted`; `--assert-serving-volume` with it states that this is the serving volume and that missing files are lost; it prints how many of the sampled files are here. |
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
+| `checks.W029` (`stapel_cdn.storage.W029`) | Warns when a key or value of `STAPEL_CDN` names S3: the library has no S3 storage and writes to `MEDIA_ROOT`. Silent about Django's `STORAGES` and an installed boto3. |
 | `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
@@ -655,7 +657,7 @@ Only then declare that account as the `owner_id` of the claim.
 |---|---|---|
 | nothing references it, or only claims made in the account's own name | row, original and renditions deleted | at once; over comm after the commit of core's handler |
 | somebody else uploaded the same bytes | this row and its own file are deleted; ownerless claims are on the other rows too, and go on holding the bytes there | as the first |
-| held by an ownerless claim, or by a holder in `ERASURE_RETAINED_REFS`, and uploaded by nobody else | stays for them. `uploaded_by`, `PRIVATE_FIELDS` and the file name are gone from the row, the stored file is renamed to `media-<row id>.<ext>`, an `ErasedUpload` mark is written; the receipt lists it | as the first |
+| held by an ownerless claim, or by a holder in `ERASURE_RETAINED_REFS`, and uploaded by nobody else | stays for them. `uploaded_by`, `PRIVATE_FIELDS`, `Image.processing_log` and the file name are gone from the row, the stored file is renamed to `media-<row id>.<ext>`, an `ErasedUpload` mark is written; the receipt lists it | as the first |
 | ... and its last claim goes | row, original and renditions deleted; no grace period, no schedule | after the commit of that release |
 
 **What is left of the account** in the third case, and under whose name: the content, its
@@ -927,7 +929,7 @@ stored name, so they keep rendering in place. With
 `PRIVATE_MEDIA_URLS = "public"` the deployment's web server serves the file
 and sets the header itself (nginx: `add_header Content-Disposition
 "attachment";` on the private `file/` location; the browser then takes the
-stored name from the URL). Remote storage is not wired (`s3` extra unused),
+stored name from the URL). S3 is not connected (the `s3` extra does nothing),
 so there is no presigned-URL form to cover; one would pass the same value as
 `ResponseContentDisposition`. Protected names are
 always signed; private names unless `PRIVATE_MEDIA_URLS = "public"`
@@ -1024,7 +1026,7 @@ your own app.
 **Upstream contribution** (this repo, via `contrib_open` → review origin → PyPI release)
 if it needs: a new settings key or a dotted-path `import_strings` seam (e.g. making the
 storage backend or processing service class configurable); S3/presigned
-uploads (`s3` extra is declared but unwired); the video **rendition ladder**
+uploads (not connected; the `s3` extra is reserved); the video **rendition ladder**
 (`Video.variant_240`…`variant_2160` are still empty FileFields — metadata and the
 poster frame ship, transcoding does not); ffmpeg-audio
 compression for `Audio` (`AudioProcessingService.compress_audio`, still a documented

@@ -11,6 +11,7 @@ from django.utils import timezone
 from stapel_core.django.cdn.ref_sync import sync_cdn_refs
 from stapel_cdn.management.commands.cdn_sweep_unclaimed import parse_as_of
 from stapel_cdn.models import Image
+from stapel_cdn.services import apply_ref_sync
 
 pytestmark = pytest.mark.django_db
 
@@ -64,9 +65,11 @@ def test_probe_sees_the_ref_that_no_claim_covers():
     ] == [f"product/{image.file_hash}"]
 
 
-def test_a_younger_owner_duplicate_of_a_claimed_ref_is_told_apart():
-    """Two rows, one ref: the claimed one is untouchable, the duplicate is a
-    candidate that must say a claimed sibling holds the bytes."""
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_younger_owner_duplicate_of_a_claimed_ref_is_told_apart(declared):
+    """Two rows, one ref. Claimed in its uploader's name, one is untouchable and
+    the other a candidate that must say a claimed sibling holds the bytes. A
+    claim that names no owner holds them both."""
     from stapel_core.django.users.models import User
 
     a = User.objects.create_user(username="a", email="a@x.example", password="x")
@@ -80,11 +83,15 @@ def test_a_younger_owner_duplicate_of_a_claimed_ref_is_told_apart():
         type="product", original_width=1, original_height=1, original_size=1,
         refs=[], uploaded_by=b,
     )
-    sync_cdn_refs("shop", "product", 1, [], [f"product/{h}"])
+    apply_ref_sync("shop", "product", "1", [], [f"product/{h}"], a.pk if declared else None)
     held.refresh_from_db()
-    assert held.refs and not dup.refs
+    dup.refresh_from_db()
+    assert held.refs and bool(dup.refs) is not declared
 
     out = _probe("--dry-run", "--as-of", "+49h", "--json")
+    if not declared:
+        assert out["candidates"] == [] and out["blobs_to_unlink"] == 0
+        return
     assert out["candidates"] == [{
         "ref": f"product/{h}",
         "row_id": dup.pk,
