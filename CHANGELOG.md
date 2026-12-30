@@ -8,38 +8,57 @@ nullable columns on the four media tables, one small table).
 
 ### Upgrade
 
-1. **Do not raise stapel-cdn until every library of this list that the host uses is
-   released with the check and raised.** They store media refs that arrive in requests,
-   and their release with the check asks `cdn.ownership` whose a ref is before storing
-   it. Order: stapel-chat and stapel-moderation, then cms, posts, feed, classified and
-   profiles, then the avatar in stapel-core, then the others.
+1. **Who waits or acts before the install:**
+   - **Documents or voice messages shown through stapel-feed, stapel-posts or stapel-cms:**
+     wait for the releases of those libraries that are marked "not released yet" below.
+     With today's releases these files have no links on 0.37.0; pictures and videos do.
+   - **Private files shown through your own calls of `cdn.describe` or
+     `cdn.describe_many`:** first pass `viewer_id`, which gives an uploader the links of
+     their own files, or `allow_private_urls` where your code has checked the reader
+     (step 4). Otherwise they have no links.
+   - **Claims of your own for a `workspace` or a `recording`:** first send them with
+     `owner_id`. 0.36.2 accepts it and does not record it, so send those that exist once
+     more after the install, before the next erasure of such an entity (step 6).
+     Otherwise that erasure leaves the files.
+
+   **Every other host installs 0.37.0 now, in this order:** raise stapel-chat to 0.21.2 or
+   later and stapel-moderation to 0.11.0 or later, where the host uses them; set
+   `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both to `876000` (the defaults are 192
+   and 48 hours); then go on with step 2.
+
+   The libraries of this table store media refs that arrive in requests. Their release with
+   the check asks `cdn.ownership` whose a ref is before storing it. The numbers that are
+   missing will be added here.
 
    | Library | Release with the check |
    |---|---|
    | stapel-chat | 0.21.2 |
    | stapel-moderation | 0.11.0 |
-   | stapel-cms | later than 0.2.0 |
-   | stapel-posts | later than 0.4.0 |
-   | stapel-feed | later than 0.2.0 |
-   | stapel-classified | later than 0.12.0 |
-   | stapel-profiles | later than 0.24.1 |
-   | stapel-core (avatar) | later than 0.109.5 |
-   | stapel-listings | later than 0.31.0 |
-   | stapel-courses | later than 0.2.0 |
-   | stapel-categories | later than 0.26.1 |
-   | stapel-orders | later than 0.3.0 |
-   | stapel-reservations | later than 0.2.0 |
+   | stapel-cms | not released yet |
+   | stapel-posts | not released yet |
+   | stapel-feed | not released yet |
+   | stapel-classified | not released yet |
+   | stapel-profiles | not released yet |
+   | stapel-core (avatar) | not released yet |
+   | stapel-listings | not released yet |
+   | stapel-courses | not released yet |
+   | stapel-categories | not released yet |
+   | stapel-orders | not released yet |
+   | stapel-reservations | not released yet |
 
-   <!-- RELEASE-NUMBERS: before the tag replace every "later than X" above by the number of the release that has the check. -->
+   **Both TTLs stay at `876000` until every library of the table that the host uses is
+   raised to its release with the check.** A library of the host's own that stores refs from
+   requests counts too.
 
-   **Set `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both to `876000` (the defaults are
-   192 and 48 hours) before the install, and keep them there until every library of the
-   list that the host uses is past the version given here.** A library of
-   the host's own that stores refs from requests belongs in the list too.
+   Now a host gains that a private file's link goes only to somebody the call names or
+   vouches for, and that an erasure takes the file name along and is completed with a list
+   of what stays; only when its libraries are raised and the TTLs restored are released
+   files deleted by age again.
 2. **Migrate before the new code starts**, then replace every process: web, workers and
    consumers. The previous version keeps working on the new schema; the new one does not
    work on the old.
-3. **Then, in this order:** install 0.37.0 everywhere, audit, repair, restore the TTLs.
+3. **Then, in this order:** install 0.37.0 everywhere, audit, repair, and, when step 1 allows
+   it, restore the TTLs.
    - `manage.py cdn_audit_claims` reads only.
    - `manage.py cdn_repair_released` counts, `manage.py cdn_repair_released --apply`
      writes. Not before the last process of an earlier version has stopped. What a service
@@ -90,7 +109,8 @@ nullable columns on the four media tables, one small table).
    again. The stored ref, `cdn.describe` and every rendition URL work as before. The
    file is renamed, so a link to the **original** made earlier answers 404: a public URL
    of a picture or video, and a signed link before its time. The next `cdn.describe`
-   gives the new one. A page or cache that keeps URLs of originals has to expire
+   gives the new one. The same happens when a user row is deleted directly (admin,
+   `user.delete()`): the files stay and are renamed. A page or cache that keeps URLs of originals has to expire
    (stapel-chat after `ATTACHMENT_URL_CACHE_S`, 60 s; stapel-cms after
    `CACHE_TTL_SECONDS`, 300 s); store refs, not URLs.
    A picture that was imported from a sign-in provider without `owner_id`
