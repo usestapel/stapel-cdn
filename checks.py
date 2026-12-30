@@ -1195,7 +1195,8 @@ def check_private_url_audience(app_configs=None, **kwargs):
     ``PRIVATE_URL_AUDIENCE = "any"`` hands a signed link to a private or
     protected object to every caller an endpoint's guard admits, so the
     consuming service's own access decision (who may read a chat attachment)
-    can be stepped around by asking ``POST /describe/`` directly. An unknown
+    can be stepped around by asking ``POST /describe/`` directly. The comm
+    functions answer every call with it as well. An unknown
     value is named here and treated as ``"owner"``.
     """
     from .access import AUDIENCE_ANY, AUDIENCES, audience
@@ -1216,8 +1217,9 @@ def check_private_url_audience(app_configs=None, **kwargs):
             checks.Warning(
                 'STAPEL_CDN["PRIVATE_URL_AUDIENCE"] is "any": POST /describe/ '
                 "and the other HTTP answers hand a signed link to a private "
-                "object to any caller that passes the endpoint guard, not only "
-                "to its owner.",
+                "object to any caller that passes the endpoint guard, and "
+                "cdn.describe / cdn.describe_many to every service that calls "
+                "them, also when the call names no viewer; not only to its owner.",
                 hint='Use "owner" (the default); a front end that draws other '
                 "people's private media reads it through the service that "
                 "decides who may see it (e.g. a chat attachment link).",

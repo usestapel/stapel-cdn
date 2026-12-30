@@ -626,15 +626,16 @@ The erasure of the uploader's account deletes the row in every case, see below.
 `service_imports`), so no claim on it is proven. It goes by its last claim: when that is
 released, by whomever, all three stamps are set and `collect_released` deletes the row
 after `RELEASED_TTL_HOURS`. An upload of the same bytes is a row of its own and is not
-touched. Pass the account the image is for as `owner_id` of the import (a provider's avatar:
-the person who signed in): their erasure then deletes the row, unless it was imported for
-others too (`ImportedFor`), and `user.merged` hands it to the other account.
+touched. Nothing records whom an image was imported for (a provider's avatar: the person who
+signed in), so their erasure here leaves it and does not list it: a holder releases its claims
+when it erases the person, and the file goes after that.
 
 **A user row deleted directly** (admin, `user.delete()`), not by an erasure: the files stay,
 without an uploader and without the name a client gave them. A claim that was proven before
 stays proven, so its release still starts the clock. Of the others nobody can say any more
 whose they were to delete; `cdn_audit_claims --unowned` lists them, and an erasure of the
-subject `file` deletes one.
+subject `file` deletes one. If a service imports the same bytes later, the file is an import
+from there on and goes by its last claim.
 
 **No claim made through stapel-core up to 0.109.5 declares an owner**
 (`sync_cdn_refs`, `CdnRefField`), so on such a host neither job deletes released uploads;
@@ -992,7 +993,7 @@ a caller asks it:
 | Path | Who gets a URL to a private/protected object |
 |---|---|
 | `POST /describe/` (`services.describe_refs` with the request's viewer) | owner, service caller (`X-API-KEY`) |
-| upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none |
+| upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none (with `"any"` it gets them) |
 | `GET images/<type>/random/` (staff) | owner, service — staff only with `owner_and_staff` |
 | admin original link | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)" |
 | `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; with `"any"` every call gets the URLs of a private object, also one that names neither, and no WARNING is logged |

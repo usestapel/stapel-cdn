@@ -4,7 +4,7 @@
 
 **A file is deleted only on its own uploader's account, and a private file's URL goes
 only to somebody the call names or vouches for.** Migration `0018_claim_owners` (three
-nullable columns on the four media tables, one small table).
+nullable columns on each of the four media tables).
 
 ### Upgrade
 
@@ -24,7 +24,15 @@ nullable columns on the four media tables, one small table).
    **Every other host installs 0.37.0 now, in this order:** raise stapel-chat to 0.21.2 or
    later and stapel-moderation to 0.11.0 or later, where the host uses them; set
    `RELEASED_TTL_HOURS` and `UNCLAIMED_TTL_HOURS` both to `876000` (the defaults are 192
-   and 48 hours); then go on with step 2.
+   and 48 hours) and restart every process, web, workers and beat, which read the settings
+   when they start; then go on with step 2.
+
+   Why: 0.36.2 deletes a file by age after its last claim has gone, whoever made that claim,
+   and it runs until its last process has stopped. A library without the check may have
+   claimed a file for somebody who did not upload it, and cdn does not see a use that no
+   claim was sent for. With the default TTLs a file that its uploader has not let go of can
+   be deleted in that time, row and bytes, and cdn cannot bring it back. It takes both keys,
+   because `cdn_sweep_unclaimed` deletes released files too, after `UNCLAIMED_TTL_HOURS`.
 
    The libraries of this table store media refs that arrive in requests. Their release with
    the check asks `cdn.ownership` whose a ref is before storing it. The numbers that are
@@ -69,7 +77,9 @@ nullable columns on the four media tables, one small table).
      host can leave it, or delete it with an erasure of the subject `file` and that ref.
      The former still have the name their uploader gave them:
      `cdn_repair_released --forget-names --apply` renames all that are listed.
-   - Restoring the TTLs means removing the two keys. It comes last, with no process of an
+     One that a service imports later is an import from there on (step 5) and is not
+     listed any more.
+   - Restoring the TTLs means removing the two keys and restarting every process. It comes last, with no process of an
      earlier version left, and under the condition of step 1.
 4. **Raise the modules that show private files before or together with this version.**
    `cdn.describe` and `cdn.describe_many` return the URLs of a private object only when
@@ -113,9 +123,12 @@ nullable columns on the four media tables, one small table).
    `user.delete()`): the files stay and are renamed. A page or cache that keeps URLs of originals has to expire
    (stapel-chat after `ATTACHMENT_URL_CACHE_S`, 60 s; stapel-cms after
    `CACHE_TTL_SECONDS`, 300 s); store refs, not URLs.
-   A picture that was imported from a sign-in provider without `owner_id`
-   (stapel-profiles up to 0.24.1 sends none) is not in the receipt: when its last claim has
-   gone, the picture of an erased person stays until the TTLs of step 1 are restored.
+   **A picture that a service imported for the person** (`cdn.import_from_url`, from a
+   sign-in provider for example) is no upload of theirs: the erasure in cdn leaves it and the
+   receipt does not list it. It stays until its holder lets go and is deleted
+   `RELEASED_TTL_HOURS` after its last claim, so not before the TTLs of step 1 are restored.
+   Holders release their claims when they erase the person, as stapel-profiles does; a
+   library of the host's own that holds such pictures has to do so too.
 8. **`DEDUP_SCOPE = "global"` is now the same as `"owner"`**: everybody who uploads gets a
    row of their own, which counts towards their quota, and the bytes are stored once.
    Remove the setting (`checks.W006`). People who were answered with another person's row
@@ -162,14 +175,11 @@ nullable columns on the four media tables, one small table).
     holder lets go. 0.36.2 does not finish a renaming that was interrupted, and may leave
     the old name on disk where somebody else uploaded the same bytes: run
     `cdn_collect_released` on 0.37 before going back.
-  - Whom a file was imported for is not looked at by 0.36.2; it deletes such files after
-    their last claim. Reversing the migration forgets it.
 - **Forward again:** the steps above from 2, with `cdn_repair_released --apply` once more.
 
-**The migration** adds nullable columns without a default and creates the empty table
-`cdn_imported_for`: no table is rewritten, no index is built on an existing one. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
+**The migration** adds nullable columns without a default: no table is rewritten and no
+index is built. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
 queues behind transactions that use them, so set a `lock_timeout` on a busy database.
-The new table has no foreign keys, so 0.36.2 deletes images and users beside it.
 Measured on PostgreSQL 16.2 on a laptop, one table with 200,000
 rows and no other traffic: 0.2 s for the migration, 27 s for
 `cdn_repair_released --apply` over all 200,000 (batches of 500, each its own statement).
@@ -192,11 +202,6 @@ To go back see above; after the migration was reversed the claims have to be sen
   nothing. `--forget-names` also renames the files that have no uploader any more.
 - `cdn_audit_claims`: `unowned_files`, the files without an uploader that no erasure of an
   account finds, and `--unowned`, which lists them.
-- **`owner_id` in `cdn.import_from_url`**: the account the image is for. Optional. The file
-  stays the service's. The erasure of that account deletes it, unless it was imported for
-  somebody else as well or, once, without `owner_id`; what a claim still holds is listed
-  under `counts.not_deleted` and deleted when that claim goes. `user.merged` hands it on.
-  Without `owner_id` the file goes after its last claim.
 - `STAPEL_CDN["COLLECT_RELEASED"]` (default `True`): whether released files are deleted.
 - `cdn.describe` / `cdn.describe_many`: `viewer_id`, `allow_private_urls`, `owner_id`
   (whose upload is meant when several people have the bytes) and `consumer` (a name for
@@ -227,8 +232,11 @@ To go back see above; after the migration was reversed the claims have to be sen
   `deletes_deferred` counts them.
 - A file that a service imported goes with its last claim also when that is the erasure of a
   `recording` or `workspace`: after the grace period, not at once.
-- `cdn.import_from_url` of bytes that an erased account left with a holder makes them an
-  import of the service's own.
+- `cdn.import_from_url` of bytes whose uploader is gone, by an erasure that left them with a
+  holder or by a direct deletion of the user row, makes them an import of the service's own:
+  the file goes after its last claim, and nothing keeps the name its uploader gave it.
+- An upload is stored after the database has accepted its row, in the same transaction. The
+  second of two uploads of the same bytes by one person leaves no file any more.
 - Where several people uploaded the same bytes, `cdn.describe`, `POST /describe/` and
   `cdn.ownership` answer from the row of the person asked about: type, size and
   owner are that person's. A download link names the file only when all of its uploaders
@@ -261,7 +269,8 @@ To go back see above; after the migration was reversed the claims have to be sen
   such stamp off, also those of an uploader's own release. These files stay until their
   uploader is erased, or until a claim that declares the uploader is made and released.
 - When a user row was deleted directly, only what was declared before tells whether a file
-  was still its uploader's to delete. The others stay; see `cdn_audit_claims --unowned`.
+  was still its uploader's to delete. The others stay, unless a service imports the same
+  bytes; see `cdn_audit_claims --unowned`.
 - Files whose clock does not start at their upload carry no sign of who released them:
   released by 0.35 or earlier, or uploaded before migration `0008` started the clock. The
   sweep no longer takes them, also not those that nothing ever claimed.
