@@ -1,14 +1,19 @@
 """
 Tests that stapel_core.signals.media_processed is sent at pipeline
-completion (variant generation is mocked — no libvips needed).
+completion (variant generation is mocked — no libvips needed), and what a
+host's own ``pre_save`` / ``post_save`` receivers see of an upload.
 """
+import os
 from unittest import mock
 
 import pytest
+from django.core.files.base import ContentFile
+from django.db.models.signals import post_save, pre_save
 from stapel_core.signals import media_processed
 
-from stapel_cdn.models import Image
+from stapel_cdn.models import File, Image
 from stapel_cdn.services import ImageProcessingService
+from stapel_cdn.tests.test_collection import media_root  # noqa: F401
 
 
 def _make_image(file_hash):
@@ -73,3 +78,61 @@ class TestMediaProcessedSignal:
         assert received == []
         image.refresh_from_db()
         assert image.is_processed is False
+
+
+@pytest.fixture
+def upload(db, media_root):  # noqa: F811
+    """Post one file as a signed-in user; the stored row."""
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from rest_framework.test import APIClient
+
+    client = APIClient()
+    client.force_authenticate(get_user_model().objects.create_user(username="jane", email="jane@example.com"))
+
+    def post(content, name="report.pdf"):
+        file = SimpleUploadedFile(name, content, content_type="application/pdf")
+        response = client.post("/cdn/api/v1/upload/file/", {"file": file}, format="multipart")
+        assert response.status_code == 201, response.data
+        return File.objects.get()
+
+    return post
+
+
+@pytest.fixture
+def connected():
+    """Connect a host's receiver to ``File`` for one test."""
+    made = []
+
+    def connect(signal, receiver):
+        signal.connect(receiver, sender=File)
+        made.append((signal, receiver))
+
+    yield connect
+    for signal, receiver in made:
+        signal.disconnect(receiver, sender=File)
+
+
+class TestHostReceiversOfAnUpload:
+    CONTENT = b"%PDF-1.4 hello"
+
+    def test_post_save_reads_the_file(self, upload, connected):
+        seen = []
+
+        def scan(sender, instance, created, **kwargs):
+            if created:
+                seen.append(instance.original.read())  # the first access, nothing rewound
+
+        connected(post_save, scan)
+        upload(self.CONTENT)
+        assert seen == [self.CONTENT]
+
+    def test_what_pre_save_puts_in_its_place_is_stored(self, upload, connected):
+        def replace(sender, instance, **kwargs):
+            if instance._state.adding:
+                instance.original = ContentFile(b"%PDF-1.4 stamped", name="stamped.pdf")
+
+        connected(pre_save, replace)
+        stored = upload(self.CONTENT).original
+        assert stored.read() == b"%PDF-1.4 stamped" and stored.name.endswith("/stamped.pdf")
+        assert os.listdir(os.path.dirname(stored.path)) == ["stamped.pdf"]

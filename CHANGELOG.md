@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.37.0] - 2026-12-29
+## [0.37.0] - 2026-12-31
 
 **A file is deleted only on its own uploader's account, and a private file's URL goes
 only to somebody the call names or vouches for.** Migration `0018_claim_owners` (three
@@ -237,8 +237,6 @@ To go back see above; after the migration was reversed the claims have to be sen
 - `cdn.import_from_url` of bytes whose uploader is gone, by an erasure that left them with a
   holder or by a direct deletion of the user row, makes them an import of the service's own:
   the file goes after its last claim, and nothing keeps the name its uploader gave it.
-- An upload is stored after the database has accepted its row, in the same transaction. The
-  second of two uploads of the same bytes by one person leaves no file any more.
 - Where several people uploaded the same bytes, `cdn.describe`, `POST /describe/` and
   `cdn.ownership` answer from the row of the person asked about: type, size and
   owner are that person's. A download link names the file only when all of its uploaders
@@ -280,6 +278,9 @@ To go back see above; after the migration was reversed the claims have to be sen
   leave `--apply` out unless you want that.
 - `POST /describe/` with service credentials (`X-API-KEY`) answers with private URLs, as
   before.
+- When one person uploads the same bytes twice at the same moment under two names, the second
+  file stays on disk without a row, as before, also after an erasure of that person, until the
+  last upload of these bytes is deleted. `cdn_audit_orphans` lists it (`stray_files`).
 
 ## [0.36.2] - 2026-12-25
 

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import os
 
-from django.db import transaction
 from django.db.models import Q, Sum
 
 from .conf import DEFAULTS, cdn_settings
@@ -156,6 +155,8 @@ def adopt_left_behind(row):
     the client's file name goes, and the erasures that listed it no longer do.
     None when it was deleted meanwhile.
     """
+    from django.db import transaction
+
     from . import erasure, marks
     from .collection import STAMPS, looks_never_claimed, release
     from .service_imports import import_name, is_import
@@ -220,11 +221,8 @@ def create_media(model, **fields):
     same owner whose deletion was interrupted is finished first; it would
     violate the unique constraint. The ownerless claims on these bytes hold the
     new row too (``claims.spread``).
-
-    The row is inserted before the file is stored (``models.insert_first``), so an
-    insert that the database refuses has written nothing, nor over anything.
     """
-    from django.db import IntegrityError
+    from django.db import IntegrityError, transaction
 
     from .claims import spread
     from .erasure import finish_deletion
@@ -236,9 +234,7 @@ def create_media(model, **fields):
             for row in group:
                 if row.deleting_since and not row.refs and row.uploaded_by_id == owner:
                     finish_deletion(row)
-            created = model(**fields)
-            created.insert_first = True
-            created.save(force_insert=True)
+            created = model.objects.create(**fields)
             spread([*group, created])
             return created
     except IntegrityError:

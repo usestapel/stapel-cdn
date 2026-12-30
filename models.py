@@ -10,7 +10,7 @@ import re
 
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models.signals import post_save, pre_save
+from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.utils import timezone
 
@@ -1592,35 +1592,6 @@ def enqueue_image_processing(image_id) -> None:
             "`manage.py regenerate_media --ids %s` does it now.",
             image_id, e, image_id,
         )
-
-
-def insert_first(sender, instance, **kwargs):
-    """``pre_save``, for ``ownership.create_media``: the INSERT names the file and
-    :func:`store_inserted` writes it, in the same transaction. The other order
-    leaves the file of a refused insert behind, and it cannot be deleted for sure:
-    an upload that has not committed yet may be about to name it."""
-    original = instance.original
-    if instance.__dict__.pop("insert_first", False) and original and not original._committed:
-        instance._to_store = original.file
-        original.name = original.field.generate_filename(instance, original.name)
-        original._committed = True
-
-
-def store_inserted(sender, instance, **kwargs):
-    """``post_save``, connected before every other receiver: they may read the file."""
-    content = instance.__dict__.pop("_to_store", None)
-    if content is None:
-        return
-    original = instance.original
-    saved = original.storage.save(original.name, content, max_length=original.field.max_length)
-    if saved != original.name:  # a storage that never overwrites
-        original.name = saved
-        sender.objects.filter(pk=instance.pk).update(original=saved)
-
-
-for _model in (Image, Video, File, Audio):
-    pre_save.connect(insert_first, sender=_model)
-    post_save.connect(store_inserted, sender=_model)
 
 
 # Signals for automatic variant generation
