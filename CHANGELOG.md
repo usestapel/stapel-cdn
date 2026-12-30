@@ -3,8 +3,8 @@
 ## [0.37.0] - 2026-12-29
 
 **A file is deleted only on its own uploader's account, and a private file's URL goes
-only to somebody the call names or vouches for.** Migration `0018_claim_owners` (two
-nullable columns on the four media tables).
+only to somebody the call names or vouches for.** Migration `0018_claim_owners` (three
+nullable columns on the four media tables, one small table).
 
 ### Upgrade
 
@@ -41,7 +41,14 @@ nullable columns on the four media tables).
 3. **Then, in this order:** install 0.37.0 everywhere, audit, repair, restore the TTLs.
    - `manage.py cdn_audit_claims` reads only.
    - `manage.py cdn_repair_released` counts, `manage.py cdn_repair_released --apply`
-     writes. Not before the last process of an earlier version has stopped.
+     writes. Not before the last process of an earlier version has stopped. What a service
+     imported and an earlier version released is left as it is and collected.
+   - `manage.py cdn_audit_claims --unowned` lists the files whose uploader's user row was
+     deleted directly (admin, `user.delete()`) instead of by an erasure, and those the
+     host stored without an uploader. No erasure of an account finds them. For each the
+     host can leave it, or delete it with an erasure of the subject `file` and that ref.
+     The former still have the name their uploader gave them:
+     `cdn_repair_released --forget-names --apply` renames all that are listed.
    - Restoring the TTLs means removing the two keys. It comes last, with no process of an
      earlier version left, and under the condition of step 1.
 4. **Raise the modules that show private files before or together with this version.**
@@ -58,7 +65,10 @@ nullable columns on the four media tables).
    when its last claim was its uploader's own: made with `owner_id`, by a holder whose
    owner uploaded the file. No claim made through stapel-core up to 0.109.5 has an
    `owner_id`, so on such a host released files stay. `cdn_audit_claims` shows how many
-   and how large (`held_*`, `kept_*`). A host may raise its libraries one by one: a claim
+   and how large (`held_*`, `kept_*`). Files that a service imported
+   (`cdn.import_from_url`) and nobody uploaded are the exception: they go
+   `RELEASED_TTL_HOURS` after their last claim, whoever made it, as before.
+   A host may raise its libraries one by one: a claim
    of one that declares no owner holds the file, whatever the others declare.
 6. **A `recording` or `workspace` erasure deletes only files that the entity had claimed
    with `owner_id` for their uploader.** It takes every other reference of the entity away
@@ -113,15 +123,19 @@ nullable columns on the four media tables).
     open. What 0.37 deleted or renamed is not undone.
   - Erasures begun on 0.37 are finished by the `cdn_collect_released` of 0.36.2, by the
     rules of that version: one whose file a holder still claims stays open until the
-    holder lets go, and a file whose renaming was interrupted keeps its old name until
-    then. Run `cdn_collect_released` on 0.37 before going back.
+    holder lets go. 0.36.2 does not finish a renaming that was interrupted, and may leave
+    the old name on disk where somebody else uploaded the same bytes: run
+    `cdn_collect_released` on 0.37 before going back.
+  - Whom a file was imported for is not looked at by 0.36.2; it deletes such files after
+    their last claim. Reversing the migration forgets it.
 - **Forward again:** the steps above from 2, with `cdn_repair_released --apply` once more.
 
-**The migration** adds nullable columns without a default: no table is rewritten, no
-index is built. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
+**The migration** adds nullable columns without a default and creates the empty table
+`cdn_imported_for`: no table is rewritten, no index is built on an existing one. It needs a short `ACCESS EXCLUSIVE` lock on each of the four tables and
 queues behind transactions that use them, so set a `lock_timeout` on a busy database.
-Measured on PostgreSQL 16.15 in a container on a loaded laptop, one table with 200,000
-rows and no other traffic: 0.36 s for the migration, 121 s for
+The new table has no foreign keys, so 0.36.2 deletes images and users beside it.
+Measured on PostgreSQL 16.2 on a laptop, one table with 200,000
+rows and no other traffic: 0.2 s for the migration, 27 s for
 `cdn_repair_released --apply` over all 200,000 (batches of 500, each its own statement).
 To go back see above; after the migration was reversed the claims have to be sent again.
 
@@ -139,7 +153,14 @@ To go back see above; after the migration was reversed the claims have to be sen
   of an entity is written.
 - `manage.py cdn_repair_released`: takes the release stamp off files that nothing shows
   to have been released by their uploader. A dry run without `--apply`. It deletes
-  nothing.
+  nothing. `--forget-names` also renames the files that have no uploader any more.
+- `cdn_audit_claims`: `unowned_files`, the files without an uploader that no erasure of an
+  account finds, and `--unowned`, which lists them.
+- **`owner_id` in `cdn.import_from_url`**: the account the image is for. Optional. The file
+  stays the service's. The erasure of that account deletes it, unless it was imported for
+  somebody else as well or, once, without `owner_id`; what a claim still holds is listed
+  under `counts.not_deleted` and deleted when that claim goes. `user.merged` hands it on.
+  Without `owner_id` the file goes after its last claim.
 - `STAPEL_CDN["COLLECT_RELEASED"]` (default `True`): whether released files are deleted.
 - `cdn.describe` / `cdn.describe_many`: `viewer_id`, `allow_private_urls`, `owner_id`
   (whose upload is meant when several people have the bytes) and `consumer` (a name for
@@ -161,6 +182,15 @@ To go back see above; after the migration was reversed the claims have to be sen
   `cdn.describe` raises `LookupError`, a stored URL answers 404. Where somebody else
   uploaded the same bytes, the ref goes on resolving.
 - What a holder in `ERASURE_RETAINED_REFS` keeps loses its file name too.
+- A user row deleted directly (admin, `user.delete()`): the files stay, as before, and lose
+  the name their uploader gave them, in the row and on disk. A claim that had declared the
+  uploader still counts: the file is deleted after its release.
+- Every `cdn_collect_released` finishes the renaming of files whose uploader is gone, also
+  with `COLLECT_RELEASED` off, and of those an earlier version left with a holder. The old name is recorded until it is deleted (`old_name`), a
+  deletion of the row takes it along, and an erasure is not confirmed before.
+  `deletes_deferred` counts them.
+- A file that a service imported goes with its last claim also when that is the erasure of a
+  `recording` or `workspace`: after the grace period, not at once.
 - `cdn.import_from_url` of bytes that an erased account left with a holder makes them an
   import of the service's own.
 - Where several people uploaded the same bytes, `cdn.describe`, `POST /describe/` and
@@ -194,6 +224,8 @@ To go back see above; after the migration was reversed the claims have to be sen
 - `cdn_repair_released` cannot tell who released a file before 0.37.0, so it takes every
   such stamp off, also those of an uploader's own release. These files stay until their
   uploader is erased, or until a claim that declares the uploader is made and released.
+- When a user row was deleted directly, only what was declared before tells whether a file
+  was still its uploader's to delete. The others stay; see `cdn_audit_claims --unowned`.
 - Files whose clock does not start at their upload carry no sign of who released them:
   released by 0.35 or earlier, or uploaded before migration `0008` started the clock. The
   sweep no longer takes them, also not those that nothing ever claimed.

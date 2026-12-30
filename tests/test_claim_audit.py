@@ -65,14 +65,14 @@ class TestAudit:
             "own": 1, "other": 1, "shared": 1, "unknown": 1,
             "released_by_owner": 1, "released_by_others": 1,
             "held_files": 3, "held_bytes": 15, "kept_files": 1, "kept_bytes": 5,
-            "holders": {"shop/item": {"own": 1, "other": 1, "shared": 1, "unknown": 1}},
+            "unowned_files": 1, "holders": {"shop/item": {"own": 1, "other": 1, "shared": 1, "unknown": 1}},
         }
         text = run("cdn_audit_claims")
         assert text == (
             "shop/item: own=1 other=1 shared=1 unknown=1\n"
             "cdn_audit_claims summary: own=1 other=1 shared=1 unknown=1 "
             "released_by_owner=1 released_by_others=1 held_files=3 held_bytes=15 "
-            "kept_files=1 kept_bytes=5\n"
+            "kept_files=1 kept_bytes=5 unowned_files=1\n"
         )
         assert everything() == before
 

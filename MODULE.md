@@ -581,13 +581,13 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `checks.W022` (`stapel_cdn.tasks.W022`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but none for `stapel_cdn.tasks.retry_unprocessed`: an upload whose processing message was lost then never gets its variants. Silent with no schedule at all and with django-celery-beat, whose schedule it cannot read. |
 | `tasks.generate_thumbnails` / `tasks.generate_previews` | **No-ops when their result exists**, because `retry_unprocessed` may duplicate messages that are still queued. To force a re-render run `manage.py regenerate_media`, use the admin action, or before sending them reset `is_processed` (previews) and drop the `branch: null` entries of `variants_meta` (thumbnails). Known limits: two workers holding duplicates at the same moment both render; a lost thumbnail message is not noticed by `retry_unprocessed` once previews succeeded; an admin regeneration queued while the same image is rendering can end as a no-op. |
 | `tasks.get_cdn_collect_beat_schedule(limit=5000, time_budget=900)` | `CELERY_BEAT_SCHEDULE = {**get_cdn_collect_beat_schedule(), ...}` — schedules `collect_released` and nothing else. Do not add `get_cdn_beat_schedule()` for it: that also schedules `sweep_unclaimed`, which deletes every upload without a claim after 48 h, media older than claims included. For the retry alone take `get_cdn_beat_schedule()["cdn-retry-unprocessed-images"]`. |
-| `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects that **their uploader released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `owner_released_at` is set only when the last recorded reference goes and was the uploader's own, so an object nothing ever claimed, or that an ownerless claim holds or was the last to hold, is never touched, and the task is safe in a deployment older than claims. With `COLLECT_RELEASED` off, or a TTL that is an error, only erasures are worked on. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
+| `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects that **their uploader released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `owner_released_at` is set only when the last recorded reference goes and was the uploader's own, or the object is an import, which has no uploader, so an object nothing ever claimed, or that an ownerless claim holds or was the last to hold, is never touched, and the task is safe in a deployment older than claims. With `COLLECT_RELEASED` off, or a TTL that is an error, only erasures are worked on. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
 | `checks.W023` (`stapel_cdn.tasks.W023`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but neither `collect_released` nor `sweep_unclaimed`. It cannot see whether claims are in use; they are sent by other processes. |
 | `manage.py cdn_audit_orphans [--apply --created-at-is-upload-time] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json] [--delete-rowless --sole-database [--allow-majority]]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. The clock is compared with `created_at`, so it misjudges rows whose `created_at` a host wrote itself; the flag says there are none. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. Every run also counts, with their size, the files no row accounts for (`leftovers`): hash directories without a row (`rowless`) and unnamed files beside a row (`stray`), older than 24 h. `--delete-rowless` deletes the directories, `--apply` does not; stray files are named and never deleted. It means without a row in *this* database: never where another database uses the volume, a cloned one included (`--sole-database` is always required and states that there is none), nor on a database older than the files (refused when more than half of the directories have no row, without `--allow-majority`). |
 | `storage_identity` / `manage.py cdn_probe_storage [--json] [--all-trees-mounted \| --adopt [--assert-serving-volume]]` | Whether this process sees the storage the files are served from: a marker file (`.stapel-cdn-storage`) against `StorageIdentity`, in each tree that may be a volume of its own: `MEDIA_ROOT` (public), the protected and the private prefix. An object is confirmed only against the trees its files are in (original, renditions, clean copies); a mount below them is not looked at. Every process that records references, erases or collects needs that volume; without it nothing is deleted and no erasure is confirmed (`gdpr.StorageNotVerified`, reason `storage_not_verified`), and `cdn_collect_released` in a process that has it finishes the work. Meanwhile stapel-gdpr shows `media:Timeout` over events (`gdpr.section.erased` has no field for a reason) and `media:StorageNotVerified` in process; the reason is in this command and in the ERROR this service logs per object. Exit status 1 when not verified or not writable, so without options it serves as a health check, safe in every container; prints `deletes_deferred` and `erasures_open`. The marker is written by itself where at least half of a sample of the files is, never inside a transaction. `--all-trees-mounted` states that all three trees are mounted in this process, and also marks a tree that holds files no row records; for the upgrade, never for a health check; refused where none of the sampled files of a tree is here. States: `verified`, `empty` (no row has a file there; blocks nothing), `unpinned` (no marker, most files not here), `unadopted` (a marker this database did not write: another database's), `mismatch`, `unreadable`. `--adopt` is for files moved without the marker and for `unadopted`; `--assert-serving-volume` with it states that this is the serving volume and that missing files are lost; it prints how many of the sampled files are here. |
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
 | `checks.W029` (`stapel_cdn.storage.W029`) | Warns when a key or value of `STAPEL_CDN` names S3: the library has no S3 storage and writes to `MEDIA_ROOT`. Silent about Django's `STORAGES` and an installed boto3. |
-| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
+| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own or the file an import, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
 ### Signals
@@ -622,18 +622,35 @@ is not the uploader's.
 
 The erasure of the uploader's account deletes the row in every case, see below.
 
-**No claim made through stapel-core up to 0.109.5 declares an owner**
-(`sync_cdn_refs`, `CdnRefField`), so on such a host neither job deletes released files.
-Storage grows by them until core and the holding libraries declare owners.
+**A file that a service imported has no uploader** (`cdn.import_from_url`,
+`service_imports`), so no claim on it is proven. It goes by its last claim: when that is
+released, by whomever, all three stamps are set and `collect_released` deletes the row
+after `RELEASED_TTL_HOURS`. An upload of the same bytes is a row of its own and is not
+touched. Pass the account the image is for as `owner_id` of the import (a provider's avatar:
+the person who signed in): their erasure then deletes the row, unless it was imported for
+others too (`ImportedFor`), and `user.merged` hands it to the other account.
 
-`manage.py cdn_audit_claims [--owner KIND=WHERE] [--json]` counts, per holder, claims whose
+**A user row deleted directly** (admin, `user.delete()`), not by an erasure: the files stay,
+without an uploader and without the name a client gave them. A claim that was proven before
+stays proven, so its release still starts the clock. Of the others nobody can say any more
+whose they were to delete; `cdn_audit_claims --unowned` lists them, and an erasure of the
+subject `file` deletes one.
+
+**No claim made through stapel-core up to 0.109.5 declares an owner**
+(`sync_cdn_refs`, `CdnRefField`), so on such a host neither job deletes released uploads;
+storage grows by them. A file is collected again when the claims on it declare its uploader;
+one that does not keeps it.
+
+`manage.py cdn_audit_claims [--owner KIND=WHERE] [--unowned] [--json]` counts, per holder, claims whose
 owner uploaded the file, whose owner did not, on a shared file, and those of unknown
 owner; `--owner listings/listing=listings.Listing.owner` says where the owner of an
 entity is written. Its last line has what stays for want of a declared owner, in files
-and bytes: `held_*` under an ownerless claim now, `kept_*` with no claim any more. It reads
-only. `manage.py cdn_repair_released [--apply] [--json]` takes the release stamp off files
-that nothing shows to have been released by their uploader (all stamps written before
-0.37.0); without `--apply` it only counts.
+and bytes: `held_*` under an ownerless claim now, `kept_*` with no claim any more, and
+`unowned_files`, those without an uploader that are no import. It reads
+only. `manage.py cdn_repair_released [--forget-names] [--apply] [--json]` takes the release
+stamp off files that nothing shows to have been released by their uploader (all stamps
+written before 0.37.0, except on imports), and with `--forget-names` gives the unowned files
+a name of our own; without `--apply` it only counts.
 
 ## Checking a ref before storing it
 
@@ -684,8 +701,10 @@ poster URLs are the same. Only links to the *original* made earlier answer 404, 
 was renamed: a public URL of a picture or a video, and a signed one before its time. Keep
 refs and describe them when a page is rendered. The renaming copies the file, moves the row
 over and only then deletes the old name, so the row points at a whole file at every step,
-also on a storage that cannot rename; what fails is taken up by the next
-`collect_released`, and the erasure stays open until then.
+also on a storage that cannot rename. The old name is in `old_name` until it is deleted:
+the next `collect_released` finishes what was put off, whether or not anybody waits for a
+receipt, a deletion of the row takes the old file along, and the erasure stays open until
+then.
 
 **What a holder sees whose file went** (a claim made in the erased account's name): the ref
 it stored resolves to nothing. `cdn.describe_many` lists it in `missing`, `cdn.describe`

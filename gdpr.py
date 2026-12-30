@@ -186,7 +186,8 @@ class CDNGDPRProvider(GDPRProvider):
         so it means that no object of this user is left, asked of the database
         after the deletions and not derived from them. The order:
 
-        1. every upload of the account gets a mark (``stapel_cdn.marks``). From
+        1. every upload of the account, and every image a service imported for it
+           alone (``service_imports``), gets a mark (``stapel_cdn.marks``). From
            here on they are found again, also when a deletion fails and the
            user row is gone by the next attempt;
         2. unreferenced ones are deleted (:meth:`purge_unreferenced`);
@@ -205,7 +206,7 @@ class CDNGDPRProvider(GDPRProvider):
         from django.db import transaction
         from django.db.models import Q
 
-        from . import marks
+        from . import marks, service_imports
         from .erasure import _destroy, _zero_counts, disown, media_models
         from .stripping import StrayNames
 
@@ -214,6 +215,7 @@ class CDNGDPRProvider(GDPRProvider):
             for model in media_models():
                 for row in model.objects.filter(uploaded_by_id=user_id).order_by("pk"):
                     marks.mark(row, subject)
+        service_imports.let_go_of(user_id, subject)
         counts, strays = _zero_counts(), StrayNames()
         counts["objects_anonymized"] = 0
         self.purge_unreferenced(user_id, counts)

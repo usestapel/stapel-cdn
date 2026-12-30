@@ -23,9 +23,14 @@ are the same sentence unless something counts, so the intake paths ask
 """
 from __future__ import annotations
 
+import logging
+
+from django.db import transaction
 from django.db.models import Q, Sum
 
 from .conf import DEFAULTS, cdn_settings
+
+logger = logging.getLogger(__name__)
 
 #: A hash lookup matches only objects the calling principal owns.
 SCOPE_OWNER = "owner"
@@ -152,9 +157,7 @@ def adopt_left_behind(row):
     one of the pool, and the erasures that listed it no longer do. None when it
     was deleted meanwhile.
     """
-    from django.db import transaction
-
-    from . import marks
+    from . import marks, service_imports
 
     if row is None or not marks.is_marked(row) or (row.refs and not marks.try_nameless(row)):
         return row
@@ -165,6 +168,7 @@ def adopt_left_behind(row):
             return None  # on its way out: create_media stores the bytes again
         subjects = marks.subjects_of(row)
         marks.unmark(row)
+        service_imports.adopt_name(row)
         for subject in subjects:
             transaction.on_commit(lambda subject=subject: marks.settle(subject))
     return row
@@ -198,7 +202,7 @@ def create_media(model, **fields):
     violate the unique constraint. The ownerless claims on these bytes hold the
     new row too (``claims.spread``).
     """
-    from django.db import IntegrityError, transaction
+    from django.db import IntegrityError
 
     from .claims import spread
     from .erasure import finish_deletion
@@ -217,6 +221,7 @@ def create_media(model, **fields):
         # Two identical uploads at the same moment: the other one won the
         # unique (hash, type, owner) constraint. Same answer as the dedup
         # path -- hand back the row that exists.
+        _unlink_refused(model(**fields))
         lookup = {k: fields[k] for k in ("file_hash", "type", "uploaded_by") if k in fields}
         existing = model.objects.filter(**lookup).first()
         if existing is None or existing.deleting_since:
@@ -230,6 +235,22 @@ def create_media(model, **fields):
                 if existing is None:
                     raise  # deleted meanwhile
         return existing
+
+
+def _unlink_refused(row) -> None:
+    """Delete the file of an insert that the database refused, unless a row has it:
+    it is stored under the name the client sent, and nothing records it."""
+    from .stripping import names_in_use
+
+    storage = row.original.storage
+    name = row.original.field.generate_filename(row, row.original.name)  # as the insert did
+    try:
+        with transaction.atomic():
+            lock_sibling_group(type(row), row.file_hash, getattr(row, "type", None))
+            if not names_in_use(storage, [name]):
+                storage.delete(name)
+    except OSError:
+        logger.exception("cdn: %s could not be deleted after its row was refused", name)
 
 
 def owner_usage(principal) -> tuple[int, int]:

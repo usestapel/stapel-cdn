@@ -250,6 +250,7 @@ class TestAfterwards:
     def test_an_import_of_the_same_bytes_is_the_services_own(self, commit, receipts):  # noqa: F811
         """It does not go with the claims that kept the erased account's file."""
         from stapel_cdn.ownership import adopt_left_behind, service_scope_q
+        from stapel_cdn.service_imports import is_import
 
         jane = user("jane")
         store("avatar", owner=jane, name="jane.png")
@@ -257,7 +258,7 @@ class TestAfterwards:
         hold(ref=ref)
         commit(ask, jane)
         row = commit(adopt_left_behind, Image.objects.get(service_scope_q()))
-        assert not marks.is_marked(row) and is_nameless(row)
+        assert not marks.is_marked(row) and is_import(row) and "jane" not in row.original.name
         hold("9", ref=ref, kind=("profiles", "profile"))
         commit(let_go, ref=ref)
         commit(let_go, "9", ref=ref, kind=("profiles", "profile"))

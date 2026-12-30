@@ -98,3 +98,14 @@ def test_an_open_erasure_of_a_file_is_not_a_ref():
         counts={"removed": [f"file/{'ab' * 32}"]},
     )
     assert _audit()["hits"] == []
+
+
+@pytest.mark.parametrize("model,prefix", [
+    (Image, "product"), (Video, "video"), (File, "private/file"), (Audio, "private/audio"),
+])
+def test_a_name_that_is_still_to_go_is_not_a_ref(model, prefix):
+    model.objects.create(
+        file_hash="ab" * 32, original_filename="media-1", file_extension="", original_size=1,
+        old_name=f"{prefix}/{'ab' * 32}/p.jpg",
+    )
+    assert _audit()["hits"] == []

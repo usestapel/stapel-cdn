@@ -67,6 +67,13 @@ IMPORT_FROM_URL_SCHEMA = {
             "type": ["string", "null"],
             "description": "Opaque caller id for per-caller rate limiting (e.g. user id)",
         },
+        "owner_id": {
+            "type": ["string", "integer", "null"],
+            "description": (
+                "Account the image is for (whose avatar it becomes). The file "
+                "stays the service's; the erasure of that account finds it."
+            ),
+        },
     },
     "required": ["url", "image_type"],
 }
@@ -431,9 +438,14 @@ def import_from_url(payload: dict) -> dict:
     """Fetch an external image over an SSRF-hardened path and store it on CDN.
 
     Payload: ``{"url": "https://...", "image_type": "avatar",
-    "caller": "<opaque id>"}``. Returns ``{"ref": "<image_type>/<hash>"}``
+    "caller": "<opaque id>", "owner_id": "<account id>"}``, the last two
+    optional. Returns ``{"ref": "<image_type>/<hash>"}``
     pointing at a stored asset with resize variants generated exactly like a
     normal upload.
+
+    The file has no uploader. It is deleted a grace period after its last claim
+    went, whoever made that, and when the account ``owner_id`` names is erased,
+    unless it was imported for others as well (:mod:`stapel_cdn.service_imports`).
 
     Security posture (this is an outbound-egress SSRF sink — the URL is
     attacker-influenced): all hardening lives in :mod:`stapel_cdn.fetch`
@@ -494,14 +506,18 @@ def _import_from_url(payload: dict) -> dict:
         LocationStripUnavailable,
         sanitize_upload,
     )
+    from django.db import transaction
+
     from .models import Image
     from .ownership import adopt_left_behind, create_media, service_scope_q, still_there
+    from .service_imports import import_name, note
     from .stripping import bind_upload, needs_strip
     from .validators import validate_image_file
 
     url = payload["url"]
     image_type = payload["image_type"]
     caller = payload.get("caller")
+    owner = payload.get("owner_id")
 
     # image_type must be a configured CDN asset type (avatar, ... — open,
     # cdn-modularity.md §2.1: STAPEL_CDN["ASSET_TYPES"], same key the
@@ -535,7 +551,9 @@ def _import_from_url(payload: dict) -> dict:
     existing = adopt_left_behind(still_there(Image.objects.filter(
         service_scope_q(), file_hash=file_hash, type=image_type
     ).first()))
-    content = ContentFile(data, name=f"import_{file_hash[:16]}{ext}")
+    if existing and not note(existing, owner):
+        existing = None  # deleted meanwhile
+    content = ContentFile(data, name=import_name(file_hash, ext))
     if existing and not needs_strip(existing, content):
         return {"ref": f"{image_type}/{file_hash}"}
 
@@ -557,16 +575,18 @@ def _import_from_url(payload: dict) -> dict:
         if existing and bind_upload(existing, content):
             return {"ref": f"{image_type}/{file_hash}"}
         ext = content.name[content.name.rindex("."):].lower()
-        image = create_media(
-            Image,
-            file_hash=file_hash,
-            original_filename=content.name,
-            file_extension=ext,
-            type=image_type,
-            original=content,
-            original_size=content.size,
-            uploaded_by=None,
-        )
+        with transaction.atomic():
+            image = create_media(
+                Image,
+                file_hash=file_hash,
+                original_filename=content.name,
+                file_extension=ext,
+                type=image_type,
+                original=content,
+                original_size=content.size,
+                uploaded_by=None,
+            )
+            note(image, owner, new=True)
     except LocationStripRefused as exc:
         if time.monotonic() > deadline:
             code = "deadline_exceeded"

@@ -4,7 +4,9 @@
 in a deployment that existed before claims did:
 
 * **released by its uploader** (``owner_released_at`` equal to ``released_at``):
-  the last claim released was the uploader's own (``claims``: a proven one).
+  the last claim released was the uploader's own (``claims``: a proven one). Or
+  nobody uploaded it, a service imported it (``service_imports``), and its last
+  claim went, whoever made that.
   This module deletes it once ``RELEASED_TTL_HOURS`` have passed;
 * **never claimed** (``released_at`` NULL, the clock not restarted since the
   upload): an abandoned upload, or content in use by a holder that never sent a
@@ -13,8 +15,9 @@ in a deployment that existed before claims did:
 
 Everything else is kept by both jobs: a row whose last claim was ownerless
 starts no clock when that claim goes (:func:`release`), and a claim that is
-there holds it, whichever row over the same bytes it was recorded on. Only the
-erasure of its uploader deletes it. ``claim_audit`` counts what is kept.
+there holds it, whichever row over the same bytes it was recorded on. The
+erasure of its uploader deletes it. ``claim_audit`` counts what is kept, and lists
+what has no uploader any more, which only the erasure of the file itself deletes.
 
 ``released_at`` exists since 0.36. :func:`find_released_before_upgrade` finds
 what was released earlier, from the clock 0.35 kept, for an operator to review
@@ -38,6 +41,8 @@ from datetime import timedelta
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import F, Q
 from django.utils import timezone
+
+from .service_imports import imported_q, is_import
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +120,13 @@ def collector_switch() -> bool | None:
 
 
 def released_by_owner_q() -> Q:
-    """The last claim to go was the uploader's own.
+    """The last claim to go was the uploader's own, or it is an import, which has
+    none: there a stamp of an earlier version counts as well.
 
     Equality, not a flag: a process of the previous release restamps
     ``released_at`` on every release and does not know the other column.
     """
-    return Q(released_at__isnull=False, released_at=F("owner_released_at"))
+    return Q(released_at__isnull=False) & (Q(released_at=F("owner_released_at")) | imported_q())
 
 
 def released_by_others_q() -> Q:
@@ -129,7 +135,7 @@ def released_by_others_q() -> Q:
         Q(owner_released_at__isnull=True)
         | Q(released_at__lt=F("owner_released_at"))
         | Q(released_at__gt=F("owner_released_at"))
-    )
+    ) & ~imported_q()
 
 
 def unclaimed_q(now=None) -> Q:
@@ -164,14 +170,17 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
     are reported and passed over, so they cannot hold up the queue.
     ``time_budget`` (seconds) starts no new row after it. What is left is the
     next run's. Idempotent; safe next to a second run. It also finishes the
-    account erasures that were left open, and receipts them.
+    account erasures that were left open, and receipts them, and every renaming of
+    a file whose uploader is gone (``erasure.make_nameless``).
 
-    With ``COLLECT_RELEASED`` off only the erasures are worked on. With an
+    With ``COLLECT_RELEASED`` off only these two are worked on. With an
     unusable ``RELEASED_TTL_HOURS`` as well, and then :class:`InvalidTTL` is raised.
     """
-    from .marks import finish_open_accounts, marked_rows, settle_complete
+    from .marks import finish_open_accounts, finish_renamings, marked_rows, settle_complete
 
     detached = finish_open_accounts(dry_run=dry_run)
+    if not dry_run:
+        finish_renamings()
     # Interrupted deletions, then what an erasure left unreferenced: no grace,
     # and neither the switch nor the TTL stops them.
     passes = [
@@ -205,7 +214,8 @@ def collect_released(*, now=None, dry_run=False, limit=None, time_budget=None) -
 
 
 def deletes_deferred() -> int:
-    """Objects whose deletion was asked for or begun and that are still there.
+    """Objects whose deletion was asked for or begun and that are still there, and
+    those whose old file name has still to go.
 
     Near zero where a process that sees the storage runs :func:`collect_released`.
     """
@@ -214,7 +224,8 @@ def deletes_deferred() -> int:
 
     return sum(
         model.objects.filter(
-            Q(deleting_since__isnull=False) | Q(refs=[], pk__in=marked_rows(model).values("pk"))
+            Q(deleting_since__isnull=False) | Q(old_name__isnull=False)
+            | Q(refs=[], pk__in=marked_rows(model).values("pk"))
         ).count()
         for model in media_models()
     )
@@ -280,9 +291,10 @@ def release(row, *, by_owner: bool) -> None:
 
     ``by_owner``: the claim that went had declared an owner, and that is the
     uploader of ``row``. Any other release starts no clock, so neither job
-    deletes the row because of it.
+    deletes the row because of it. An import has no uploader: every release counts.
     """
-    now = timezone.now() if by_owner and not row.uncollectable_since else None
+    due = (by_owner or is_import(row)) and not row.uncollectable_since
+    now = timezone.now() if due else None
     row.unreferenced_since = row.released_at = row.owner_released_at = now
 
 

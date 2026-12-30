@@ -278,6 +278,21 @@ def finish_open_accounts(*, dry_run: bool = False) -> int:
     return len(found)
 
 
+def finish_renamings() -> None:
+    """Finish every renaming that stopped (``erasure.make_nameless``), whether or
+    not somebody waits for a receipt."""
+    from django.db.models import Q
+
+    from .erasure import media_models
+
+    for model in media_models():
+        rows = model.objects.filter(uploaded_by__isnull=True, deleting_since__isnull=True)
+        # An erasure by an earlier version wrote nothing down but the mark.
+        left = ~Q(original_filename__startswith="media-") & Q(pk__in=marked_rows(model).values("pk"))
+        for row in list(rows.filter(Q(old_name__isnull=False) | left).order_by("pk")):
+            try_nameless(row)
+
+
 def try_nameless(row) -> bool:
     """``erasure.make_nameless``; a failure is logged and leaves the erasure open."""
     from .erasure import make_nameless
@@ -317,6 +332,7 @@ def remains(subject_type: str, subject_key, subject: str) -> tuple[int, int, Cou
     that landed while its account was being erased, a new row over an erased
     file. Read last, after every deletion."""
     from .erasure import media_models, rows_of_entity, rows_of_ref
+    from .service_imports import made_for
 
     if subject_type == SUBJECT_ACCOUNT:
         open_, retained, holders = still_held(subject)
@@ -325,6 +341,7 @@ def remains(subject_type: str, subject_key, subject: str) -> tuple[int, int, Cou
             .exclude(pk__in=marked_rows(m, subject).values("pk")).count()
             for m in media_models()
         )
+        owned += made_for(subject_key)
         if owned:
             holders["uploaded meanwhile"] = owned
         return open_ + owned, retained, holders
@@ -614,6 +631,7 @@ __all__ = [
     "delete_if_unreferenced",
     "drop_marks",
     "finish_open_accounts",
+    "finish_renamings",
     "forget_marks",
     "is_holder_kind",
     "is_marked",

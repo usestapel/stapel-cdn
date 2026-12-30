@@ -11,7 +11,8 @@ are two kinds of claim:
   Nothing says whose it is, so it is recorded on every row over the bytes and
   holds all of them. It gives nobody the right to delete anything: when it
   goes, no clock starts, and the rows stay until their uploader's account is
-  erased (``claim_audit`` counts them).
+  erased (``claim_audit`` counts them). Only an import, which nobody uploaded,
+  goes with its last claim (``service_imports``).
 
 A row created after an ownerless claim gets it as well (``ownership.create_media``).
 Claims recorded by an earlier release are on one row only; :func:`spread` puts
@@ -39,6 +40,17 @@ def principal_key(value) -> str | None:
 
 def owned_by(row, owner: str | None) -> bool:
     return owner is not None and row.uploaded_by_id is not None and str(row.uploaded_by_id) == owner
+
+
+def is_account(key: str | None) -> bool:
+    """Whether this database has a user of that id."""
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ValidationError
+
+    try:
+        return key is not None and get_user_model()._base_manager.filter(pk=key).exists()
+    except (ValidationError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def declared(row) -> dict:
@@ -126,6 +138,8 @@ def put(group: list, key: str, owner: str | None) -> bool:
         return not holding
     if owner is None and any(is_proven(row, key) for row in holding):
         return False
+    if any(is_proven(r, key) and r.uploaded_by_id is None for r in holding) and not is_account(owner):
+        return False  # proven while its uploader was there, and nobody says otherwise
     said = False if owner is not None else ownerless(group).get(key)
     # An erased account's row only when there is no other over the bytes.
     rows = [r for r in usable if not is_marked(r)] or [r for r in usable if r in holding] or usable[:1]
@@ -138,7 +152,8 @@ def drop(row, keys, *, released_by: str | None = None, moved: bool = False) -> N
     """Take claims off one locked row and save it.
 
     Its clock starts when the last of them went and was proven, and was not
-    released in another owner's name. ``moved``: the claim lives on, on another
+    released in another owner's name. Of an uploader whose user row is gone the
+    proof counts, unless somebody who is there releases it. ``moved``: the claim lives on, on another
     row, so nobody released anything.
     """
     from .collection import STAMPS, release
@@ -152,7 +167,10 @@ def drop(row, keys, *, released_by: str | None = None, moved: bool = False) -> N
     if not row.refs:
         release(row, by_owner=(
             bool(by_owner) and all(by_owner) and not moved
-            and (released_by is None or owned_by(row, released_by))
+            and (
+                released_by is None or owned_by(row, released_by)
+                or (row.uploaded_by_id is None and not is_account(released_by))
+            )
         ))
         fields += STAMPS
     row.save(update_fields=fields)

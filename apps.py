@@ -82,6 +82,13 @@ class CdnConfig(AppConfig):
                 dispatch_uid=f"stapel_cdn.forget_marks:{media_model._meta.label}",
             )
 
+        from . import service_imports
+        from .models import Image
+
+        post_delete.connect(
+            service_imports.forget, sender=Image, dispatch_uid="stapel_cdn.imported_for"
+        )
+
         # Whether this process sees the storage the files are served from.
         from django.db.models.signals import post_save
 
@@ -103,7 +110,7 @@ class CdnConfig(AppConfig):
 
         # A user deleted outside the GDPR protocol (admin, shell, queryset
         # delete): media rows survive ownerless (SET_NULL), so their private
-        # fields go first. Connected per user class (the model and its
+        # fields and file names go first. Connected per user class (the model and its
         # proxies, which send their own class), never sender=None: a global
         # pre_delete receiver would turn off fast deletes for every model.
         from django.apps import apps as django_apps

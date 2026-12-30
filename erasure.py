@@ -163,8 +163,9 @@ def disown(row, subject: str, counts: dict) -> None:
             private = fields_of_owner(model)
             for field, empty in private.items():
                 setattr(row, field, empty)
+            forget_name(row)
             row.save(update_fields=[
-                "refs", "declared_claims", "uploaded_by", *private, "updated_at",
+                "refs", "declared_claims", "uploaded_by", *NAME_FIELDS, *private, "updated_at",
             ])
             nameless = row
         else:
@@ -203,21 +204,38 @@ def nameless_filename(row) -> str:
     return f"media-{row.pk}{extension.lower() if _EXTENSION.match(extension) else ''}"
 
 
+#: What :func:`forget_name` writes.
+NAME_FIELDS = ("original_filename", "old_name")
+
+
+def forget_name(row) -> None:
+    """Take the client's file name off ``row`` (the caller saves
+    :data:`NAME_FIELDS`), and write down that the stored file has it still, so
+    that :func:`make_nameless` is done whatever happens to this process."""
+    row.original_filename = nameless_filename(row)
+    if row.original.name and not row.old_name:
+        row.old_name = row.original.name
+
+
 def is_nameless(row) -> bool:
-    """Whether neither the row nor its stored file has the client's file name."""
+    """Whether neither the row nor any stored file of it has the client's file name."""
     name = nameless_filename(row)
     stored = os.path.basename(row.original.name or name)
-    return row.original_filename == name and stored.casefold() == name.casefold()
+    return (
+        not row.old_name
+        and row.original_filename == name and stored.casefold() == name.casefold()
+    )
 
 
 def make_nameless(row) -> bool:
-    """Give an ownerless marked row and its stored file a name of our own; False
+    """Give a row without an uploader and its stored file a name of our own; False
     while that is not done (the erasure stays open, ``marks.still_held``).
 
     Two transactions, so that the row points at a file whatever fails. The first
     copies the file to the new name and commits the row over it, with the old
-    stored name in ``original_filename``; the second deletes that one and takes
-    it off the row. Any later call goes on from there. Like a deletion it waits
+    stored name in ``old_name``; the second deletes that one and empties the
+    column. Any later call goes on from there, ``collect_released`` makes one, and
+    a deletion of the row deletes both (:func:`finish_deletion`). Like a deletion it waits
     for the commit of a caller's transaction, and for a process that sees the
     storage.
     """
@@ -250,14 +268,17 @@ def make_nameless(row) -> bool:
 
 
 def _locked_nameless(model, pk):
-    """The row under its group's lock, or None when it is gone or somebody's."""
+    """The row under its group's lock, or None when it is gone, going or somebody's."""
     from .ownership import lock_sibling_group
 
     row = model.objects.filter(pk=pk).first()
     if row is None:
         return None
     group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
-    return next((r for r in group if r.pk == pk and r.uploaded_by_id is None), None)
+    return next((
+        r for r in group
+        if r.pk == pk and r.uploaded_by_id is None and r.deleting_since is None
+    ), None)
 
 
 def _move_to_nameless(row) -> None:
@@ -272,35 +293,43 @@ def _move_to_nameless(row) -> None:
     new = f"{directory}/{filename}" if directory else filename
     if names_in_use(storage, [new], besides=[row]):
         raise _incomplete(row, f"cannot be renamed: {filename} is taken")
+    if row.old_name and row.old_name != old:
+        _unlink_old_name(row)  # the original was replaced since
     try:
         if storage.exists(old):
             _copy(storage, old, new)
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
         raise _incomplete(row, "could not be renamed") from exc
     type(row).objects.filter(pk=row.pk).update(
-        original=new, original_filename=stored, updated_at=timezone.now(),
+        original=new, original_filename=filename, old_name=old, updated_at=timezone.now(),
     )
 
 
 def _drop_old_name(row) -> None:
     from django.utils import timezone
 
-    from .stripping import names_in_use
-
-    storage, name, filename = row.original.storage, row.original.name, nameless_filename(row)
-    old = os.path.join(os.path.dirname(name or ""), os.path.basename(row.original_filename))
-    if name and old.casefold() != name.casefold():
-        try:
-            there = storage.exists(old)
-        except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
-            raise _incomplete(row, "may still have its old name") from exc
-        # Somebody else's upload may be stored under the same name.
-        if there and not names_in_use(storage, [old], besides=[row]):
-            _unlink(row, storage, old)
+    filename = nameless_filename(row)
+    _unlink_old_name(row)
     type(row).objects.filter(pk=row.pk).update(
         original_filename=filename, file_extension=os.path.splitext(filename)[1],
-        updated_at=timezone.now(), **fields_of_owner(type(row)),
+        old_name=None, updated_at=timezone.now(), **fields_of_owner(type(row)),
     )
+
+
+def _unlink_old_name(row) -> None:
+    """Delete the file ``row.old_name`` unless it is somebody else's upload too.
+    The caller holds the group's lock."""
+    from .stripping import names_in_use
+
+    storage, old = row.original.storage, row.old_name
+    if not old or old.casefold() == (row.original.name or "").casefold():
+        return
+    try:
+        there = storage.exists(old)
+    except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
+        raise _incomplete(row, "may still have its old name") from exc
+    if there and not names_in_use(storage, [old], besides=[row]):
+        _unlink(row, storage, old)
 
 
 def _nameless_after_commit(model, pk) -> None:
@@ -574,15 +603,27 @@ def clear_private_fields_on_user_delete(sender, instance, **kwargs) -> None:
 
     Deleting a user directly (admin "delete user", ``user.delete()``, a
     queryset ``delete()``) bypasses the GDPR providers; ``SET_NULL`` then
-    leaves the rows ownerless with their private fields intact. Runs inside
-    the delete's transaction, before Django nulls ``uploaded_by``. A raw SQL
+    leaves the rows ownerless with their private fields and file names intact.
+    Runs inside the delete's transaction, before Django nulls ``uploaded_by``; the
+    stored files are renamed after it (:func:`make_nameless`). The files stay: it
+    is no erasure, and only what was declared before says whether they were still
+    the uploader's to delete (``claims``). A raw SQL
     delete or ``QuerySet._raw_delete`` sends no signal and is not covered.
     """
     from django.contrib.auth import get_user_model
+    from django.db import transaction
+
+    from .service_imports import forget_account
 
     if not isinstance(instance, get_user_model()._meta.concrete_model) or instance.pk is None:
         return
     cleared = clear_private_fields_of_owner(instance.pk)
+    forget_account(instance.pk)
+    for model in media_models():
+        for row in model.objects.filter(uploaded_by_id=instance.pk).order_by("pk"):
+            forget_name(row)
+            row.save(update_fields=[*NAME_FIELDS, "updated_at"])
+            transaction.on_commit(lambda model=model, pk=row.pk: _nameless_after_commit(model, pk))
     if cleared:
         logger.info(
             "user %s deleted directly: cleared private fields on %d media row(s)",
@@ -743,6 +784,7 @@ def finish_deletion(row, strays=None) -> dict:
             # Every derived file goes with the original: thumbnails, preview
             # branches, clean copies, the poster (stapel_cdn.renditions).
             renditions = remove_derived(row, keep={*others, name} if own_file else others)
+        _unlink_old_name(row)  # a renaming that was not finished
         if own_file:
             _unlink(row, storage, name)
             if last:
@@ -816,6 +858,7 @@ __all__ = [
     "SUBJECT_TYPES",
     "erase",
     "disown",
+    "forget_name",
     "make_nameless",
     "erase_account",
     "erase_entity",

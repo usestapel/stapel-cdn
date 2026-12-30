@@ -1,5 +1,5 @@
-"""Whose files the claims are on, what is kept for want of an owner, and the
-repair of released rows.
+"""Whose files the claims are on, what is kept for want of an owner, which files
+have no uploader any more, and the repair of released rows.
 
 A row does not say who claims it, only for which entity (``refs``) and, since
 0.37.0, whether that claim is its uploader's own (``declared_claims``). For a
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from collections import Counter
 from typing import Callable, Iterable
+
+from django.db import transaction
 
 #: What a claim is, seen from the uploads of the bytes it is on.
 OWN, OTHER, SHARED, UNKNOWN = "own", "other", "shared", "unknown"
@@ -22,7 +24,7 @@ def _contents(model):
     in batches, without a cursor held open."""
     from .collection import _in_batches
 
-    fields = ["pk", "file_hash", "refs", "declared_claims", "uploaded_by", "original_size"]
+    fields = ["pk", "file_hash", "refs", "declared_claims", "uploaded_by", "original_size", "original_filename"]
     if any(f.name == "type" for f in model._meta.concrete_fields):
         fields.append("type")
 
@@ -71,7 +73,7 @@ def count_claims(owners: dict[str, Callable] | None = None) -> dict[str, Counter
             for key, own in said.items():
                 kind = holder_kind(key)
                 tally = out.setdefault(kind, Counter())
-                if not uploaders:
+                if not uploaders and not own:  # proven while the uploader was there
                     tally[SHARED] += 1
                 elif own is not None:
                     tally[OWN if own else OTHER] += 1
@@ -107,7 +109,8 @@ def kept_for_want_of_an_owner() -> dict[str, int]:
     was: ``held_*`` have an ownerless claim now, ``kept_*`` have none any more
     (``collection.kept_q``). ``*_files`` counts uploads (rows), ``*_bytes`` the
     stored originals, each content once. Files an erasure is waiting for are not
-    among the kept ones. Writes nothing.
+    among the kept ones, and imports are in neither: they go with their last claim
+    (``service_imports``). Writes nothing.
     """
     from django.db.models import Max, Sum
 
@@ -115,13 +118,15 @@ def kept_for_want_of_an_owner() -> dict[str, int]:
     from .collection import kept_q
     from .erasure import media_models
     from .marks import marked_rows
+    from .service_imports import is_import
 
     out = dict.fromkeys(("held_files", "held_bytes", "kept_files", "kept_bytes"), 0)
     for model in media_models():
         for group in _contents(model):
-            if ownerless(group):
-                out["held_files"] += len(group)
-                out["held_bytes"] += max(row.original_size or 0 for row in group)
+            uploads = [row for row in group if not is_import(row)]
+            if uploads and ownerless(group):
+                out["held_files"] += len(uploads)
+                out["held_bytes"] += max(row.original_size or 0 for row in uploads)
         rows = model.objects.filter(kept_q()).exclude(pk__in=marked_rows(model).values("pk"))
         content = ["file_hash"]
         if any(f.name == "type" for f in model._meta.concrete_fields):
@@ -192,9 +197,67 @@ def _to_repair(model):
     )
 
 
+def _unowned(model):
+    """Rows without an uploader that are neither an import nor left by an erasure:
+    the user row was deleted directly, or a host stored the file itself."""
+    from .marks import marked_rows
+    from .service_imports import imported_q
+
+    return (
+        model.objects.filter(uploaded_by__isnull=True, deleting_since__isnull=True)
+        .exclude(imported_q()).exclude(pk__in=marked_rows(model).values("pk")).order_by("pk")
+    )
+
+
+def unowned_files() -> list[dict]:
+    """``{ref, bytes, holders, renamed}`` of every file that has no uploader and that
+    no erasure of an account can find. ``holders`` are kinds; ``renamed``: it has no
+    name a person gave it. Writes nothing."""
+    from .erasure import is_nameless, media_models
+    from .marks import holder_kind
+    from .services import media_ref
+
+    return [
+        {
+            "ref": media_ref(row),
+            "bytes": row.original_size or 0,
+            "holders": sorted({holder_kind(key) for key in row.refs or ()}),
+            "renamed": is_nameless(row),
+        }
+        for model in media_models() for row in _unowned(model)
+    ]
+
+
+def forget_names(*, dry_run: bool = True) -> dict[str, int]:
+    """Give every file of :func:`unowned_files` a name of our own. The files stay;
+    links to the original made earlier answer 404. Idempotent."""
+    from .erasure import NAME_FIELDS, forget_name, is_nameless, media_models
+    from .marks import try_nameless
+    from .ownership import lock_sibling_group
+
+    out = {"names": 0, "renamed": 0}
+    for model in media_models():
+        for row in list(_unowned(model)):
+            if is_nameless(row):
+                continue
+            out["names"] += 1
+            if dry_run:
+                continue
+            with transaction.atomic():
+                group = lock_sibling_group(model, row.file_hash, getattr(row, "type", None))
+                row = next((r for r in group if r.pk == row.pk), None)
+                if row is None or row.uploaded_by_id is not None or row.deleting_since:
+                    continue
+                forget_name(row)
+                row.save(update_fields=[*NAME_FIELDS, "updated_at"])
+            out["renamed"] += try_nameless(row)
+    return out
+
+
 def repair_released(*, dry_run: bool = True, batch: int = BATCH) -> dict[str, int]:
     """Take the release stamp and its clock off every row that nothing shows to
-    have been released by its uploader. Deletes nothing. Idempotent; each batch
+    have been released by its uploader. Not off an import, which has none: its
+    release was right. Deletes nothing. Idempotent; each batch
     is one ``UPDATE`` that asks the condition again."""
     from .erasure import media_models
 
@@ -219,4 +282,7 @@ def repair_released(*, dry_run: bool = True, batch: int = BATCH) -> dict[str, in
     return out
 
 
-__all__ = ["count_claims", "kept_for_want_of_an_owner", "owner_lookup", "released_counts", "repair_released"]
+__all__ = [
+    "count_claims", "forget_names", "kept_for_want_of_an_owner", "owner_lookup", "released_counts",
+    "repair_released", "unowned_files",
+]

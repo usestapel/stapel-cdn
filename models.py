@@ -188,6 +188,7 @@ class Image(models.Model):
     CDN_EXEMPT_FIELDS = {
         "variants_meta": "the CDN's own variant URLs, derived from this row, not a holder's ref",
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+        "old_name": "a stored name of this row's own file, until it is deleted, not a holder's ref",
         "source_metadata": "text the uploaded file carried (EXIF/XMP/IPTC), not a holder's ref",
         "reencode_report": "the sanitiser's own geometry/byte counts, not a holder's ref",
         "processing_log": "the pipeline's own log, which names files of this row, not a holder's ref",
@@ -410,6 +411,15 @@ class Image(models.Model):
         blank=True,
         editable=False,
         help_text="When the uploader's own claim was the last to be released; null = not so",
+    )
+    # Set while the file is being given a name of our own because its uploader is
+    # gone: the stored name that still has to be deleted (``erasure.make_nameless``).
+    old_name = models.CharField(
+        max_length=500,
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Stored name of a person who is gone, still to be deleted; null = none",
     )
 
     class Meta:
@@ -675,6 +685,7 @@ class Video(models.Model):
     #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
     CDN_EXEMPT_FIELDS = {
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+        "old_name": "a stored name of this row's own file, until it is deleted, not a holder's ref",
     }
 
     # File identification
@@ -889,6 +900,15 @@ class Video(models.Model):
         editable=False,
         help_text="When the uploader's own claim was the last to be released; null = not so",
     )
+    # Set while the file is being given a name of our own because its uploader is
+    # gone: the stored name that still has to be deleted (``erasure.make_nameless``).
+    old_name = models.CharField(
+        max_length=500,
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Stored name of a person who is gone, still to be deleted; null = none",
+    )
 
     class Meta:
         db_table = "cdn_video"
@@ -998,6 +1018,7 @@ class File(models.Model):
     #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
     CDN_EXEMPT_FIELDS = {
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+        "old_name": "a stored name of this row's own file, until it is deleted, not a holder's ref",
     }
 
     # File identification
@@ -1118,6 +1139,15 @@ class File(models.Model):
         editable=False,
         help_text="When the uploader's own claim was the last to be released; null = not so",
     )
+    # Set while the file is being given a name of our own because its uploader is
+    # gone: the stored name that still has to be deleted (``erasure.make_nameless``).
+    old_name = models.CharField(
+        max_length=500,
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Stored name of a person who is gone, still to be deleted; null = none",
+    )
 
     class Meta:
         db_table = "cdn_file"
@@ -1237,6 +1267,7 @@ class Audio(models.Model):
     #: See ``Image.CDN_EXEMPT_FIELDS``: ``refs`` holds the holders' claim keys.
     CDN_EXEMPT_FIELDS = {
         "refs": "claim keys of the holders of this row (service/entity_type/entity_id), not refs",
+        "old_name": "a stored name of this row's own file, until it is deleted, not a holder's ref",
     }
 
     # File identification
@@ -1376,6 +1407,15 @@ class Audio(models.Model):
         editable=False,
         help_text="When the uploader's own claim was the last to be released; null = not so",
     )
+    # Set while the file is being given a name of our own because its uploader is
+    # gone: the stored name that still has to be deleted (``erasure.make_nameless``).
+    old_name = models.CharField(
+        max_length=500,
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Stored name of a person who is gone, still to be deleted; null = none",
+    )
 
     class Meta:
         db_table = "cdn_audio"
@@ -1465,6 +1505,27 @@ class ErasedUpload(models.Model):
 
     def __str__(self):
         return f"{self.kind} {self.object_id} of an erasure"
+
+
+class ImportedFor(models.Model):
+    """For whom a service imported an image (``stapel_cdn.service_imports``), so
+    that their erasure finds it; an empty ``account`` for nobody named.
+
+    No foreign keys: a process of the previous release deletes images and users
+    without knowing this table.
+    """
+
+    image_id = models.BigIntegerField(help_text="Primary key of the image")
+    account = models.CharField(max_length=255, db_index=True, blank=True, editable=False)
+
+    class Meta:
+        db_table = "cdn_imported_for"
+        constraints = [
+            models.UniqueConstraint(fields=["image_id", "account"], name="cdn_imported_for_unique"),
+        ]
+
+    def __str__(self):
+        return f"image {self.image_id}, imported for an account"
 
 
 class ErasureSalt(models.Model):

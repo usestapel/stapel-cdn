@@ -67,7 +67,9 @@ class Command(BaseCommand):
 
         rows = [
             image
-            for image in Image.objects.filter(type=src, deleting_since__isnull=True).order_by("pk")
+            for image in Image.objects.filter(
+                type=src, deleting_since__isnull=True, old_name__isnull=True,
+            ).order_by("pk")
             if any(str(ref).startswith(prefix) for ref in (image.refs or []))
         ]
         plan = {"retype": 0, "copy": 0, "merge": 0}
@@ -133,6 +135,7 @@ class Command(BaseCommand):
     def _apply(self, image, mode, src, dst, prefix, site_key):
         from stapel_cdn.claims import declared, drop
         from stapel_cdn.collection import STAMPS, hold, keep, looks_never_claimed
+        from stapel_cdn import service_imports
         from stapel_cdn.marks import carry
         from stapel_cdn.services import ImageProcessingService
         from stapel_cdn.stripping import unmark_group
@@ -152,6 +155,7 @@ class Command(BaseCommand):
                     keep(target)
                 target.save(update_fields=["refs", "declared_claims", *STAMPS, "updated_at"])
                 carry(image, target)
+                service_imports.carry(image, target, new=False)
                 drop(image, claimed)
             return target
 
@@ -183,6 +187,7 @@ class Command(BaseCommand):
             with transaction.atomic():
                 target.save()
                 carry(image, target)
+                service_imports.carry(image, target, new=True)
                 drop(image, claimed)
         else:
             target = image

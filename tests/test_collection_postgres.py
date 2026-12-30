@@ -427,3 +427,26 @@ def test_an_upload_while_the_last_row_over_the_bytes_is_deleted(at, call, rival_
     assert left.original.read() == b"bytes"
     assert os.listdir(os.path.dirname(left.original.path)) == [name]
     assert race.rival_was == rival_was
+
+
+@pytest.mark.parametrize("call", [1, 2], ids=["before the copy", "between its two steps"])
+@pytest.mark.parametrize("ends", ["released", "declared"])
+def test_an_upload_and_the_end_of_the_claim_while_a_file_is_renamed(call, ends):
+    """The row goes in the middle of the renaming, and the old name with it."""
+    from stapel_cdn.erasure import erase
+
+    owner, late = user("a"), user("late")
+    row = store(owner=owner, name="a-private.pdf")
+    _claim_of_b()
+
+    def rival():
+        _upload(late)
+        old, new = ([f"file/{HASH}"], []) if ends == "released" else ([], [f"file/{HASH}"])
+        return apply_ref_sync("chat", "message", "1", old, new, late.pk)
+
+    race = Race("stapel_cdn.erasure._locked_nameless", call)
+    race.run(lambda: erase("account", owner.pk), rival)
+    collection.collect_released()
+    assert not File.objects.filter(pk=row.pk).exists()
+    assert os.listdir(os.path.dirname(row.original.path)) == ["late.pdf"]
+    assert race.rival_was == "done"
