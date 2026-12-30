@@ -308,3 +308,24 @@ def test_an_upload_that_came_second_leaves_no_file(name, media_root):  # noqa: F
         )
     assert not written.called and not deleted.called  # the row is refused before the file is stored
     assert again == row and named(media_root) == ["first.pdf"] and row.original.read() == b"bytes"
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["as asked", "under another name"])
+def test_the_row_names_the_file_as_it_was_stored(taken, media_root):  # noqa: F811
+    from django.core.files.base import ContentFile
+    from django.core.files.storage import FileSystemStorage
+
+    from stapel_cdn.ownership import create_media
+
+    never_overwrites = FileSystemStorage.get_available_name
+    if taken:
+        store(owner=user("jane"), name="cv.pdf")
+    with patch.object(OverwriteStorage, "get_available_name", never_overwrites):
+        row = create_media(
+            File, file_hash=HASH, original_filename="cv.pdf", file_extension=".pdf",
+            original=ContentFile(b"bytes", name="cv.pdf"), original_size=5, uploaded_by=user("bob"),
+        )
+    stored = File.objects.get(pk=row.pk).original
+    assert stored.name == row.original.name and stored.read() == b"bytes"
+    assert os.path.basename(os.path.dirname(stored.name)) == HASH
+    assert (os.path.basename(stored.name) == "cv.pdf") is not taken

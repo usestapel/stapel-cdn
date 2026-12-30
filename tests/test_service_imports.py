@@ -18,7 +18,7 @@ from stapel_cdn.collection import collect_released, kept_q
 from stapel_cdn.erasure import erase, erase_entity
 from stapel_cdn.gdpr import MediaErasureIncomplete
 from stapel_cdn.models import Image, PendingErasure
-from stapel_cdn.ownership import create_media
+from stapel_cdn.ownership import adopt_left_behind, create_media
 from stapel_cdn.services import apply_ref_sync, sweep_unclaimed
 from stapel_cdn.tests.test_collection import files_under, media_root, user  # noqa: F401
 from stapel_cdn.tests.test_import_from_url import _png_bytes
@@ -216,6 +216,44 @@ class TestWhatAnErasedAccountLeftAndTheServiceImports:
         assert collect_released(now=later())["objects_removed"] == 1
         assert not PendingErasure.objects.exists()
 
+    def test_not_before_its_name_is_gone(self, commit, receipts):  # noqa: F811
+        """No receipt over a file that still has it."""
+        jane = user("jane")
+        uploaded(jane)
+        hold()
+        with patch("stapel_cdn.erasure._unlink", side_effect=MediaErasureIncomplete):
+            with pytest.raises(MediaErasureIncomplete):
+                commit(ask, jane)
+            commit(imported)
+        assert marks.is_marked(Image.objects.get()) and receipts() == []
+        commit(imported)
+        assert not marks.is_marked(Image.objects.get()) and len(receipts()) == 1
+
+    @pytest.mark.parametrize("going", ["marked", "being deleted"])
+    def test_not_one_that_is_on_its_way_out(self, going):
+        imported()
+        row = Image.objects.get()
+        if going == "marked":
+            marks.mark(row, "somebody")
+        else:
+            Image.objects.update(original_filename="media-1.png", deleting_since=timezone.now())
+            row.refresh_from_db()
+        before = Image.objects.values().get()
+        assert adopt_left_behind(row) is None
+        assert Image.objects.values().get() == before and marks.is_marked(row) is (going == "marked")
+
+    def test_an_erasure_that_waited_for_it_is_receipted(self, commit, receipts):  # noqa: F811
+        jane = user("jane")
+        imported()
+        hold()
+        subject = marks.account_pseudonym(jane.pk)
+        marks.mark(Image.objects.get(), subject)
+        PendingErasure.objects.create(
+            subject=subject, subject_type="account", subject_key=str(jane.pk), correlation_id="1",
+        )
+        commit(imported)
+        assert len(receipts()) == 1 and not PendingErasure.objects.exists()
+
     def test_an_uploader_of_what_was_imported(self, commit, media_root):  # noqa: F811
         jane = user("jane")
         imported()
@@ -257,7 +295,7 @@ class TestTheUserRowOfAnUploaderWasDeletedDirectly:
         row = Image.objects.get()
         assert "jane" not in row.original_filename + "".join(files_under(media_root))
         assert row.old_name is None and row.original.storage.exists(row.original.name)
-        assert unowned_files() == []
+        assert unowned_files() == [] and (row.released_at is None) is (claims != "released")
         hold()
         assert collect_released(now=later())["objects_removed"] == 0
         commit(let_go)
