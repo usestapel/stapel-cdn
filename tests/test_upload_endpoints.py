@@ -167,7 +167,7 @@ class TestGenericFileUploadView:
 
     def test_create_failure_returns_500(self, authenticated_client):
         doc = SimpleUploadedFile('x.txt', b'text', content_type='text/plain')
-        with patch('stapel_cdn.views.File.objects.create', side_effect=RuntimeError('db down')):
+        with patch('stapel_cdn.views.File.save', side_effect=RuntimeError('db down')):
             response = authenticated_client.post(self.url, {'file': doc}, format='multipart')
         assert response.status_code == 500
         assert 'error' in response.data
@@ -271,7 +271,7 @@ class TestAvatarUploadView:
         assert Image.objects.count() == 0
 
     def test_create_failure_returns_500(self, authenticated_client):
-        with patch('stapel_cdn.views.Image.objects.create', side_effect=RuntimeError('db down')):
+        with patch('stapel_cdn.views.Image.save', side_effect=RuntimeError('db down')):
             response = authenticated_client.post(
                 self.url, {'file': make_image_upload('c.jpg', color='cyan')}, format='multipart'
             )
@@ -334,7 +334,7 @@ class TestTypedImageUploadView:
         assert Image.objects.count() == 0
 
     def test_create_failure_returns_500(self, authenticated_client):
-        with patch('stapel_cdn.views.Image.objects.create', side_effect=RuntimeError('db down')):
+        with patch('stapel_cdn.views.Image.save', side_effect=RuntimeError('db down')):
             response = authenticated_client.post(
                 '/cdn/api/v1/images/product/upload/',
                 {'file': make_image_upload('d.jpg', color='pink')},
@@ -539,7 +539,7 @@ class TestImageUploadValidationMatrix:
         assert Image.objects.count() == 0
 
     def test_create_failure_returns_500(self, authenticated_client):
-        with patch('stapel_cdn.views.Image.objects.create', side_effect=RuntimeError('db down')):
+        with patch('stapel_cdn.views.Image.save', side_effect=RuntimeError('db down')):
             response = authenticated_client.post(
                 self.url, {'type': 'product', 'file': make_image_upload('e.jpg', color='navy')}, format='multipart'
             )
@@ -582,7 +582,7 @@ class TestVideoUploadExtras:
         video_file = SimpleUploadedFile(
             'boom.mp4', b'\x00\x00\x00\x1cftypisom-unique-video-2', content_type='video/mp4'
         )
-        with patch('stapel_cdn.views.Video.objects.create', side_effect=RuntimeError('db down')):
+        with patch('stapel_cdn.views.Video.save', side_effect=RuntimeError('db down')):
             response = authenticated_client.post(self.url, {'file': video_file}, format='multipart')
         assert response.status_code == 500
 
