@@ -43,7 +43,7 @@ import functools
 import logging
 import os
 
-from drf_spectacular.utils import OpenApiExample, OpenApiParameter, extend_schema
+from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -1752,26 +1752,15 @@ not expire; a URL to a private object is signed and does.
         )
 
 
-def _protected_file_response(path: str, *, download: bool = False):
-    """Stream a protected file; never cacheable by a shared cache.
-
-    With ``download``, a generic file (``protected.download_name``) carries
-    ``Content-Disposition: attachment`` with its original name, encoded per
-    RFC 6266 / 5987 (``filename*=utf-8''…`` for a non-ASCII name). A browser
-    ignores ``<a download>`` on a cross-origin URL, so the header is the only
-    way a link to the CDN saves the file under its name. Every other file is
-    served without the header, as before, and renders in place.
-    """
+def _protected_file_response(path: str):
+    """Stream a protected file whole; never cacheable by a shared cache."""
     from django.http import FileResponse
 
-    from .protected import download_name, served_content_type
+    from .protected import served_content_type
 
-    name = download_name(path) if download else None
     response = FileResponse(
         open(path, "rb"),  # noqa: SIM115 - FileResponse closes it
         content_type=served_content_type(path),
-        as_attachment=name is not None,
-        filename=name or "",
     )
     response["Cache-Control"] = "private, no-store"
     response["X-Robots-Tag"] = "noindex"
@@ -1790,8 +1779,12 @@ class SignedMediaView(APIView):
     unknown tokens all answer the same 404.
 
     A generic file (a document, an archive) is served with
-    ``Content-Disposition: attachment`` and its original name; images, video
-    and voice notes are served ``inline``.
+    ``Content-Disposition: attachment`` and its original name: a browser
+    ignores ``<a download>`` on a cross-origin URL. Images, video and voice
+    notes are served ``inline``.
+
+    A single ``Range`` is answered with 206, so a player can start and seek,
+    and 416 when it lies outside the file (``stapel_cdn.serving``).
     """
 
     stapel_anonymous_access = ANONYMOUS_ALLOWED
@@ -1801,15 +1794,26 @@ class SignedMediaView(APIView):
     @extend_schema(
         operation_id="cdn_signed_media",
         summary="Fetch a protected file by signed token",
-        responses={(200, "application/octet-stream"): bytes, 404: StapelErrorSerializer},
+        responses={
+            (200, "application/octet-stream"): bytes,
+            (206, "application/octet-stream"): OpenApiResponse(
+                bytes, description="The byte range a single `Range` header asked for."
+            ),
+            404: StapelErrorSerializer,
+            416: OpenApiResponse(description="The range lies outside the file; no body."),
+        },
     )
     def get(self, request, token):  # noqa: R007
-        from .protected import resolve_token
+        from .protected import download_name, resolve_token, served_content_type
+        from .serving import respond
 
-        path = resolve_token(token)
-        if path is None:
+        stored = resolve_token(token)
+        if stored is None:
             return StapelErrorResponse(404, ERR_404_MEDIA_NOT_FOUND)
-        return _protected_file_response(path, download=True)
+        return respond(
+            request, stored, content_type=served_content_type(stored.path),
+            download=download_name(stored.path),
+        )
 
 
 @extend_schema(tags=["Images"])

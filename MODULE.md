@@ -1028,6 +1028,15 @@ legitimate fetch (default 900 s); a consumer that caches resolved snapshots
 keeps its cache well under it (stapel-chat: `ATTACHMENT_URL_CACHE_S` 60 s).
 Rotating `SECRET_KEY` invalidates every outstanding link.
 
+**Ranges.** The signed route answers a single `Range` for every kind (`stapel_cdn.serving`):
+`206` with `Content-Range`, suffix ranges included; `416` with `Content-Range: bytes */<size>`
+and no body when the range lies outside the file. `If-Range` is compared with the `ETag`;
+another value gets the whole file. Several ranges in one request, or a header that is not a
+byte range, get the whole file with `200`. `HEAD` answers with the headers of the whole file.
+The file is streamed in blocks under WSGI and ASGI. A proxy in front has to pass `Range` and
+`If-Range` on and leave the `206` as it is: nginx does, unless `proxy_cache` is on for the
+route or `proxy_set_header Range ""` is set.
+
 **What remains with the consumer.** A signed link expires. A service that
 stores a `cdn.describe` snapshot (chat attachments) and serves it later must
 re-describe at read time instead of replaying stored URLs. Who may *see* a private

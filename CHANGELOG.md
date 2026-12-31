@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- The signed route (`media/signed/<token>/`) answers a single `Range` with `206`, for every
+  kind of file: a player can start and seek without fetching the whole file. A range outside
+  the file is `416`; suffix ranges, `If-Range` and `HEAD` are answered too. The answer
+  carries `Accept-Ranges` and an `ETag`. Without `Range` the file comes whole, as before.
+
 ### Changed
 
 - Byte sizes are declared `format: int64` in every schema: `original_size` of `Image`,

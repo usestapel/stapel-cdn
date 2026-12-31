@@ -29,12 +29,16 @@ who is handed one.
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 from django.conf import settings
 from django.core import signing
 from django.urls import NoReverseMatch, reverse
 
 from .conf import cdn_settings
+
+if TYPE_CHECKING:
+    from .serving import StoredFile
 
 SIGNING_SALT = "stapel_cdn.protected"
 CLEAN_DIR = "clean"
@@ -163,12 +167,14 @@ def download_name(path: str) -> str | None:
     return "".join(ch for ch in name if ch.isprintable()) or "download"
 
 
-def resolve_token(token: str) -> str | None:
-    """Absolute path a valid, unexpired token names, or ``None``.
+def resolve_token(token: str) -> StoredFile | None:
+    """The stored file a valid, unexpired token names, or ``None``.
 
     The path comes only from the signed payload and must stay inside the
     protected or the private tree under MEDIA_ROOT.
     """
+    from .serving import stored_file
+
     try:
         payload = signing.loads(
             token,
@@ -186,9 +192,9 @@ def resolve_token(token: str) -> str | None:
         return None
     root = os.path.realpath(os.path.join(settings.MEDIA_ROOT, tree))
     path = os.path.realpath(os.path.join(settings.MEDIA_ROOT, rel))
-    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+    if not path.startswith(root + os.sep):
         return None
-    return path
+    return stored_file(rel, path)
 
 
 def protect_original(image) -> bool:
