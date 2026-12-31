@@ -5,7 +5,7 @@ import os
 
 import pytest
 from django.core.files.base import ContentFile
-from django.core.files.storage import FileSystemStorage, default_storage
+from django.core.files.storage import FileSystemStorage, Storage, default_storage
 from rest_framework.test import APIClient
 from stapel_core.comm import call
 from stapel_core.django.users.models import User
@@ -19,6 +19,26 @@ from stapel_cdn.storage import VideoStorage, cdn_storage, video_storage
 pytestmark = pytest.mark.django_db
 HASH = "a" * 64
 DATA = b"video bytes"
+
+
+class Pathless(Storage):
+    """A default storage without local files, as an object store is."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def _save(self, name, content):
+        self.objects[name] = content.read()
+        return name
+
+    def _open(self, name, mode="rb"):
+        return ContentFile(self.objects[name], name=name)
+
+    def exists(self, name):
+        return name in self.objects
+
+    def size(self, name):
+        return len(self.objects[name])
 
 
 @pytest.fixture(autouse=True)
@@ -137,7 +157,7 @@ def test_a_public_row_names_the_private_directory_only_when_it_is_there(media_ro
 
 def test_the_hosts_default_storage_still_has_the_public_videos(settings, media_root):
     settings.STORAGES = {**settings.STORAGES, "default": {
-        "BACKEND": "django.core.files.storage.InMemoryStorage"}}
+        "BACKEND": "stapel_cdn.tests.test_private_video.Pathless"}}
     public, private = f"video/{HASH}/x.mp4", f"private/video/{HASH}/x.mp4"
     assert VideoStorage.holder(public) is default_storage
     for name in (public, private):
@@ -146,6 +166,8 @@ def test_the_hosts_default_storage_still_has_the_public_videos(settings, media_r
         assert (video_storage.exists(name), video_storage.size(name)) == (True, len(DATA))
     assert not (media_root / public).exists() and (media_root / private).is_file()
     assert video_storage.path(private) == str(media_root / private)
+    with pytest.raises(NotImplementedError):
+        video_storage.path(public)
     assert "/media/signed/" in video_storage.url(private)
 
 
@@ -153,7 +175,7 @@ def test_the_trees_of_a_private_video_when_the_default_storage_is_another(settin
     from stapel_cdn.storage_identity import MEDIA, Tree, _expected, _rows_in, tree_of
 
     settings.STORAGES = {**settings.STORAGES, "default": {
-        "BACKEND": "django.core.files.storage.InMemoryStorage"}}
+        "BACKEND": "stapel_cdn.tests.test_private_video.Pathless"}}
     row = video(media_root, owner)
     tree = tree_of(row.original.storage, row.original.name)
     assert (tree.key, tree.prefix) == (MEDIA, "private/")
@@ -163,8 +185,6 @@ def test_the_trees_of_a_private_video_when_the_default_storage_is_another(settin
 
 
 def test_the_same_methods_as_django_declares():
-    from django.core.files.storage import Storage
-
     names = {n for n in vars(Storage) if not n.startswith("_")}
     assert names - set(vars(VideoStorage)) - {"is_name_available"} == set()
     assert isinstance(cdn_storage, FileSystemStorage)

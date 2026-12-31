@@ -113,6 +113,7 @@ def test_head_has_the_headers_and_ignores_range(media_root):
     head, whole = get(url, "bytes=0-1", method="head"), get(url)
     assert (head.status_code, body(head)) == (200, b"")
     assert head["Content-Length"] == str(SIZE)
+    assert get(url, "bytes=99999-", method="head").status_code == 200
     for header in ("Content-Type", "Content-Disposition", "ETag", "Accept-Ranges", "Cache-Control"):
         assert head[header] == whole[header]
 
