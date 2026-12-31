@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.37.1] - 2026-12-31
 
 **cdn can serve videos from the private area.** Uploads are stored where they were, and the
 links of the videos a host has are the same. Migration `0019_private_video_storage` changes
