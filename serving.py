@@ -120,10 +120,17 @@ def respond(request, stored: StoredFile, *, content_type: str, download: str | N
     is saved under that name, without it it renders in place."""
     from django.utils.http import content_disposition_header
 
+    from .protected import accel_path
+
+    handed_over = accel_path(stored.path) if stored.local else None
     django_request = getattr(request, "_request", request)
     streamed_async = isinstance(django_request, ASGIRequest)
-    part = _requested_range(request, stored)
-    if part is UNSATISFIABLE:
+    part = None if handed_over else _requested_range(request, stored)
+    if handed_over:
+        # nginx adds the length, the validator and the range itself.
+        response = HttpResponse(content_type=content_type)
+        response["X-Accel-Redirect"] = handed_over
+    elif part is UNSATISFIABLE:
         response = HttpResponse(status=416)
         response["Content-Range"] = f"bytes */{stored.size}"
     elif request.method == "HEAD":
@@ -149,8 +156,10 @@ def respond(request, stored: StoredFile, *, content_type: str, download: str | N
         response["Content-Disposition"] = content_disposition_header(
             download is not None, download or os.path.basename(stored.name)
         )
-        response["ETag"] = stored.etag
-    response["Accept-Ranges"] = "bytes"
+    if not handed_over:
+        response["Accept-Ranges"] = "bytes"
+        if response.status_code != 416:
+            response["ETag"] = stored.etag
     response["Cache-Control"] = "private, no-store"
     response["X-Robots-Tag"] = "noindex"
     return response

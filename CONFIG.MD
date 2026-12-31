@@ -61,7 +61,11 @@ as passthrough file storage drops `images` from the tuple and is not asked to in
 | WATERMARK_ASSET_TYPES | settings | image types that get the per-site watermark; empty = all. | no | `()` |
 | WATERMARK_KEEP_CLEAN | env | also write each watermarked rendition clean, under the protected tree (`<PROTECTED_MEDIA_PREFIX>/<type>/<hash>/clean/`); internal readers get a signed `clean_url` from `cdn.describe` with `{"clean": true}`. | no | `True` |
 | PROTECTED_MEDIA_PREFIX | env | where the original of a watermarked image and its clean copies are stored. **Deny this prefix on the public media route**; it is served only through signed links and the uploader's own `images/<type>/<hash>/original/` download. | no | `"protected"` |
-| SIGNED_MEDIA_TTL_SECONDS | env | lifetime of a signed protected-media link (`media/signed/<token>/`). | no | `900` |
+| SIGNED_MEDIA_TTL_SECONDS | env | lifetime of a signed link (`media/signed/<token>/`) to a document, an archive or a protected image. Videos and recordings have the next two. | no | `900` |
+| SIGNED_VIDEO_TTL_SECONDS | env | lifetime of a signed link to a video in the private tree and to its poster. | no | `3600` |
+| SIGNED_AUDIO_TTL_SECONDS | env | lifetime of a signed link to a recording. Unset: 3600, or `SIGNED_MEDIA_TTL_SECONDS` where the host has set that. | no | unset |
+| SIGNED_URL_BASE | env | scheme and host put before every signed link (`https://api.example.com`), for a site on another origin than the API. Empty: links are relative. | no | `""` |
+| SIGNED_MEDIA_ACCEL_PREFIX | env | an nginx `internal` location over `MEDIA_ROOT`; the signed route then answers with `X-Accel-Redirect` and nginx sends the bytes. Empty: the application sends them. | no | `""` |
 | IMPORT_FROM_URL_MAX_BYTES | env | `cdn.import_from_url` body size cap, bytes. | no | `10 * 1024 * 1024` |
 | IMPORT_FROM_URL_TIMEOUT | env | `cdn.import_from_url` connect/read timeout, seconds. | no | `5.0` |
 | IMPORT_FROM_URL_MAX_REDIRECTS | env | `cdn.import_from_url` max redirect hops (each re-validated: scheme + DNS + IP). | no | `3` |

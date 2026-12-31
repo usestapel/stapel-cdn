@@ -93,6 +93,8 @@ of at ``manage.py check`` / boot-smoke time.
   (:mod:`stapel_cdn.storage_identity`); it runs when a consumer starts and with
   ``check --database``.
   ``W029`` — ``STAPEL_CDN`` itself names S3, which the library does not support.
+* **signed links** (``W030``, ``I031``) — ``SIGNED_URL_BASE`` is not an address,
+  or is not set while a site on another origin calls this API.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -136,6 +138,8 @@ W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
 W027_MEDIA_ROOT_NOT_A_DIRECTORY = "stapel_cdn.storage.W027"
 E028_COLLECTION_SETTINGS_INVALID = "stapel_cdn.collection.E028"
 W029_S3_NOT_CONNECTED = "stapel_cdn.storage.W029"
+W030_SIGNED_URL_BASE_INVALID = "stapel_cdn.private.W030"
+I031_SIGNED_URL_BASE_UNSET = "stapel_cdn.private.I031"
 
 
 @checks.register("stapel_cdn")
@@ -1186,6 +1190,43 @@ def check_private_media_urls(app_configs=None, **kwargs):
             )
         )
     return found
+
+
+@checks.register("stapel_cdn")
+def check_signed_url_base(app_configs=None, **kwargs):
+    """W030 — ``SIGNED_URL_BASE`` is not an address and is not used. I031 — a
+    site on another origin calls this API (its CORS settings say so) and signed
+    links are relative: a client that does not resolve them against the API's
+    address asks the site for them."""
+    from django.conf import settings
+
+    from .conf import cdn_settings
+    from .protected import signed_url_base
+
+    if signed_url_base():
+        return []
+    if cdn_settings.SIGNED_URL_BASE:
+        return [
+            checks.Warning(
+                f'STAPEL_CDN["SIGNED_URL_BASE"] is {cdn_settings.SIGNED_URL_BASE!r}, which is '
+                "not an absolute http(s) address. It is ignored: signed links are relative.",
+                hint='Write scheme and host: "https://api.example.com".',
+                id=W030_SIGNED_URL_BASE_INVALID,
+            )
+        ]
+    if not any(getattr(settings, key, None) for key in (
+        "CORS_ALLOWED_ORIGINS", "CORS_ALLOWED_ORIGIN_REGEXES", "CORS_ALLOW_ALL_ORIGINS",
+    )):
+        return []
+    return [
+        checks.Info(
+            "A site on another origin calls this API (CORS_* names one), and signed media "
+            "links are relative to the API.",
+            hint='Set STAPEL_CDN["SIGNED_URL_BASE"] to the public address of the API, '
+                 '"https://api.example.com", unless every client resolves the links against it.',
+            id=I031_SIGNED_URL_BASE_UNSET,
+        )
+    ]
 
 
 @checks.register("stapel_cdn")

@@ -426,7 +426,11 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `WATERMARK_ASSET_TYPES` | `()` | Types that get the per-site mark; empty = all. |
 | `WATERMARK_KEEP_CLEAN` | `True` | Keep a clean copy of each watermarked rendition in the protected tree, for machine readers (`cdn.describe` `{"clean": true}` → signed `clean_url`). |
 | `PROTECTED_MEDIA_PREFIX` | `"protected"` | Stored-but-not-public image bytes: a watermarked image's original and clean copies. The operator denies it on the public media route. |
-| `SIGNED_MEDIA_TTL_SECONDS` | `900` | Lifetime of a signed protected- or private-media link. |
+| `SIGNED_MEDIA_TTL_SECONDS` | `900` | Lifetime of a signed link to a document, an archive or a protected image. |
+| `SIGNED_VIDEO_TTL_SECONDS` | `3600` | Lifetime of a signed link to a video in the private tree and to its poster. |
+| `SIGNED_AUDIO_TTL_SECONDS` | `None` | Lifetime of a signed link to a recording. `None`: 3600, or `SIGNED_MEDIA_TTL_SECONDS` where the host has set that. |
+| `SIGNED_URL_BASE` | `""` | Scheme and host put before every signed link, for a site on another origin than the API. `checks.W030`: unusable value, ignored; `checks.I031`: unset although `CORS_*` names another origin. |
+| `SIGNED_MEDIA_ACCEL_PREFIX` | `""` | An nginx `internal` location over `MEDIA_ROOT`: the signed route checks the link, nginx sends the bytes. |
 | `PRIVATE_URL_AUDIENCE` | `"owner"` | Who an HTTP path of this library hands a URL to a private or protected object: `"owner"` (the principal holding the ref, or a service caller), `"owner_and_staff"`, `"any"` (up to 0.30.0; `checks.W017`). Holds for the `viewer_id` of the comm Functions too; with `"any"` they answer every call with the URLs of a private object. See **Who gets a signed link**. |
 | `PRIVATE_MEDIA_URLS` | `"signed"` | The URL handed out for an object under `PRIVATE_MEDIA_PREFIX` (documents, archives, voice notes). `"signed"`: a short-lived app-served link; `"public"`: `MEDIA_URL` + path, world-readable (`checks.W016`). See **Private and protected media on the public route**. |
 
@@ -934,7 +938,7 @@ documents, archives, voice notes) and `PROTECTED_MEDIA_PREFIX` (default
 in either tree. `storage.OverwriteStorage.url()` asks
 `protected.stored_url()`, so every `<field>.url` — upload responses,
 `cdn.describe` / `POST /describe/` snapshots, admin — is a signed link
-(`<cdn urls>/v1/media/signed/<token>/`, valid `SIGNED_MEDIA_TTL_SECONDS`,
+(`<cdn urls>/v1/media/signed/<token>/`, valid for the lifetime of its kind,
 served by `SignedMediaView` with `Cache-Control: private, no-store`). The token
 names one path and resolves only inside the two trees. The Content-Type is
 `protected.served_content_type()`: the extension's type, except in the private
@@ -1020,7 +1024,7 @@ answer; its inversions see the owner's URLs and a stranger's under `"any"`.
 and a timestamp: it cannot be forged without `SECRET_KEY`, it names exactly one
 path (changing the path breaks the signature), it resolves only inside the
 private and protected trees, and it is refused after
-`SIGNED_MEDIA_TTL_SECONDS` (expired, forged and unknown tokens all answer the
+its lifetime (expired, forged and unknown tokens all answer the
 same 404). Whoever holds an unexpired link can fetch it — that is what lets a
 vision provider fetch a clean copy by URL — so the protection is who it is
 handed to (above) and how long it lives. Keep the TTL as short as the slowest
@@ -1036,6 +1040,28 @@ byte range, get the whole file with `200`. `HEAD` answers with the headers of th
 The file is streamed in blocks under WSGI and ASGI. A proxy in front has to pass `Range` and
 `If-Range` on and leave the `206` as it is: nginx does, unless `proxy_cache` is on for the
 route or `proxy_set_header Range ""` is set.
+
+**Lifetimes.** A player fetches a long file in parts while it plays, so a link to a video
+(`SIGNED_VIDEO_TTL_SECONDS`) or a recording (`SIGNED_AUDIO_TTL_SECONDS`) lives an hour: a
+pause has to fit in. A longer link is open longer: whoever holds it can fetch the file until
+it expires, also after the message was deleted or the person left the conversation. When it
+expires during a pause, the client takes a new link; it should not wait for an error of the
+player, because not every browser reports one.
+
+**nginx sends the bytes.** Without it a worker is held for as long as a file is being sent.
+With `SIGNED_MEDIA_ACCEL_PREFIX = "/_cdn_files/"`:
+
+```nginx
+location /_cdn_files/ {
+    internal;
+    alias /media/;          # MEDIA_ROOT as nginx sees it
+}
+```
+
+The deny above stays: `internal` closes this location to clients, not `/media/`. nginx keeps
+`Content-Type`, `Content-Disposition` and `Cache-Control` of the application's answer and drops
+the others; add CORS headers and `X-Robots-Tag` in this location where they are needed. The
+process answers with an empty body, so do not set it where a client reaches it without nginx.
 
 **What remains with the consumer.** A signed link expires. A service that
 stores a `cdn.describe` snapshot (chat attachments) and serves it later must

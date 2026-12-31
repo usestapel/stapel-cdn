@@ -274,7 +274,25 @@ DEFAULTS = {
     "PROTECTED_MEDIA_PREFIX": "protected",
     # Lifetime of a signed protected-media URL (seconds). Long enough for a
     # vision provider to fetch it, short enough that a leaked one dies fast.
+    # What is played has its own (the next two).
     "SIGNED_MEDIA_TTL_SECONDS": 900,
+    # Lifetime of a signed link to a video in the private tree and to its
+    # poster. A player fetches the file in parts while it plays, so a pause has
+    # to fit in. Whoever holds the link can open it for that long, also after
+    # the message it was in is deleted.
+    "SIGNED_VIDEO_TTL_SECONDS": 3600,
+    # The same for a recording. None: 3600, or SIGNED_MEDIA_TTL_SECONDS where
+    # the host has set that to a value of its own.
+    "SIGNED_AUDIO_TTL_SECONDS": None,
+    # Scheme and host put before every signed link, for a site on another
+    # origin than this API ("https://api.example.com"). Empty: the link is
+    # relative to the host that answers (checks.W030, checks.I031).
+    "SIGNED_URL_BASE": "",
+    # An nginx `internal` location over MEDIA_ROOT, e.g. "/_cdn_files/". When
+    # set, the signed route checks the link and answers with X-Accel-Redirect,
+    # and nginx sends the bytes and answers ranges. Only behind such an nginx:
+    # without it the answer is empty.
+    "SIGNED_MEDIA_ACCEL_PREFIX": "",
     # --- cdn.import_from_url (SSRF-hardened egress fetcher) ---------------
     # Body size cap for a fetched image (bytes). Aborts the stream mid-flight
     # once crossed — kept below MAX_IMAGE_SIZE since avatars are small and a

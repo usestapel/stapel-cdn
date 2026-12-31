@@ -8,9 +8,22 @@
   kind of file: a player can start and seek without fetching the whole file. A range outside
   the file is `416`; suffix ranges, `If-Range` and `HEAD` are answered too. The answer
   carries `Accept-Ranges` and an `ETag`. Without `Range` the file comes whole, as before.
+- `SIGNED_VIDEO_TTL_SECONDS` (3600): the lifetime of a signed link to a video in the private
+  tree and to its poster.
+- `SIGNED_URL_BASE`: scheme and host put before every signed link, for a site on another
+  origin than the API. The check `private.W030` names an unusable value; `private.I031` (Info)
+  hints at the setting when `CORS_*` names another origin.
+- `SIGNED_MEDIA_ACCEL_PREFIX`: nginx sends the bytes of the signed route
+  (`X-Accel-Redirect`), so no worker is held for them. Off by default; the location is in
+  MODULE.md.
 
 ### Changed
 
+- A signed link to a recording lives 3600 seconds instead of 900
+  (`SIGNED_AUDIO_TTL_SECONDS`): a browser does not load a long recording whole, and the link
+  has to outlive a pause. Whoever holds the link can open it for that hour, also after the
+  message was deleted. A host that has set `SIGNED_MEDIA_TTL_SECONDS` keeps its value for
+  recordings.
 - Byte sizes are declared `format: int64` in every schema: `original_size` of `Image`,
   `Video`, `Audio` and `FileModel`, and `bytes` of `render_meta` and of the describe
   answer. A client generated from the schema gets a 64-bit number where it had a 32-bit

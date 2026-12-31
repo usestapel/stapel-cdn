@@ -30,18 +30,21 @@ from __future__ import annotations
 
 import os
 from typing import TYPE_CHECKING
+from urllib.parse import quote, urlsplit
 
 from django.conf import settings
 from django.core import signing
 from django.urls import NoReverseMatch, reverse
 
-from .conf import cdn_settings
+from .conf import DEFAULTS, cdn_settings
 
 if TYPE_CHECKING:
     from .serving import StoredFile
 
 SIGNING_SALT = "stapel_cdn.protected"
 CLEAN_DIR = "clean"
+#: ``SIGNED_AUDIO_TTL_SECONDS`` when the host set neither it nor the general one.
+AUDIO_TTL_SECONDS = 3600
 
 
 def protected_prefix() -> str:
@@ -80,7 +83,7 @@ def stored_url(name: str, public_url: str) -> str:
     or for a private name when the deployment opted out with
     ``PRIVATE_MEDIA_URLS = "public"``. A signed link is relative to the app
     (``.../media/signed/<token>/``) and expires after
-    ``SIGNED_MEDIA_TTL_SECONDS``; with the app's URLs not mounted it is
+    :func:`ttl_seconds`; with the app's URLs not mounted it is
     ``""`` — no link rather than a public one.
     """
     rel = str(name or "").replace("\\", "/")
@@ -111,15 +114,50 @@ def original_is_protected(image) -> bool:
         return False
 
 
-def signed_url(rel_path: str) -> str:
-    """A URL that serves ``MEDIA_ROOT/<rel_path>`` for SIGNED_MEDIA_TTL_SECONDS.
+def signed_url_base() -> str:
+    """``SIGNED_URL_BASE`` without its closing slash; ``""`` for one that is not
+    an absolute http(s) address (``checks.W030`` names it)."""
+    base = str(cdn_settings.SIGNED_URL_BASE or "").strip().rstrip("/")
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        return ""
+    usable = parts.scheme in ("http", "https") and parts.netloc and not (parts.query or parts.fragment)
+    return base if usable else ""
 
-    Only a protected or private path resolves (:func:`resolve_token`)."""
+
+def signed_url(rel_path: str) -> str:
+    """A URL that serves ``MEDIA_ROOT/<rel_path>`` for :func:`ttl_seconds`.
+
+    Relative to the host, or on ``SIGNED_URL_BASE`` when that is set. Only a
+    protected or private path resolves (:func:`resolve_token`)."""
     token = signing.dumps({"p": rel_path}, salt=SIGNING_SALT, compress=True)
     try:
-        return reverse("cdn-signed-media", args=[token])
+        return signed_url_base() + reverse("cdn-signed-media", args=[token])
     except NoReverseMatch:  # pragma: no cover - app urls not mounted
         return ""
+
+
+def ttl_seconds(rel: str) -> int:
+    """How long a signed link to ``rel`` opens. What is played has a lifetime
+    of its own: a player asks for parts of the file for as long as it plays."""
+    prefix = private_prefix()
+    general = int(cdn_settings.SIGNED_MEDIA_TTL_SECONDS)
+    if prefix and rel.startswith(f"{prefix}video/"):
+        return int(cdn_settings.SIGNED_VIDEO_TTL_SECONDS)
+    if prefix and rel.startswith(f"{prefix}audio/"):
+        if cdn_settings.SIGNED_AUDIO_TTL_SECONDS is not None:
+            return int(cdn_settings.SIGNED_AUDIO_TTL_SECONDS)
+        if general == DEFAULTS["SIGNED_MEDIA_TTL_SECONDS"]:
+            return AUDIO_TTL_SECONDS
+    return general
+
+
+def accel_path(path: str) -> str | None:
+    """Where the web server finds the file at ``path`` when it sends the bytes
+    itself (``SIGNED_MEDIA_ACCEL_PREFIX``); None when the application does."""
+    prefix = str(cdn_settings.SIGNED_MEDIA_ACCEL_PREFIX or "").strip().strip("/")
+    return f"/{prefix}/{quote(_rel_to_media_root(path))}" if prefix else None
 
 
 def served_content_type(path: str) -> str:
@@ -176,14 +214,10 @@ def resolve_token(token: str) -> StoredFile | None:
     from .serving import stored_file
 
     try:
-        payload = signing.loads(
-            token,
-            salt=SIGNING_SALT,
-            max_age=int(cdn_settings.SIGNED_MEDIA_TTL_SECONDS),
-        )
+        rel = str((signing.loads(token, salt=SIGNING_SALT) or {}).get("p") or "")
+        signing.loads(token, salt=SIGNING_SALT, max_age=ttl_seconds(rel))
     except (signing.BadSignature, ValueError, TypeError):
         return None
-    rel = str((payload or {}).get("p") or "")
     if is_protected_name(rel):
         tree = protected_prefix()
     elif is_private_name(rel):
@@ -239,4 +273,5 @@ __all__ = [
     "protected_rel_dir",
     "resolve_token",
     "signed_url",
+    "ttl_seconds",
 ]
