@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.37.2] - 2026-12-31
+
+No migration, nothing to do but install.
+
+### Fixed
+
+- `cdn_audit_claims` (also with `--json` and `--unowned`) stopped with `RuntimeError:
+  generator raised StopIteration` when the same image is stored under two types and only
+  one of the two is in use. It counts such an image once, by the one in use. The command
+  only reads; no file and no row was touched. If you put off `cdn_repair_released --apply`
+  because of it, run the report again and go on with the steps of 0.37.0.
+
 ## [0.37.1] - 2026-12-31
 
 **cdn can serve videos from the private area.** Uploads are stored where they were, and the

@@ -35,8 +35,9 @@ def _contents(model):
             rows.setdefault((getattr(row, "type", None), row.file_hash), []).append(row)
         ours = {row.pk for row in batch}
         for group in rows.values():
-            # The batch that has the first claimed row counts the whole content.
-            if next(r.pk for r in group if r.refs) in ours:
+            # The batch that has the first claimed row counts the whole content. The
+            # same bytes under another type may have no claim: nothing to count.
+            if next((r.pk for r in group if r.refs), None) in ours:
                 yield group
 
     batch = []

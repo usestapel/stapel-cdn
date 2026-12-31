@@ -98,6 +98,17 @@ class TestAudit:
         assert report["unknown"] == 1
         assert (report["held_files"], report["held_bytes"]) == (2, 5)
 
+    @pytest.mark.parametrize("batch", [1, 500])
+    def test_the_same_bytes_under_two_types_with_one_claimed(self, monkeypatch, batch):
+        monkeypatch.setattr(claim_audit, "BATCH", batch)
+        owner = user("a")
+        for kind, refs in (("avatar", []), ("listing", ["shop/item/1"]), ("cover", [])):
+            store("avatar", name=f"{kind}.png", owner=owner, type=kind, refs=refs)
+        report = as_json("cdn_audit_claims")
+        assert report["holders"] == {"shop/item": {"own": 0, "other": 0, "shared": 0, "unknown": 1}}
+        assert "unknown=1" in run("cdn_audit_claims", "--unowned")
+        assert run("cdn_repair_released")
+
     def test_the_owner_of_an_entity_read_from_its_model(self):
         """Here an entity is another file and its owner that file's uploader."""
         a, b = user("a"), user("b")
