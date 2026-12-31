@@ -592,7 +592,7 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
 | `checks.W029` (`stapel_cdn.storage.W029`) | Warns when a key or value of `STAPEL_CDN` names S3: the library has no S3 storage and writes to `MEDIA_ROOT`. Silent about Django's `STORAGES` and an installed boto3. |
 | `checks.W030` (`stapel_cdn.private.W030`) | Warns when `SIGNED_URL_BASE` is not an absolute http(s) address; it is ignored and signed links are relative. |
-| `checks.W032` (`stapel_cdn.private.W032`) | Warns when a `SIGNED_*_TTL_SECONDS` is not a whole number of seconds above zero; signed links of that kind do not open. |
+| `checks.W032` (`stapel_cdn.private.W032`) | Warns when a `SIGNED_*_TTL_SECONDS` is not a whole number of seconds above zero; signed links of that kind do not open. Recordings inherit an unusable `SIGNED_MEDIA_TTL_SECONDS` unless `SIGNED_AUDIO_TTL_SECONDS` is set: their links do not open either, though the message names only documents, archives and protected images. |
 | `checks.I031` (`stapel_cdn.private.I031`) | Info: `CORS_*` names a site on another origin and `SIGNED_URL_BASE` is not set. Nothing to do where every client resolves the links against the API's address. |
 | `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own or the file an import, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
@@ -1010,7 +1010,7 @@ a caller asks it:
 | `POST /describe/` (`services.describe_refs` with the request's viewer) | owner, service caller (`X-API-KEY`) |
 | upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none (with `"any"` it gets them) |
 | `GET images/<type>/random/` (staff) | owner, service — staff only with `owner_and_staff` |
-| admin: every link to a stored file (`original`, the variants of a video) | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)", and the file can still be replaced by those with the change permission |
+| the library's own admin classes: every link to a stored file (`original`, the variants of a video); for a subclass see **An admin class of the host** | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)", and the file can still be replaced by those with the change permission |
 | `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; with `"any"` every call gets the URLs of a private object, also one that names neither, and no WARNING is logged |
 | `images/<type>/<hash>/original/` | streams bytes (no URL) to the owner or a service |
 
@@ -1021,6 +1021,27 @@ and size), and neither gets anything of the other's. `PRIVATE_URL_AUDIENCE`: `"o
 because a support desk reading customers' documents is a decision, not a
 side-effect of `is_staff`), or `"any"` (the behaviour up to 0.30.0: whoever the
 endpoint guard admits; `checks.W017`). An unknown value is `"owner"`.
+
+**An admin class of the host.** The rule holds for the admin classes of this library. A subclass
+keeps it for file fields named in the attributes `readonly_fields`, `fieldsets` and `fields`. It
+does not cover what a subclass adds in these places, where Django links the file for every staff
+member who may open the page:
+
+- an override of `get_readonly_fields` or `get_fieldsets` that names a file field;
+- a file field in `list_display`;
+- a file widget of its own, set in `formfield_for_dbfield` or in the form's `Meta.widgets`.
+
+Keep file fields out of these, or use the library's rule there:
+
+- `stapel_cdn.admin.original_link_html` (the function itself, not its name) in `list_display`, or in
+  `readonly_fields` and the fieldsets, shows the link of the original or "private (link withheld)";
+- `stapel_cdn.admin.StoredFileWidget` is the base class for a file widget;
+- `stapel_cdn.access.may_receive_urls(obj, viewer_from_request(request))` answers for any other
+  field, such as a variant (both functions are in `stapel_cdn.access`): name the field only when it
+  is true.
+
+A widget for `FileField` in `formfield_overrides` is not used on these pages: the library sets
+`StoredFileWidget`.
 
 A watermarked image's marked renditions are public by design (they live on the
 public route at paths derived from the ref), so they stay in every snapshot;
@@ -1066,22 +1087,26 @@ With `SIGNED_MEDIA_ACCEL_PREFIX = "/_cdn_files/"`:
 location /_cdn_files/ {
     internal;
     alias /media/;          # MEDIA_ROOT as nginx sees it
-    # nginx does not pass these on from the application:
-    add_header X-Content-Type-Options nosniff always;
-    add_header X-Robots-Tag noindex always;
-    # An .svg or .html opened in place runs no scripts:
-    add_header Content-Security-Policy sandbox always;
+    # nginx does not pass these on from the application. No "always":
+    # with it a 416 carries each of them twice.
+    add_header X-Content-Type-Options nosniff;
+    add_header X-Robots-Tag noindex;
+    # An .svg or .html opened in place runs no scripts; allow-same-origin
+    # lets a browser load a video or a recording that is opened directly:
+    add_header Content-Security-Policy "sandbox allow-same-origin";
 }
 ```
 
 The deny above stays: `internal` closes this location to clients, not `/media/`. nginx keeps
 `Content-Type`, `Content-Disposition` and `Cache-Control` of the application's answer and drops
 the others, `X-Content-Type-Options: nosniff` among them: set in this location what you need, CORS
-headers included. Leave `Content-Disposition` to the application (no `add_header` and no
-`proxy_hide_header` for it): everything in the private `file/` tree, `.svg` and `.html` included, is
-a download by that header, and what lies elsewhere opens in place. A range outside the file is
-`416` with `Content-Range` here too, but with the body of nginx's own error page. The
-process answers with an empty body, so do not set it where a client reaches it without nginx.
+headers included, and without `always`: each then comes once on `200`, `206` and `416`. Leave
+`Content-Disposition` to the application (no `add_header` and no `proxy_hide_header` for it):
+everything in the private `file/` tree, `.svg` and `.html` included, is a download by that header.
+Images, videos and recordings open in place, by a tag, in a frame or directly; a video or a
+recording opened directly may wait for a click on play. A range outside the file is `416` with
+`Content-Range` here too, but with the body of nginx's own error page. The process answers with an
+empty body, so do not set it where a client reaches it without nginx.
 
 **What remains with the consumer.** A signed link expires. A service that
 stores a `cdn.describe` snapshot (chat attachments) and serves it later must

@@ -47,10 +47,16 @@ the state only: no SQL runs and no file moves.
   has to outlive a pause. Whoever holds the link can open it for that hour, also after the
   message was deleted. A host that has set `SIGNED_MEDIA_TTL_SECONDS`, to whatever value,
   keeps it for recordings.
-- The admin links the stored files of a private or protected object (the original and the
+- The library's admin classes link the stored files of a private or protected object (the original and the
   variants of a video) for those `PRIVATE_URL_AUDIENCE` admits; for other staff each of these
   fields says "private (link withheld)". The page saves as before, and whoever has the change
   permission can replace the file. Public files are linked for everyone who opens the page.
+- A host with an admin class of its own, derived from one of these: the rule does not cover a
+  file field named by an override of `get_readonly_fields` or `get_fieldsets`, a file field in
+  `list_display`, or a file widget of its own. Keep file fields out of these, or use
+  `original_link_html`, `StoredFileWidget` or `access.may_receive_urls` there (MODULE.md, *An
+  admin class of the host*). A widget for `FileField` in `formfield_overrides` is not used on
+  these pages now.
 - An empty `SIGNED_*_TTL_SECONDS` counts as unset. The check `private.W032` names one that is
   not a whole number of seconds above zero.
 - Byte sizes are declared `format: int64` in every schema: `original_size` of `Image`,
