@@ -162,12 +162,14 @@ class TestAUserRowDeletedDirectly:
     def test_the_file_stays_without_their_name(self, prefix, commit, media_root):  # noqa: F811
         jane = user("jane")
         row = store(prefix, owner=jane, name="jane-doe.png")
-        hold(ref=f"{prefix}/{HASH}")
+        commit(hold, ref=f"{prefix}/{HASH}")
         commit(jane.delete)
         row.refresh_from_db()
-        assert is_nameless(row) and named(media_root) == [f"media-{row.pk}.png"]
+        # Where there is no ffmpeg a claimed video has its public copy as well.
+        rows = type(row).objects.values_list("pk", flat=True)
+        assert is_nameless(row) and sorted(named(media_root)) == sorted(f"media-{pk}.png" for pk in rows)
         assert row.original.read() == b"bytes"
-        assert "jane" not in json.dumps(type(row).objects.values().get(), default=str)
+        assert "jane" not in json.dumps(list(type(row).objects.values()), default=str)
 
     def test_a_deletion_that_is_rolled_back_changes_nothing(self, commit, media_root):  # noqa: F811
         jane = user("jane")

@@ -49,12 +49,12 @@ class TestWhatIsLeft:
         } if prefix == "avatar" else {}
         row = store(prefix, owner=jane, name=name, **private)
         ref = f"{prefix}/{HASH}"
-        hold(ref=ref)
+        commit(hold, ref=ref)
         commit(ask, jane)
-        (found,) = type(row).objects.values()
+        (found,) = type(row).objects.values()  # a video's public copy, where there is no ffmpeg
         told = json.dumps(found, default=str).lower()
         assert "jane" not in told and str(jane.pk) not in told
-        assert found["original_filename"] == f"media-{row.pk}{os.path.splitext(name)[1]}"
+        assert found["original_filename"] == f"media-{found['id']}{os.path.splitext(name)[1]}"
         (file,) = files_under(media_root)
         assert os.path.basename(file) == found["original_filename"]
         # And the holder goes on showing it.
