@@ -26,8 +26,8 @@ process. ``cdn_collect_released`` in a process that passes completes the first.
 version starts. The operator states that the public, the protected and the private
 tree are all mounted in this process. A tree that holds files no row records is then
 marked too, once every other tree is ``verified`` or ``empty``. Refused where none of
-the sampled files of a tree is here. A tree without files stays ``empty``. Never as a
-health check: a container may have files of its own in a directory of that name.
+the sampled files of a tree is here. A tree without files stays ``empty``, except one
+that a stored video would move to: it is marked. Never as a health check: a container may have files of its own in a directory of that name.
 
 ``--adopt`` records the storage seen here as the served one. Two uses: files were
 moved without their markers (``.stapel-cdn-storage`` in each tree), and
@@ -76,7 +76,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--all-trees-mounted", action="store_true",
             help="The public, the protected and the private tree are all mounted in this "
-                 "process: also mark a tree that holds files no row records. Not for a health check.",
+                 "process: also mark a tree that holds files no row records, and one that a stored "
+                 "video would move to. Not for a health check.",
         )
         parser.add_argument(
             "--adopt", action="store_true",

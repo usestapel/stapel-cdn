@@ -43,6 +43,7 @@ import functools
 import logging
 import os
 
+from django.utils import timezone
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -84,6 +85,8 @@ from stapel_cdn.errors import (
     ERR_400_IMAGE_TOO_MANY_PIXELS,
     ERR_503_IMAGE_DECODER_UNAVAILABLE,
     ERR_503_IMAGE_SANITIZER_BUSY,
+    ERR_503_VIDEO_NOT_PROCESSED,
+    ERR_503_VIDEO_TOOL_UNAVAILABLE,
 )
 from stapel_cdn.ownership import dedup_scope_q, quota_exceeded, still_there
 from stapel_cdn.stripping import bind_upload, needs_strip
@@ -115,6 +118,9 @@ from .geostrip import (
     sanitize_upload,
 )
 from .ownership import create_media
+from .video_clean import VideoToolBusy, VideoToolMissing, VideoUnreadable, clean_upload
+from .storage_identity import mark_video_trees
+from .video_place import forget_failed_upload
 from .models import (
     Audio,
     File,
@@ -511,12 +517,9 @@ class VideoUploadView(SerializerSeamMixin, APIView):
 **What happens on upload:**
 1. File hash (SHA-256) is calculated for deduplication
 2. If file already exists, returns existing video data (200 OK)
-3. If new file, creates video record
-4. Variant generation via FFmpeg (TODO: not yet implemented)
-
-**Planned variants:**
-- 16p, 32p - animated thumbnails
-- 240p, 480p, 720p, 1080p, 2160p - video resolutions
+3. The first picture and sound track are written to a new container without metadata.
+   A file that cannot be read as a video answers 400; 503 may be sent again later
+4. The video is private, with links that expire, until a holder claims it
 
 **Request format:** `multipart/form-data` with `file` field
 
@@ -543,13 +546,13 @@ Enforced before the body is hashed; over it the answer is 413.
             401: StapelErrorSerializer,
             413: StapelErrorSerializer,
             500: StapelErrorSerializer,
+            503: StapelErrorSerializer,
         },
-        examples=upload_examples("video", "Video", "Video uploaded successfully (variant generation not yet implemented)"),
+        examples=upload_examples("video", "Video", "Video uploaded successfully"),
     )
     def post(self, request):  # noqa: R007
         """
         Upload a video file.
-        Variants will be automatically generated via Django signals (TODO: implement ffmpeg processing).
         """
         serializer = self.get_request_serializer_class()(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -585,22 +588,39 @@ Enforced before the body is hashed; over it the answer is 413.
         if over:
             return StapelErrorResponse(403, ERR_403_QUOTA_EXCEEDED, over)
 
-        # Create Video record
-        # Variants will be automatically generated via post_save signal (TODO: implement)
+        # The file is stored without its metadata (video_clean) and, until a holder
+        # claims it, where VIDEO_BEFORE_CLAIM says (video_place).
         try:
-            video = create_media(
-                Video,
-                file_hash=file_hash,
-                original_filename=bounds.fit_filename(
-                    Video, "original_filename", uploaded_file.name
-                ),
-                file_extension=bounds.fit(Video, "file_extension", file_extension),
-                original=uploaded_file,
-                original_size=uploaded_file.size,
-                uploaded_by=request.user,
-            )
+            with clean_upload(uploaded_file, file_extension) as clean:
+                stored = uploaded_file if clean is None else clean
+                video = create_media(
+                    Video,
+                    file_hash=file_hash,
+                    original_filename=bounds.fit_filename(
+                        Video, "original_filename", uploaded_file.name
+                    ),
+                    file_extension=bounds.fit(Video, "file_extension", file_extension),
+                    original=stored,
+                    original_size=stored.size,
+                    location_stripped_at=None if clean is None else timezone.now(),
+                    uploaded_by=request.user,
+                )
+        except VideoUnreadable as exc:
+            logger.warning("video upload refused: %s", exc)
+            return StapelErrorResponse(400, ERR_400_INVALID_FORMAT)
+        except VideoToolMissing:
+            logger.error("video upload refused: VIDEO_REQUIRE_CLEAN is on and there is no ffmpeg")
+            return StapelErrorResponse(503, ERR_503_VIDEO_TOOL_UNAVAILABLE)
+        except VideoToolBusy as exc:
+            logger.error("video upload refused: %s", exc)
+            response = StapelErrorResponse(503, ERR_503_VIDEO_NOT_PROCESSED)
+            response["Retry-After"] = "5"
+            return response
         except Exception:
+            logger.exception("a video could not be stored")
+            forget_failed_upload(file_hash)
             return error_500_internal()
+        mark_video_trees()
 
         return StapelResponse(
             response_serializer_class(
@@ -1399,11 +1419,13 @@ class RefSyncView(SerializerSeamMixin, APIView):
             old_hashes=list(data.old_hashes or []),
             new_hashes=list(data.new_hashes or []),
             owner_id=data.owner_id,
+            private=data.private,
         )
         dto = RefSyncResponse(
             added=result["added"],
             removed=result["removed"],
             errors=result["errors"],
+            withheld=result.get("withheld"),
         )
         return StapelResponse(
             self.get_response_serializer_class()(dto), status=status.HTTP_200_OK
@@ -1665,7 +1687,8 @@ snapshot may inline a preview, so batch size is response size.
 **Private and protected objects.** URLs to their bytes are returned only to
 the caller holding the ref (its uploader) or a service caller
 (`STAPEL_CDN["PRIVATE_URL_AUDIENCE"]`). Anyone else gets the snapshot's
-metadata with `meta_reason: "not_authorized"` and no URL — the batch is not
+metadata with `meta_reason: "not_authorized"` and no URL, and of a private video
+no `preview_b64` — the batch is not
 refused, so public items in it still describe. A front end draws someone
 else's private media through the service that decides who may see it.
 

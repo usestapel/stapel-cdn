@@ -308,7 +308,7 @@ POST /cdn/api/v1/describe/
 | Over the ceiling | `400 error.400.too_many_refs`, `params: {count, max}` — page the batch. |
 | Over the rate | `429 error.429.too_many_requests`, `params: {retry_after}`, plus a `Retry-After` header carrying the same number. Core's exception handler dresses it, the way it dresses every DRF refusal — the view does not convert it itself. |
 | Guard | `STAPEL_CDN["DESCRIBE_PERMISSIONS"]`, read at request time; default `stapel_cdn.permissions.IsAuthenticatedOrService` — the seam `FileExistsView` uses. Pinning `permission_classes` on a subclass still wins. |
-| Private / protected objects | URLs to their bytes go only to the caller holding the ref or a service caller (`stapel_cdn.access`, `PRIVATE_URL_AUDIENCE`). Anyone else gets the item with its metadata, `variants: []` (a watermarked image keeps its public marked renditions), `meta_reason: "not_authorized"` and `meta_status` never `ok`. The batch is never refused for it. |
+| Private / protected objects | URLs to their bytes go only to the caller holding the ref or a service caller (`stapel_cdn.access`, `PRIVATE_URL_AUDIENCE`). Anyone else gets the item with its metadata, `variants: []` (a watermarked image keeps its public marked renditions), `meta_reason: "not_authorized"` and `meta_status` never `ok`; of a private video `preview_b64` is `null` too. The batch is never refused for it. |
 | Throttle | `STAPEL_CDN["DESCRIBE_THROTTLE"]` (60/min) and `DESCRIBE_ANON_THROTTLE` (10/min). Checked **before** the guard, so the anonymous rate brakes under every `DESCRIBE_PERMISSIONS`, not only an opened one. Batch size is response size, so the rate bounds bytes, not just queries. |
 
 **What it discloses, and why the guard can be that wide.** Describe answers
@@ -495,10 +495,10 @@ class MyImageUpload(ImageUploadView):
 | Name | Direction | Contract |
 |---|---|---|
 | `cdn.media_exists` | provides (function) | `call("cdn.media_exists", {"ref": "<type>/<hash>"})` → `{"exists": bool}`. Ref prefixes: any configured `STAPEL_CDN["ASSET_TYPES"]` value (default `avatar`), `video`, `file`, `audio`. |
-| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. Optional: `viewer_id` (the account the answer is for), `allow_private_urls: true` (the caller has checked its own readers), `owner_id` (whose upload is meant when several people uploaded the bytes; grants nothing), `consumer` (a name for the log). Without `allow_private_urls` or a `viewer_id` that has access, a private object comes without URLs, with `meta_reason: "not_authorized"` (with them where `PRIVATE_URL_AUDIENCE` is `"any"`). `clean: true` needs `allow_private_urls`. |
-| `cdn.describe_many` | provides (function) | `call("cdn.describe_many", {"refs": [...]})` → `{"items": {ref: snapshot}, "missing": [ref, ...]}`. One query per model for a whole page of attachments; an unknown ref is data, not an error. Max 50 refs per call. The options of `cdn.describe` except `clean`, for the whole page. |
+| `cdn.describe` | provides (function) | `call("cdn.describe", {"ref": "<type>/<hash>"})` → the render-metadata snapshot (table above). `LookupError` (surfaced as `FunctionCallError`) for an unknown ref — a missing asset is the caller's placeholder case, not an empty snapshot. Optional: `viewer_id` (the account the answer is for), `allow_private_urls: true` (the caller has checked its own readers), `owner_id` (whose upload is meant when several people uploaded the bytes: the answer is as if nobody else had; when that account has no copy, or none any more, the answer is that of a call without `owner_id`; grants nothing; when `viewer_id` uploaded none of it either, the oldest copy answers, of a video without `allow_private_urls` a public one first, and its signed links carry `media-<id>.<ext>` if an owner is named or several people uploaded the bytes), `consumer` (a name for the log). Without `allow_private_urls` or a `viewer_id` that has access, a private object comes without URLs, with `meta_reason: "not_authorized"` (with them where `PRIVATE_URL_AUDIENCE` is `"any"`). `clean: true` needs `allow_private_urls`. |
+| `cdn.describe_many` | provides (function) | `call("cdn.describe_many", {"refs": [...]})` → `{"items": {ref: snapshot}, "missing": [ref, ...]}`. One query per model for a whole page of attachments; an unknown ref is data, not an error. Max 50 refs per call. The options of `cdn.describe` except `clean`, for the whole page. `owners: {ref: account id}` says `owner_id` for single refs and goes before it; null names nobody. |
 | `cdn.ownership` | provides (function) | `call("cdn.ownership", {"refs": [...], "owner_id": "<principal>"})` → `{"items": [{ref, exists, owner_id, owned, shared, visibility}]}`, one item per distinct ref in the order asked, one query per model, at most `functions.OWNERSHIP_LIMIT` (100) refs. `owned` — the principal holds a row for the ref (identical bytes uploaded by two principals are two rows, each owns the ref; `null` when no `owner_id` is given); `owner_id` — the uploader of the row that answers: the principal's own, else the oldest (`null` for the service-owned pool); `shared` — a public file without an uploader, which anybody may reference; `visibility` — `public` / `private` / `protected` (`null` for an unknown ref). Service-to-service: the write-side check a consumer runs before accepting a ref from a sender (see *Checking a ref before storing it*). |
-| `cdn.refs_sync` | provides (function) | `call("cdn.refs_sync", {"service", "entity_type", "entity_id", "old_hashes", "new_hashes", "owner_id"})` → `{"added", "removed", "errors"}`. Same logic as `RefSyncView` / `services.apply_ref_sync` / the `cdn.ref.sync` event. `owner_id` (optional) is the account in whose name the entity holds the files; see *Whose release deletes a file*. |
+| `cdn.refs_sync` | provides (function) | `call("cdn.refs_sync", {"service", "entity_type", "entity_id", "old_hashes", "new_hashes", "owner_id", "private"})` → `{"added", "removed", "errors"}`, and `withheld` with the refs of videos that are not shown after the call. Same logic as `RefSyncView` / `services.apply_ref_sync` / the `cdn.ref.sync` event. `owner_id` (optional) is the account in whose name the entity holds the files; see *Whose release deletes a file*. `private` (optional, true or false) says for videos what this claim means, before the lists of services. |
 | `gdpr.erasure.requested` | subscribes (action) | Subject-scoped erasure — `account` \| `workspace` \| `file` \| `recording` (see **Erasure** below), confirmed with `gdpr.section.erased` carrying `{owner: "media", subject_type, subject_key, receipt_id, counts}` in the same transaction. Subscribed by `stapel_core.gdpr.register_gdpr_owner` from `apps.ready()` over `erasure.erase`. Schema: `schemas/consumes/gdpr.erasure.requested.json`. Idempotent. |
 | `gdpr.owner.probe` | subscribes (action) | Answered with `gdpr.owner.alive {owner: "media", subject_types}` from the *same* subscriber that erases (same registration). Schema: `schemas/consumes/gdpr.owner.probe.json`. |
 | `gdpr.section.erased` / `gdpr.owner.alive` | emits (action) | The receipt and the probe answer above. Schemas: `schemas/emits/`. |
@@ -588,13 +588,13 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `collection.collect_released()` / `manage.py cdn_collect_released [--dry-run] [--limit N] [--time-budget S] [--json]` | Deletes objects that **their uploader released** more than `RELEASED_TTL_HOURS` ago: row, original, renditions. `owner_released_at` is set only when the last recorded reference goes and was the uploader's own, or the object is an import, which has no uploader, so an object nothing ever claimed, or that an ownerless claim holds or was the last to hold, is never touched, and the task is safe in a deployment older than claims. With `COLLECT_RELEASED` off, or a TTL that is an error, only erasures are worked on. Same deletion as the sweep, re-decided under the group lock, so two runs may overlap. A host that schedules the sweep does not need it (the sweep takes released objects too, after 48 h). |
 | `checks.W023` (`stapel_cdn.tasks.W023`) | Warns when `CELERY_BEAT_SCHEDULE` has entries but neither `collect_released` nor `sweep_unclaimed`. It cannot see whether claims are in use; they are sent by other processes. |
 | `manage.py cdn_audit_orphans [--apply --created-at-is-upload-time] [--limit N] [--time-budget S] [--claims-since DATETIME] [--json] [--delete-rowless --sole-database [--allow-majority]]` | What was released before 0.36, found from the old clock; dry run unless `--apply`. The clock is compared with `created_at`, so it misjudges rows whose `created_at` a host wrote itself; the flag says there are none. `undecided` counts unreferenced media nothing proves was ever claimed; the command never deletes those. Every run also counts, with their size, the files no row accounts for (`leftovers`): hash directories without a row (`rowless`) and unnamed files beside a row (`stray`), older than 24 h. `--delete-rowless` deletes the directories, `--apply` does not; stray files are named and never deleted. It means without a row in *this* database: never where another database uses the volume, a cloned one included (`--sole-database` is always required and states that there is none), nor on a database older than the files (refused when more than half of the directories have no row, without `--allow-majority`). |
-| `storage_identity` / `manage.py cdn_probe_storage [--json] [--all-trees-mounted \| --adopt [--assert-serving-volume]]` | Whether this process sees the storage the files are served from: a marker file (`.stapel-cdn-storage`) against `StorageIdentity`, in each tree that may be a volume of its own: `MEDIA_ROOT` (public), the protected and the private prefix. An object is confirmed only against the trees its files are in (original, renditions, clean copies); a mount below them is not looked at. Every process that records references, erases or collects needs that volume; without it nothing is deleted and no erasure is confirmed (`gdpr.StorageNotVerified`, reason `storage_not_verified`), and `cdn_collect_released` in a process that has it finishes the work. Meanwhile stapel-gdpr shows `media:Timeout` over events (`gdpr.section.erased` has no field for a reason) and `media:StorageNotVerified` in process; the reason is in this command and in the ERROR this service logs per object. Exit status 1 when not verified or not writable, so without options it serves as a health check, safe in every container; prints `deletes_deferred` and `erasures_open`. The marker is written by itself where at least half of a sample of the files is, never inside a transaction. `--all-trees-mounted` states that all three trees are mounted in this process, and also marks a tree that holds files no row records; for the upgrade, never for a health check; refused where none of the sampled files of a tree is here. States: `verified`, `empty` (no row has a file there; blocks nothing), `unpinned` (no marker, most files not here), `unadopted` (a marker this database did not write: another database's), `mismatch`, `unreadable`. `--adopt` is for files moved without the marker and for `unadopted`; `--assert-serving-volume` with it states that this is the serving volume and that missing files are lost; it prints how many of the sampled files are here. |
+| `storage_identity` / `manage.py cdn_probe_storage [--json] [--all-trees-mounted \| --adopt [--assert-serving-volume]]` | Whether this process sees the storage the files are served from: a marker file (`.stapel-cdn-storage`) against `StorageIdentity`, in each tree that may be a volume of its own: `MEDIA_ROOT` (public), the protected and the private prefix. An object is confirmed only against the trees its files are in (original, renditions, clean copies); a mount below them is not looked at. Every process that records references, erases or collects needs that volume; without it nothing is deleted and no erasure is confirmed (`gdpr.StorageNotVerified`, reason `storage_not_verified`), and `cdn_collect_released` in a process that has it finishes the work. Meanwhile stapel-gdpr shows `media:Timeout` over events (`gdpr.section.erased` has no field for a reason) and `media:StorageNotVerified` in process; the reason is in this command and in the ERROR this service logs per object. Exit status 1 when not verified or not writable, so without options it serves as a health check, safe in every container; prints `deletes_deferred` and `erasures_open`. The marker is written by itself where at least half of a sample of the files is, never inside a transaction. `--all-trees-mounted` states that all three trees are mounted in this process, and also marks a tree that holds files no row records and, once a video is stored under `PRIVATE_MEDIA_PREFIX`, an empty tree that a video would move to; for the upgrade, never for a health check; refused where none of the sampled files of a tree is here. States: `verified`, `empty` (no row has a file there; no deletion waits for it, but a video is not moved into it before it is marked, and the exit status is 0 all the same), `unpinned` (no marker, most files not here), `unadopted` (a marker this database did not write: another database's), `mismatch`, `unreadable`. `--adopt` is for files moved without the marker and for `unadopted`; `--assert-serving-volume` with it states that this is the serving volume and that missing files are lost; it prints how many of the sampled files are here. |
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
 | `checks.W029` (`stapel_cdn.storage.W029`) | Warns when a key or value of `STAPEL_CDN` names S3: the library has no S3 storage and writes to `MEDIA_ROOT`. Silent about Django's `STORAGES` and an installed boto3. |
 | `checks.W030` (`stapel_cdn.private.W030`) | Warns when `SIGNED_URL_BASE` is not an absolute http(s) address; it is ignored and signed links are relative. |
 | `checks.W032` (`stapel_cdn.private.W032`) | Warns when a `SIGNED_*_TTL_SECONDS` is not a whole number of seconds above zero; signed links of that kind do not open. Recordings inherit an unusable `SIGNED_MEDIA_TTL_SECONDS` unless `SIGNED_AUDIO_TTL_SECONDS` is set: their links do not open either, though the message names only documents, archives and protected images. |
 | `checks.I031` (`stapel_cdn.private.I031`) | Info: `CORS_*` names a site on another origin and `SIGNED_URL_BASE` is not set. Nothing to do where every client resolves the links against the API's address. |
-| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own or the file an import, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
+| `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own or the file an import, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`; on PostgreSQL it holds bytes without a row as well), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
 
 ### Signals
@@ -638,7 +638,9 @@ signed in), so their erasure here leaves it and does not list it: a holder relea
 when it erases the person, and the file goes after that.
 
 **A user row deleted directly** (admin, `user.delete()`), not by an erasure: the files stay,
-without an uploader and without the name a client gave them. A claim that was proven before
+without an uploader and without the name a client gave them. Of images, files and recordings
+the database keeps one row without an uploader per content: the deletion of a second uploader of
+the same bytes raises `IntegrityError`; an erasure does not. A claim that was proven before
 stays proven, so its release still starts the clock. Of the others nobody can say any more
 whose they were to delete; `cdn_audit_claims --unowned` lists them, and an erasure of the
 subject `file` deletes one. If a service imports the same bytes later, the file is an import
@@ -934,7 +936,7 @@ zero decorators added.
 
 Two trees under `MEDIA_ROOT` hold bytes that must not be world-readable:
 `PRIVATE_MEDIA_PREFIX` (default `private/`: every `File` and `Audio` original —
-documents, archives, voice notes) and `PROTECTED_MEDIA_PREFIX` (default
+documents, archives, voice notes — and the videos no claim shows) and `PROTECTED_MEDIA_PREFIX` (default
 `protected/`: a watermarked image's original and clean copies).
 
 **What the library guarantees.** It never hands out a public URL for an object
@@ -963,7 +965,63 @@ so there is no presigned-URL form to cover; one would pass the same value as
 always signed; private names unless `PRIVATE_MEDIA_URLS = "public"`
 (`checks.W016` warns, and also warns when `PRIVATE_MEDIA_PREFIX` is empty).
 
-**Videos.** An upload is stored under `video/<hash>/`, public. A video whose original lies under
+**Videos.** A new video is stored under `<PRIVATE_MEDIA_PREFIX>video/<hash>/`
+(`VIDEO_BEFORE_CLAIM`), and the claims on it decide where it is (`video_place`). The claim of a
+service in `PRIVATE_CLAIM_SERVICES` keeps it there, `moderation` leaves it where it is, any other
+claim moves it to `video/<hash>/` for as long as it lasts. `private` in `cdn.refs_sync` goes before
+the lists. A person's row is published by that person's own claim (`owner_id`) alone. Any other
+public claim is shown from a copy, a row that cdn makes and marks (`public_copy_since`):
+`video/<hash>/media-<id>.<ext>`, on local storage a hard link (a file of its own where the
+default storage is on another volume or gives other permissions). The copy is public while a public
+claim is on it, whatever happens to the uploads, and is deleted with its last claim; `withheld`
+names a ref that is not shown after this call, and `retry_unprocessed` tries again for seven days,
+after that only the next claim does; until then the video stays where it is, in both directions.
+When the video has had a private claim, one INFO line names the claim the copy was made for.
+Any other row without an uploader (a host stored the file itself, or its user row was deleted) is
+not moved, renamed or deleted by claims: its address stays. A public one serves the public claims
+on it, as it is stored; beside a private one a copy is made. `cdn.ownership` never calls a video
+`shared` because of a copy.
+When another original is saved (`save()`, the admin) into the row of a video that 0.38.0 stored
+for an uploader, it is cleaned like a new one before it is public; a copy made earlier shows the
+old video until its last claim is released. In the row of a video stored before 0.38.0, or of a
+public one without an uploader, the new file is public at once and as it is.
+`QuerySet.update()` is not seen.
+Where ffmpeg is there, a file stored with its metadata is cleaned before it is shown, in the call
+that makes the claim; the uploader's own file is not touched by the claim of another. While that
+does not work the ref is in `withheld`, also inside a transaction of the caller, whose commit it
+waits for. The erasure of an account does not wait for it, and its receipt lists the copy under
+`not_deleted` when nobody else uploaded the video. `cdn_audit_claims` counts copies among the
+`unowned_files`.
+Known limit: whoever knows a ref can have a cleaned, nameless copy made through a library that does
+not prove the uploader. `VIDEO_PUBLISH_UNPROVEN = "withhold"`, or libraries that name the uploader
+in `owner_id`, close it: with that value a video that has had a private claim gets no copy, and the
+claim gets its ref back in `withheld`. It also hides a video that is shown: after a forward into
+a chat, the next claim the listing sends (a save, for example) takes the copy off the public tree.
+The move runs after the commit of the claim, `retry_unprocessed` finishes
+one that was stopped, and a link signed before it works until it expires. So inside a transaction
+of the caller `withheld` does not name a claimed video that is still to be moved.
+A move is made only where the markers (`storage_identity`) of both storages are seen, and the old
+file goes only after the new one is read back; what is held is in the log (`the move of video`).
+Videos stored before 0.38.0 stay where they are, whatever claims them.
+The stored file is the first picture and sound track of the upload in a new container
+(`video_clean`): no tags, chapters, other tracks or H.264 SEI; rotation, colour and packets are the
+same. What lies inside the packets of other codecs stays: SEI of H.265, and the EXIF of each
+picture of a Motion JPEG video. The container is the one the extension names: a codec it cannot
+hold, of the picture or of the sound (H.264 in `.webm`, VP8 in `.mp4`; the list is in the
+CHANGELOG, 0.38.0), answers 400. A process killed while it cleans leaves
+`cdn-video-*/` with the upload as it came in `FILE_UPLOAD_TEMP_DIR` (or `TMPDIR`); nothing of cdn
+removes it, so have the host clear that directory. Without ffmpeg it is stored as it came (`metadata_removed: false`,
+`checks.W033`).
+While processes of 0.37.1 run beside this release, let no account erasure run: they delete the
+upload and receipt it without naming the copy. They also answer `cdn.describe` for a private
+upload without links where this release gives those of the copy, do not open the signed links
+with `media-<id>.<ext>`, take a public claim that is shown only by the next `retry_unprocessed`,
+and store a video as it came, in the public tree.
+On 0.37.1 a video that this release stored and that was claimed without `owner_id` has no link,
+also after a new claim there; it is shown again on 0.38.0.
+To go back to 0.37.1 keep migration `0020` applied: 0.37.1 runs on it, and its
+columns say which videos the claims decide about and which rows are copies.
+A video whose original lies under
 `<PRIVATE_MEDIA_PREFIX>video/<hash>/` is private like a document: original, poster (beside the
 original) and variants have signed links. Where a video is, its original's stored name says.
 `storage.VideoStorage` keeps a public video in Django's default storage and a private one in

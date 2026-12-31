@@ -553,5 +553,21 @@
     "remediation": "retry",
     "en": "Cannot verify workspace mandate right now",
     "owner": "stapel_core"
+  },
+  {
+    "code": "error.503.video_not_processed",
+    "status": 503,
+    "params": [],
+    "remediation": "retry",
+    "en": "This video could not be processed right now, please retry shortly",
+    "owner": "stapel_cdn"
+  },
+  {
+    "code": "error.503.video_tool_unavailable",
+    "status": 503,
+    "params": [],
+    "remediation": "contact_support",
+    "en": "This server cannot process videos right now",
+    "owner": "stapel_cdn"
   }
 ]

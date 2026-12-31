@@ -208,11 +208,13 @@ class CDNGDPRProvider(GDPRProvider):
 
         from . import marks
         from .erasure import _destroy, _zero_counts, disown, media_models
+        from .ownership import lock_contents
         from .stripping import StrayNames
 
         subject = marks.account_pseudonym(user_id)
         with transaction.atomic():
             for model in media_models():
+                lock_contents(model, model.objects.filter(uploaded_by_id=user_id).values("file_hash"))
                 for row in model.objects.filter(uploaded_by_id=user_id).order_by("pk"):
                     marks.mark(row, subject)
         counts, strays = _zero_counts(), StrayNames()

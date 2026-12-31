@@ -22,6 +22,10 @@ ERR_400_IMAGE_TOO_MANY_PIXELS = 'error.400.image_too_many_pixels'
 #: Every image-sanitiser slot of this process is busy; the upload is fine and
 #: the caller should retry shortly.
 ERR_503_IMAGE_SANITIZER_BUSY = 'error.503.image_sanitizer_busy'
+#: ffmpeg ran out of time or space; the same upload may pass later.
+ERR_503_VIDEO_NOT_PROCESSED = 'error.503.video_not_processed'
+#: VIDEO_REQUIRE_CLEAN is on and there is no ffmpeg.
+ERR_503_VIDEO_TOOL_UNAVAILABLE = 'error.503.video_tool_unavailable'
 ERR_404_NO_IMAGES = 'error.404.no_images'
 #: A protected-media link that is expired, forged or names nothing, or an
 #: original the caller did not upload. One answer for all, on purpose.
@@ -72,6 +76,8 @@ CDN_ERRORS = {
     ERR_400_IMAGE_TOO_MANY_PIXELS:
         'This image has too many pixels ({width}x{height}; the maximum is {max} pixels)',
     ERR_503_IMAGE_SANITIZER_BUSY: 'Image processing is busy, please retry shortly',
+    ERR_503_VIDEO_NOT_PROCESSED: 'This video could not be processed right now, please retry shortly',
+    ERR_503_VIDEO_TOOL_UNAVAILABLE: 'This server cannot process videos right now',
     ERR_404_NO_IMAGES: 'No processed images found',
     ERR_404_MEDIA_NOT_FOUND: 'Media not found or link expired',
     ERR_400_FILE_HASH_REQUIRED: 'file_hash parameter is required',
@@ -95,6 +101,8 @@ CDN_ERRORS = {
 CDN_REMEDIATION = {
     ERR_503_IMAGE_DECODER_UNAVAILABLE: 'contact_support',
     ERR_503_IMAGE_SANITIZER_BUSY: 'retry',
+    ERR_503_VIDEO_NOT_PROCESSED: 'retry',
+    ERR_503_VIDEO_TOOL_UNAVAILABLE: 'contact_support',
 }
 
 register_service_errors(CDN_ERRORS, remediation=CDN_REMEDIATION)

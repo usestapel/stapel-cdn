@@ -462,36 +462,19 @@ def test_an_upload_and_the_end_of_the_claim_while_a_file_is_renamed(call, ends):
 
 
 def test_a_refused_upload_touches_no_file_of_an_upload_not_yet_committed():
-    """Two uploads of one person at once, and somebody else's under the name of the
-    refused one, stored and not committed."""
+    """Two uploads of one person, and somebody else's under the name of the
+    refused one, stored and not committed: the two wait for it."""
+    from stapel_cdn.tests.test_new_bytes_postgres import Step
+
     one, other = user("a"), user("c")
-    waiting, stored = threading.Event(), threading.Event()
-    refused_waits, go = threading.Event(), threading.Event()
-
-    def not_committed_yet(owner, name, there, until):
-        with transaction.atomic():
-            pk = _upload(owner, name).pk
-            there.set()
-            assert until.wait(60)
-        return pk
-
-    def refused():
-        assert stored.wait(60) and waiting.wait(60)
-        refused_waits.set()
-        pk = _upload(one, "y.pdf").pk
-        go.set()  # it is through; only now the other one commits
-        return pk
-
-    def first():
-        with transaction.atomic():
-            pk = _upload(one, "x.pdf").pk
-            waiting.set()
-            assert refused_waits.wait(60)
-            time.sleep(0.5)  # the second upload waits for this one's commit
-        return pk
-
-    pks = in_threads(lambda: not_committed_yet(other, "y.pdf", stored, go), first, refused)
+    with transaction.atomic():
+        pks = [_upload(other, "y.pdf").pk]
+        steps = [Step(lambda name=name: _upload(one, name).pk).settled() for name in ("x.pdf", "y.pdf")]
+        assert all(step.is_alive() for step in steps)
+    pks += [step.result() for step in steps]
     assert len(set(pks)) == 2 == File.objects.count()
-    for row in File.objects.all():
-        assert row.original.read() == b"bytes"
-    assert sorted(os.listdir(os.path.dirname(row.original.path))) == ["x.pdf", "y.pdf"]
+    rows = list(File.objects.all())
+    assert all(row.original.read() == b"bytes" for row in rows)
+    # Either of the two may be first; both people may have the same name, over one file.
+    named = sorted({os.path.basename(row.original.path) for row in rows})
+    assert sorted(os.listdir(os.path.dirname(rows[0].original.path))) == named

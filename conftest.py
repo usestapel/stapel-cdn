@@ -232,3 +232,16 @@ def pytest_configure(config):
         )
         import django
         django.setup()
+
+
+@pytest.fixture(autouse=True)
+def placeholder_videos_are_stored(request, monkeypatch):
+    """The older tests upload placeholder bytes as videos. The shipped behaviour,
+    ffmpeg writing each upload anew, is for modules with ``REAL_VIDEOS``."""
+    if getattr(request.module, "REAL_VIDEOS", False):
+        return
+    from contextlib import nullcontext
+
+    from stapel_cdn import views
+
+    monkeypatch.setattr(views, "clean_upload", lambda *_args: nullcontext(None))

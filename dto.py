@@ -82,6 +82,7 @@ class RefSyncRequest:
         old_hashes: Previous media references. Example: ["product/hash1", "product/hash2"]
         new_hashes: Current media references. Example: ["product/hash2", "product/hash3"]
         owner_id: Account in whose name the entity holds the files; null or absent when the caller does not say. Example: 42
+        private: Whether the entity keeps its videos private; null or absent leaves it to the service. Example: true
     """
 
     service: str
@@ -90,6 +91,7 @@ class RefSyncRequest:
     old_hashes: List[str]
     new_hashes: List[str]
     owner_id: Optional[str] = None
+    private: Optional[bool] = None
 
 
 @dataclass
@@ -100,11 +102,13 @@ class RefSyncResponse:
         added: Number of refs added. Example: 1
         removed: Number of refs removed. Example: 1
         errors: List of unresolved media references. Example: ["product/nonexistent"]
+        withheld: Videos that stay private although this claim is a public one; absent when there are none. Example: ["video/hash1"]
     """
 
     added: int
     removed: int
     errors: List[str]
+    withheld: Optional[List[str]] = None
 
 
 @dataclass

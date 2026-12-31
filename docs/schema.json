@@ -8,7 +8,7 @@
     "/cdn/api/v1/describe/": {
       "post": {
         "operationId": "describe_media",
-        "description": "Resolve up to 50 media refs to the\nrender-metadata snapshot a UI needs to draw them with no second round trip and\nno layout jump: aspect box, byte size, an inline `preview_b64` placeholder,\n`preview_kind` (known even while `preview_b64` is still null, so the box can be\nreserved in the right shape), and `duration_ms` for time-based media.\n\nThis is the HTTP form of the `cdn.describe_many` comm Function and returns the\nidentical object — the same snapshot the upload endpoints inline as\n`render_meta`.\n\n**Unknown refs are data, not an error.** A ref that was deleted, never stored,\nor is malformed comes back in `missing`; the call still succeeds and the other\nsnapshots still arrive, so one dead attachment does not cost a page its other\nthirty-nine.\n\n**Duplicates collapse** before the 50-ref ceiling is\napplied. Over the ceiling the answer is `error.400.too_many_refs` with `count`\nand `max` in the params — page the batch. The ceiling exists because every\nsnapshot may inline a preview, so batch size is response size.\n\n**Private and protected objects.** URLs to their bytes are returned only to\nthe caller holding the ref (its uploader) or a service caller\n(`STAPEL_CDN[\"PRIVATE_URL_AUDIENCE\"]`). Anyone else gets the snapshot's\nmetadata with `meta_reason: \"not_authorized\"` and no URL — the batch is not\nrefused, so public items in it still describe. A front end draws someone\nelse's private media through the service that decides who may see it.\n\n**Keep the facts, not the URLs.** Geometry, size, duration and the preview do\nnot expire; a URL to a private object is signed and does.\n",
+        "description": "Resolve up to 50 media refs to the\nrender-metadata snapshot a UI needs to draw them with no second round trip and\nno layout jump: aspect box, byte size, an inline `preview_b64` placeholder,\n`preview_kind` (known even while `preview_b64` is still null, so the box can be\nreserved in the right shape), and `duration_ms` for time-based media.\n\nThis is the HTTP form of the `cdn.describe_many` comm Function and returns the\nidentical object — the same snapshot the upload endpoints inline as\n`render_meta`.\n\n**Unknown refs are data, not an error.** A ref that was deleted, never stored,\nor is malformed comes back in `missing`; the call still succeeds and the other\nsnapshots still arrive, so one dead attachment does not cost a page its other\nthirty-nine.\n\n**Duplicates collapse** before the 50-ref ceiling is\napplied. Over the ceiling the answer is `error.400.too_many_refs` with `count`\nand `max` in the params — page the batch. The ceiling exists because every\nsnapshot may inline a preview, so batch size is response size.\n\n**Private and protected objects.** URLs to their bytes are returned only to\nthe caller holding the ref (its uploader) or a service caller\n(`STAPEL_CDN[\"PRIVATE_URL_AUDIENCE\"]`). Anyone else gets the snapshot's\nmetadata with `meta_reason: \"not_authorized\"` and no URL, and of a private video\nno `preview_b64` — the batch is not\nrefused, so public items in it still describe. A front end draws someone\nelse's private media through the service that decides who may see it.\n\n**Keep the facts, not the URLs.** Geometry, size, duration and the preview do\nnot expire; a URL to a private object is signed and does.\n",
         "summary": "Render metadata for a batch of media refs",
         "tags": [
           "Media"
@@ -879,6 +879,9 @@
                       "removed": 1,
                       "errors": [
                         "product/nonexistent"
+                      ],
+                      "withheld": [
+                        "video/hash1"
                       ]
                     }
                   }
@@ -1631,7 +1634,7 @@
     "/cdn/api/v1/upload/video/": {
       "post": {
         "operationId": "upload_video",
-        "description": "Upload a video file for processing.\n\n**Supported formats:** MP4, WebM, MOV, AVI, MKV\n\n**What happens on upload:**\n1. File hash (SHA-256) is calculated for deduplication\n2. If file already exists, returns existing video data (200 OK)\n3. If new file, creates video record\n4. Variant generation via FFmpeg (TODO: not yet implemented)\n\n**Planned variants:**\n- 16p, 32p - animated thumbnails\n- 240p, 480p, 720p, 1080p, 2160p - video resolutions\n\n**Request format:** `multipart/form-data` with `file` field\n\n**Maximum file size:** `STAPEL_CDN[\"MAX_VIDEO_SIZE\"]`, 100MB by default.\nEnforced before the body is hashed; over it the answer is 413.\n\n\n**Permissions:** `IsNotAnonymousUser`",
+        "description": "Upload a video file for processing.\n\n**Supported formats:** MP4, WebM, MOV, AVI, MKV\n\n**What happens on upload:**\n1. File hash (SHA-256) is calculated for deduplication\n2. If file already exists, returns existing video data (200 OK)\n3. The first picture and sound track are written to a new container without metadata.\n   A file that cannot be read as a video answers 400; 503 may be sent again later\n4. The video is private, with links that expire, until a holder claims it\n\n**Request format:** `multipart/form-data` with `file` field\n\n**Maximum file size:** `STAPEL_CDN[\"MAX_VIDEO_SIZE\"]`, 100MB by default.\nEnforced before the body is hashed; over it the answer is 413.\n\n\n**Permissions:** `IsNotAnonymousUser`",
         "summary": "Upload a video",
         "tags": [
           "Videos"
@@ -1670,7 +1673,7 @@
                 "examples": {
                   "VideoUploaded": {
                     "value": {
-                      "message": "Video uploaded successfully (variant generation not yet implemented)",
+                      "message": "Video uploaded successfully",
                       "video": {
                         "id": 7,
                         "file_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
@@ -1800,6 +1803,16 @@
             "description": ""
           },
           "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": ""
+          },
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1952,6 +1965,20 @@
                 "items": {
                   "type": "object"
                 }
+              },
+              "visibility": {
+                "type": "string",
+                "enum": [
+                  "public",
+                  "private"
+                ],
+                "description": "Only on a video whose place its holders decide. `private`: the links are signed and expire."
+              },
+              "urls_expire_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Beside `visibility`: when the links of this snapshot stop working; null for lasting ones and where there are none."
               }
             },
             "required": [
@@ -2144,6 +2171,20 @@
                   "items": {
                     "type": "object"
                   }
+                },
+                "visibility": {
+                  "type": "string",
+                  "enum": [
+                    "public",
+                    "private"
+                  ],
+                  "description": "Only on a video whose place its holders decide. `private`: the links are signed and expire."
+                },
+                "urls_expire_at": {
+                  "type": "string",
+                  "format": "date-time",
+                  "nullable": true,
+                  "description": "Beside `visibility`: when the links of this snapshot stop working; null for lasting ones and where there are none."
                 }
               },
               "required": [
@@ -2357,6 +2398,20 @@
                 "items": {
                   "type": "object"
                 }
+              },
+              "visibility": {
+                "type": "string",
+                "enum": [
+                  "public",
+                  "private"
+                ],
+                "description": "Only on a video whose place its holders decide. `private`: the links are signed and expire."
+              },
+              "urls_expire_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Beside `visibility`: when the links of this snapshot stop working; null for lasting ones and where there are none."
               }
             },
             "required": [
@@ -2708,6 +2763,20 @@
                 "items": {
                   "type": "object"
                 }
+              },
+              "visibility": {
+                "type": "string",
+                "enum": [
+                  "public",
+                  "private"
+                ],
+                "description": "Only on a video whose place its holders decide. `private`: the links are signed and expire."
+              },
+              "urls_expire_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Beside `visibility`: when the links of this snapshot stop working; null for lasting ones and where there are none."
               }
             },
             "required": [
@@ -2867,6 +2936,12 @@
             "nullable": true,
             "description": "Account in whose name the entity holds the files; null or absent when the caller does not say",
             "example": 42
+          },
+          "private": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Whether the entity keeps its videos private; null or absent leaves it to the service",
+            "example": true
           }
         },
         "required": [
@@ -2899,6 +2974,17 @@
             "description": "List of unresolved media references",
             "example": [
               "product/nonexistent"
+            ]
+          },
+          "withheld": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "description": "Videos that stay private although this claim is a public one; absent when there are none",
+            "example": [
+              "video/hash1"
             ]
           }
         },
@@ -3135,6 +3221,20 @@
                 "items": {
                   "type": "object"
                 }
+              },
+              "visibility": {
+                "type": "string",
+                "enum": [
+                  "public",
+                  "private"
+                ],
+                "description": "Only on a video whose place its holders decide. `private`: the links are signed and expire."
+              },
+              "urls_expire_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "Beside `visibility`: when the links of this snapshot stop working; null for lasting ones and where there are none."
               }
             },
             "required": [
@@ -3170,6 +3270,23 @@
             "type": "string",
             "format": "date-time",
             "readOnly": true
+          },
+          "visibility": {
+            "type": "string",
+            "readOnly": true,
+            "description": "`private`: the links are signed and expire. `public`: they do not. Only on a video whose place its holders decide."
+          },
+          "urls_expire_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "readOnly": true,
+            "description": "When the signed links of this answer stop working; null for lasting ones."
+          },
+          "metadata_removed": {
+            "type": "boolean",
+            "readOnly": true,
+            "description": "Whether the stored original was written without its metadata."
           }
         },
         "required": [

@@ -4,8 +4,43 @@ Custom storage backend for CDN files that doesn't add hash suffixes.
 import os
 
 from django.core.exceptions import SuspiciousFileOperation
+from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage, Storage, default_storage
 from django.utils.deconstruct import deconstructible
+
+
+def is_there(storage, name: str) -> bool:
+    """Whether ``storage`` has a file ``name``. ``FileSystemStorage.exists`` answers False
+    for every error (no permission, I/O error, stale mount); here only "no such file" is
+    an absence and the rest raises ``OSError``, for a caller that deletes or renames by it."""
+    try:
+        path = storage.path(name)
+    except NotImplementedError:  # no local files: S3 and its like raise by themselves
+        return storage.exists(name)
+    return path_is_there(path)
+
+
+def path_is_there(path: str) -> bool:
+    """``os.path.lexists`` that raises on every error but "no such file"."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def store_beside(storage, name: str, content=None) -> str:
+    """The path of a temporary file for ``name``, stored by ``storage`` itself, with
+    ``content`` or empty. So its directories are where that storage has them, and they
+    and the file have its permissions; the caller puts it under ``name``. For a storage
+    with local paths; what an interrupted run left is replaced."""
+    from .stripping import TEMP_SUFFIX
+
+    temporary = name + TEMP_SUFFIX
+    path = storage.path(temporary)
+    if os.path.lexists(path):
+        os.unlink(path)
+    return storage.path(storage.save(temporary, ContentFile(b"") if content is None else content))
 
 
 class OverwriteStorage(FileSystemStorage):

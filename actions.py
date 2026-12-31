@@ -87,6 +87,7 @@ def _fold_refs(keeper, duplicate) -> None:
     sends no claims. The row that stays then stands for those bytes too, so no
     release, earlier or later, makes it collectable (``collection.keep``).
     """
+    from . import video_place
     from .claims import merged_flags
     from .collection import STAMPS, hold, keep, looks_never_claimed
 
@@ -97,6 +98,7 @@ def _fold_refs(keeper, duplicate) -> None:
     clocks = [r.unreferenced_since for r in pair]
     keeper.refs = list(dict.fromkeys([*keeper_refs, *theirs]))
     keeper.declared_claims = merged_flags(*pair)
+    video_place.merge(*pair)
     both_by_owner = all(
         r.released_at is not None and r.released_at == r.owner_released_at for r in pair
     )
@@ -110,7 +112,9 @@ def _fold_refs(keeper, duplicate) -> None:
             keeper.released_at = None
         if not both_by_owner:
             keeper.owner_released_at = None
-    keeper.save(update_fields=["refs", "declared_claims", *STAMPS, "updated_at"])
+    place = video_place.FIELDS if video_place.governed(keeper) else ()
+    keeper.save(update_fields=["refs", "declared_claims", *STAMPS, *place, "updated_at"])
+    video_place.settle_later(keeper)
 
 
 def _finish(ending) -> bool:
@@ -138,8 +142,9 @@ def _leave_with_guest(keeper, row, group, from_user_id, into_user_id):
     survivor, whose own erasure is then not confirmed before that.
     """
     from . import marks
+    from .models import Video
 
-    if any(r.uploaded_by_id is None for r in group):
+    if not isinstance(row, Video) and any(r.uploaded_by_id is None for r in group):
         # The guest's row could not become ownerless when the account goes.
         raise MergeTargetNotReady(
             f"user.merged {from_user_id} -> {into_user_id}: the deletion of "
@@ -167,8 +172,10 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
     duplicate row is dropped. The blob is never unlinked — the survivor's row
     still points at the same ``<type>/<hash>/`` path.
     """
-    from .ownership import lock_sibling_group
+    from . import erasure
+    from .ownership import lock_contents, lock_sibling_group
 
+    lock_contents(model, model.objects.filter(uploaded_by_id=from_user_id).values("file_hash"))
     folded, left = 0, []
     dedup_fields = _owner_dedup_fields(model)
     if dedup_fields:
@@ -194,7 +201,7 @@ def _carry_media(model, from_user_id, into_user_id) -> tuple:
                         left.append(_leave_with_guest(keeper, row, group, from_user_id, into_user_id))
                     continue
                 _fold_refs(keeper, row)
-                row.delete()
+                erasure.drop_folded(row)
                 folded += 1
     moved = model.objects.filter(uploaded_by_id=from_user_id).exclude(pk__in=left).update(
         uploaded_by_id=into_user_id

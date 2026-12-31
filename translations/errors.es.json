@@ -15,5 +15,7 @@
   "error.404.no_images": "No se encontraron imágenes procesadas",
   "error.413.file_too_large": "El archivo es demasiado grande",
   "error.503.image_decoder_unavailable": "Este servidor no puede procesar imágenes {extension} en este momento",
-  "error.503.image_sanitizer_busy": "El procesamiento de imágenes está ocupado; vuelva a intentarlo en breve"
+  "error.503.image_sanitizer_busy": "El procesamiento de imágenes está ocupado; vuelva a intentarlo en breve",
+  "error.503.video_not_processed": "Este vídeo no se ha podido procesar ahora; vuelva a intentarlo en breve",
+  "error.503.video_tool_unavailable": "Este servidor no puede procesar vídeos en este momento"
 }

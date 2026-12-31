@@ -139,7 +139,10 @@ def answers(rows, root, owner):
             "original": _get(row.original.url),
             "derived": derived,
             # A signed link is minted anew for every answer.
-            "described": re.sub(r"/media/signed/[^\"/]+/", "/signed/", json.dumps(body["items"])),
+            "described": re.sub(
+                r"/media/signed/[^\"/]+/|(?<=\"urls_expire_at\": \")[^\"]+", "/signed/",
+                json.dumps(body["items"]),
+            ),
         }
     return found
 

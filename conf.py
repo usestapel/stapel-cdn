@@ -506,6 +506,28 @@ DEFAULTS = {
     # deployment that means its private objects to be world-readable
     # (checks.W016). Any other value is "signed".
     "PRIVATE_MEDIA_URLS": "signed",
+    # Where a new video is until a holder claims it: "private" (the uploader has
+    # signed links) or "public", for a host whose own code shows videos without
+    # claiming them. Any other value is "private". Videos stored before 0.38.0
+    # stay where they are.
+    "VIDEO_BEFORE_CLAIM": "private",
+    # Services whose claim (cdn.refs_sync) keeps a video private. The claim of
+    # any other service publishes it for as long as it lasts; "private" in the
+    # claim goes before both lists.
+    "PRIVATE_CLAIM_SERVICES": ("chat",),
+    # Services whose claim leaves a video where it is.
+    "NEUTRAL_CLAIM_SERVICES": ("moderation",),
+    # Seconds one video may take to be written without its metadata. The upload
+    # waits for it.
+    "VIDEO_CLEAN_TIMEOUT": 120,
+    # True: a video that cannot be written without its metadata here (no ffmpeg)
+    # is refused with 503. False: it is stored as it came, and the answer says
+    # "metadata_removed": false (checks.W033).
+    "VIDEO_REQUIRE_CLEAN": False,
+    # A public claim that does not prove its uploader is shown from a copy without a
+    # name ("copy"). "withhold": not of a video that has had a private claim; its
+    # ref comes back in "withheld". Any other value is "withhold" (checks.E029).
+    "VIDEO_PUBLISH_UNPROVEN": "copy",
     # Who an HTTP path of this library hands a URL to a private or protected
     # object's bytes to (stapel_cdn.access): "owner" — the principal holding
     # the ref, or a service caller; "owner_and_staff" — staff as well;

@@ -1,5 +1,143 @@
 # Changelog
 
+## [0.38.0] - 2026-12-31
+
+**New videos are stored without their metadata and are private until a holder claims them.**
+Videos a host has stay where they are, and their links keep working. After the next claim that
+does not name the uploader, `cdn.describe` gives the address of the copy (below) for them.
+
+### Upgrade
+
+1. No account erasure from the start of the rollout until every process runs 0.38.0: 0.37.1
+   does not name the public copy of a video (below) in its receipt.
+2. 0.37.1 on every process: it reads videos in the private tree.
+3. `ffmpeg` and `ffprobe` in the image of the web process and of the worker. The check
+   `media.W033` names a process without them.
+4. Confirm the deny on `/media/private/` with `manage.py cdn_probe_private_media`.
+5. Where another service than `chat` keeps videos private, add it to
+   `PRIVATE_CLAIM_SERVICES`. Where the host's own code shows videos without claiming them,
+   or stores videos without an uploader for everybody to use (they start private too, and
+   stapel-chat then refuses them with 403, also while a listing shows their copy), set
+   `VIDEO_BEFORE_CLAIM = "public"`.
+6. Migrate (`0020_video_place_and_cleaning`: four nullable columns, no rewrite; the unique
+   index over videos without an uploader is replaced by one over the public copies, which reads
+   the table once: 0.1 to 0.5 s for 300,000 rows). Reads and writes of the videos wait until it
+   is done, and it waits itself for every transaction that has touched `cdn_video`, with all that
+   come after it behind it: migrate when no long transaction is open. Then replace the processes.
+   0.37.1 runs on the migrated database, but until it is replaced it stores new videos as before, publicly and with their metadata; a claim it takes on a private video is
+   acted on by the next run of `retry_unprocessed`; its `cdn.describe` has no links of the
+   public copy; and it does not open the signed links with `media-<id>.<ext>` (*Changed*).
+7. Account erasures again, when no process of 0.37.1 is left.
+
+Where ffmpeg is there, an upload is answered with 400 when the container its extension names
+cannot hold its picture or its sound track as they are; 0.37.1 stored it. Measured:
+
+- `.webm`: H.264 (what some browsers record as `video/webm;codecs=h264`) and HEVC;
+- `.mp4`: VP8, ProRes, WMV; H.264 with mu-law or ADPCM sound, Motion JPEG with ADPCM sound;
+- `.mov`: VP9;
+- `.3gp`: HEVC;
+- `.avi`: HEVC, and H.264 that comes from an MPEG-TS file;
+- an IVF file, which is not one of the containers read here.
+
+A client that records H.264 names the file `.mkv` or `.mp4` by the container it is in, or
+records VP8 or VP9 for `.webm`.
+
+To go back: a video that 0.38.0 stored and a post, a listing or a page claimed without
+`owner_id` has no link on 0.37.1 (`cdn.describe` answers `not_authorized`), also after a new
+claim there. It is shown again when 0.38.0 is back. No claim sent by `sync_cdn_refs` of
+stapel-core has an `owner_id`. Videos 0.37.1 stored, and those claimed in their uploader's name,
+are shown. Replace the processes with 0.37.1 and keep `0020` applied: its columns say which
+videos the claims decide about and which rows are copies, and who may have a private video gets
+signed links as before. Do not un-apply it: the copies lose their mark, and a private video with a public
+claim is not shown any more after 0020 is applied again. No account
+erasure from then on until 0.38.0 is back.
+
+A video shown by a post, a listing or a page is served from a copy that cdn keeps under its own
+name (`video/<hash>/media-<id>.<ext>`): the address has no uploader's file name and stays when an
+uploader leaves, and the uploader's own file stays private. On local storage the copy is a hard
+link and takes no space; a library that sends `owner_id` of the uploader publishes the owner's own
+file as before.
+
+### Added
+
+- A video upload is written into a new container: the first picture and the first sound track,
+  packet by packet, with rotation and colour. Tags, chapters and the other tracks do not go
+  with them. `file_hash` is still the hash of the upload; `original_size` is the size of what is
+  stored. A file ffmpeg cannot read as a video answers 400; with the time up,
+  or the disk of the temporary files full while the video is written anew, the answer is 503
+  (`error.503.video_not_processed`) with `Retry-After`; with that disk full while the upload is
+  still received (files over 2.5 MB go there), or the disk of the media full, it is 500, as before. Nothing is stored
+  then, and the upload can be sent again.
+- A new video is stored under `PRIVATE_MEDIA_PREFIX`. The claim of a service in
+  `PRIVATE_CLAIM_SERVICES` keeps it there; the claim of another service shows it for as long
+  as it lasts; `moderation` leaves it where it is. A claim in its uploader's name (`owner_id`)
+  publishes that file to `video/<hash>/`; any other one is shown from the copy.
+- A video is moved only by a process that sees, by their markers, the storage it is in and the
+  one it goes to, and its old file is deleted only after the new one is read back there. Otherwise
+  the video stays where it is, the ref is in `withheld`, one ERROR names the storage and what to do,
+  and `retry_unprocessed` goes on for seven days; after that the video waits for its next claim,
+  also when the storage is seen again by then, and stays as visible as it was. The markers are
+  written with the first video uploaded over HTTP; a host that only stores videos by its own code
+  or imports them runs `manage.py cdn_probe_storage --all-trees-mounted` where all trees are
+  mounted, **after 0.38.0 has stored its first video** (before that the command has nothing to
+  mark and still answers `ok`); `retry_unprocessed` then moves what waited.
+- `private` (true or false) in `cdn.refs_sync`, the `cdn.ref.sync` event and the HTTP
+  endpoint goes before the lists. `withheld` in the answer names videos that are not shown
+  after the call: a file stored with its metadata is cleaned first where ffmpeg is there, and
+  one that could not be copied to its place is tried again by `retry_unprocessed`.
+- `VIDEO_PUBLISH_UNPROVEN`: `"copy"`, or `"withhold"` for no copy of a video that has had a
+  private claim. With it a listing's video is hidden when somebody forwards it into a chat and
+  the listing then sends its claim again. `media.E029` names any other value.
+- `visibility`, `urls_expire_at` and `metadata_removed` in the upload answer of such a video; the
+  first two in its `cdn.describe` snapshot as well.
+- Settings `VIDEO_BEFORE_CLAIM`, `PRIVATE_CLAIM_SERVICES`, `NEUTRAL_CLAIM_SERVICES`,
+  `VIDEO_CLEAN_TIMEOUT`, `VIDEO_REQUIRE_CLEAN`.
+- `owners` in `cdn.describe_many`: `{ref: account id}`, an `owner_id` per ref for a page of
+  several authors. A ref in it goes by it and not by `owner_id`; null names nobody.
+
+### Changed
+
+- Where several people uploaded the same bytes and a call of `cdn.describe`,
+  `cdn.describe_many` or `POST /describe/` names none of them, the oldest copy answers as
+  before, and its signed links carry `media-<id>.<ext>` instead of that person's file name, in
+  the link and as the download name. Addresses of public files are the same. Such a link opens
+  on processes of 0.38.0 only.
+- `cdn.describe` with an `owner_id` who uploaded the bytes answers with that copy also when
+  `viewer_id` names another uploader of them; the viewer's went first. Of a private file that
+  viewer gets no links then, unless the call vouches (`allow_private_urls`).
+- A call that names an owner who has no copy, or none any more, is answered like a call
+  without `owner_id`, as before. Where that is the oldest copy, its signed links carry
+  `media-<id>.<ext>`, also when only one other person uploaded the bytes.
+- Videos without an uploader: the database allows any number over the same bytes, and one public
+  copy. Before, the deletion of a user row (`user.delete()`, the admin) raised `IntegrityError`
+  where such a row was there already; images, files and recordings still do that. A host that
+  stores the same video twice without an uploader gets two rows, no error.
+- A video a host stores without an uploader, and one a deleted user row left, is not moved or
+  renamed by a claim. Where it is public it serves the public claims; where it is private they are
+  shown from a copy beside it.
+- When another original is saved into the row of a video that 0.38.0 stored for an uploader,
+  `metadata_removed` is false until the new file is cleaned, and it is not public before that
+  where ffmpeg is there. A listing that shows a copy goes on showing the old video until its last
+  claim is released. In the row of a video stored before 0.38.0, or of a public one without an
+  uploader, the new file is public at once and as it is, as before: clean it before you save it.
+- Who gets no links of a private video from a describe gets no `preview_b64` of it either.
+- `cdn.describe` that finds no copy of the owner or the viewer answers with the clean public copy
+  when the oldest file has its metadata still.
+- An error of the file system (no permission, an I/O error, a stale mount) is not taken for a
+  missing file when a file is renamed, moved or deleted: the erasure stays open and is
+  tried again, where it was called done.
+- When the last row of a video in one tree is deleted, its poster and variants there are
+  deleted too, also where a row over the same bytes stays in the other tree.
+- `cdn_audit_orphans` looks into the private video tree.
+- A poster has the permissions of `FILE_UPLOAD_PERMISSIONS`, as the video has; it had those of
+  the umask.
+- PostgreSQL: uploads of bytes that have no row yet wait for each other, for every kind of file,
+  as uploads of stored bytes do. Before, an erasure or a failed upload beside such an upload
+  could delete its file, and the second of two uploads by one person left a file no row names.
+  Each such upload uses up one more value of the primary key.
+- PostgreSQL: a merge of accounts and an erasure inside the caller's transaction lock the
+  contents in the order `cdn.refs_sync` does; they could end in a deadlock beside it.
+
 ## [0.37.2] - 2026-12-31
 
 No migration, nothing to do but install.

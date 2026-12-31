@@ -300,9 +300,13 @@ def _aspect(width, height):
     return round(width / height, 6)
 
 
-def _original_variant_entry(obj, width, height):
+def _original_variant_entry(obj, width, height, nameless=False):
+    from .protected import nameless_url
+
     try:
         url = obj.original.url if obj.original else None
+        if url and nameless:
+            url = nameless_url(obj, url)
     except Exception:  # storage without a URL — omit the entry
         url = None
     if url is None:
@@ -415,7 +419,7 @@ def _snapshot(
     }
 
 
-def _image_snapshot(image, clean: bool = False) -> dict:
+def _image_snapshot(image, clean: bool = False, nameless: bool = False) -> dict:
     from .protected import clean_rel_path, original_is_protected, signed_url
     from .services import ImageProcessingService
 
@@ -441,12 +445,9 @@ def _image_snapshot(image, clean: bool = False) -> dict:
     else:
         for entry in variants:
             entry.pop("clean_url", None)
-    original_entry = _original_variant_entry(image, width, height)
-    if original_entry is not None and protected:
-        # Never the protected path itself; a signed URL for internal readers.
-        original_entry = (
-            {**original_entry, "url": signed_url(image.original.name)} if clean else None
-        )
+    original_entry = _original_variant_entry(image, width, height, nameless)
+    if protected and not clean:
+        original_entry = None  # its signed link is for internal readers
     if original_entry is not None:
         variants.append(original_entry)
 
@@ -461,15 +462,17 @@ def _image_snapshot(image, clean: bool = False) -> dict:
     )
 
 
-def _video_snapshot(video) -> dict:
+def _video_snapshot(video, nameless: bool = False) -> dict:
+    from . import video_place
+
     width = video.original_width or None
     height = video.original_height or None
     variants = [
         entry
-        for entry in [_original_variant_entry(video, width, height)]
+        for entry in [_original_variant_entry(video, width, height, nameless)]
         if entry is not None
     ]
-    return _snapshot(
+    snapshot = _snapshot(
         video,
         kind=classify_object(video),
         mime=video_mime(video.file_extension or video.original_filename),
@@ -479,6 +482,11 @@ def _video_snapshot(video) -> dict:
         variants=variants,
         poster_url=video.poster_url,
     )
+    if video_place.governed(video):  # stored before 0.38.0: the snapshot it had
+        expires = video_place.urls_expire_at(video)
+        snapshot["visibility"] = video_place.place_of(video)
+        snapshot["urls_expire_at"] = expires.isoformat() if expires else None
+    return snapshot
 
 
 def _audio_snapshot_mime(audio) -> str:
@@ -491,10 +499,10 @@ def _audio_snapshot_mime(audio) -> str:
     return audio_mime(audio.file_extension or audio.original_filename)
 
 
-def _audio_snapshot(audio) -> dict:
+def _audio_snapshot(audio, nameless: bool = False) -> dict:
     variants = [
         entry
-        for entry in [_original_variant_entry(audio, None, None)]
+        for entry in [_original_variant_entry(audio, None, None, nameless)]
         if entry is not None
     ]
     return _snapshot(
@@ -506,10 +514,10 @@ def _audio_snapshot(audio) -> dict:
     )
 
 
-def _file_snapshot(file_obj) -> dict:
+def _file_snapshot(file_obj, nameless: bool = False) -> dict:
     variants = [
         entry
-        for entry in [_original_variant_entry(file_obj, None, None)]
+        for entry in [_original_variant_entry(file_obj, None, None, nameless)]
         if entry is not None
     ]
     return _snapshot(
@@ -530,7 +538,7 @@ def _file_snapshot(file_obj) -> dict:
 DESCRIBE_MANY_LIMIT = 50
 
 
-def build_render_metadata(obj, clean: bool = False) -> dict:
+def build_render_metadata(obj, clean: bool = False, nameless: bool = False) -> dict:
     """The render-metadata snapshot for one stored object.
 
     Shape (images-and-cdn.md §5, extended by the metadata pipeline)::
@@ -559,17 +567,20 @@ def build_render_metadata(obj, clean: bool = False) -> dict:
     object's are signed and expire, each kind after its own time
     (``SIGNED_MEDIA_TTL_SECONDS``, ``SIGNED_VIDEO_TTL_SECONDS``,
     ``SIGNED_AUDIO_TTL_SECONDS``), so a consumer resolves them on every read, after deciding the reader may see them.
+
+    ``nameless``: a signed link carries ``media-<id>.<ext>`` and not the file name of
+    the uploader (``protected.nameless_url``).
     """
     from .models import Audio, File, Image, Video
 
     if isinstance(obj, Image):
-        return _image_snapshot(obj, clean=clean)
+        return _image_snapshot(obj, clean=clean, nameless=nameless)
     if isinstance(obj, Video):
-        return _video_snapshot(obj)
+        return _video_snapshot(obj, nameless)
     if isinstance(obj, File):
-        return _file_snapshot(obj)
+        return _file_snapshot(obj, nameless)
     if isinstance(obj, Audio):
-        return _audio_snapshot(obj)
+        return _audio_snapshot(obj, nameless)
     raise TypeError(f"build_render_metadata: unsupported object {type(obj)!r}")
 
 

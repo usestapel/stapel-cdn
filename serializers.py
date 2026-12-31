@@ -2,13 +2,14 @@
 Serializers for stapel-cdn service.
 """
 
-from drf_spectacular.extensions import OpenApiSerializerFieldExtension
+from drf_spectacular.extensions import OpenApiSerializerExtension, OpenApiSerializerFieldExtension
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 from stapel_core.django.api.errors import StapelValidationError
 from stapel_core.django.api.serializers import StapelDataclassSerializer
 
+from .access import visibility
 from .dto import (
     AudioUploadResponse,
     DescribeManyResponse,
@@ -23,6 +24,7 @@ from .errors import ERR_400_FILE_TYPE_NOT_ALLOWED
 from .metadata import DESCRIBE_MANY_LIMIT
 from .models import VARIANTS_STATUSES, Audio, File, Image, Video
 from .schema_fields import ByteSizeField
+from .video_place import governed, urls_expire_at
 
 #: ``Image.prefix``: ``<type>/<sha256 hex>``.
 IMAGE_PREFIX_PATTERN = r"^[^/]+/[0-9a-f]{64}$"
@@ -166,6 +168,23 @@ def render_meta_schema() -> dict:
             "variants": {
                 "type": "array",
                 "items": {"type": "object"},
+            },
+            "visibility": {
+                "type": "string",
+                "enum": ["public", "private"],
+                "description": (
+                    "Only on a video whose place its holders decide. `private`: "
+                    "the links are signed and expire."
+                ),
+            },
+            "urls_expire_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": True,
+                "description": (
+                    "Beside `visibility`: when the links of this snapshot stop "
+                    "working; null for lasting ones and where there are none."
+                ),
             },
         },
         "required": ["ref", "mime", "ext", "bytes", "meta_status"],
@@ -398,6 +417,21 @@ class ImageSerializer(serializers.ModelSerializer):
 NULLABLE_URI = {"type": "string", "format": "uri", "nullable": True}
 
 
+#: Only on a video whose place its holders decide (``video_place.governed``).
+VIDEO_PLACE_FIELDS = ("visibility", "urls_expire_at", "metadata_removed")
+
+
+class VideoPlaceFieldsAreOptional(OpenApiSerializerExtension):
+    """Fields an answer may leave out are not ``required`` in the schema."""
+
+    target_class = "stapel_cdn.serializers.VideoSerializer"
+
+    def map_serializer(self, auto_schema, direction):
+        schema = auto_schema._map_serializer(self.target, direction, bypass_extensions=True)
+        schema["required"] = [n for n in schema.get("required", ()) if n not in VIDEO_PLACE_FIELDS]
+        return schema
+
+
 class VideoSerializer(serializers.ModelSerializer):
     """Serializer for Video model."""
 
@@ -414,6 +448,18 @@ class VideoSerializer(serializers.ModelSerializer):
     )
     render_meta = serializers.SerializerMethodField(
         help_text="cdn.describe snapshot for this video (see RenderMeta)."
+    )
+    visibility = serializers.SerializerMethodField(
+        help_text=(
+            "`private`: the links are signed and expire. `public`: they do not. "
+            "Only on a video whose place its holders decide."
+        )
+    )
+    urls_expire_at = serializers.SerializerMethodField(
+        help_text="When the signed links of this answer stop working; null for lasting ones."
+    )
+    metadata_removed = serializers.SerializerMethodField(
+        help_text="Whether the stored original was written without its metadata."
     )
     uploaded_by_username = serializers.CharField(
         source="uploaded_by.username", read_only=True
@@ -447,6 +493,9 @@ class VideoSerializer(serializers.ModelSerializer):
             "uploaded_by_username",
             "created_at",
             "updated_at",
+            "visibility",
+            "urls_expire_at",
+            "metadata_removed",
         ]
         read_only_fields = [
             "file_hash",
@@ -461,6 +510,25 @@ class VideoSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not governed(instance):  # stored before 0.38.0: the answer it had
+            for name in VIDEO_PLACE_FIELDS:
+                data.pop(name, None)
+        return data
+
+    def get_visibility(self, obj) -> str:
+        return visibility(obj)
+
+    @extend_schema_field(
+        {"type": "string", "format": "date-time", "nullable": True, "readOnly": True}
+    )
+    def get_urls_expire_at(self, obj):
+        return urls_expire_at(obj)
+
+    def get_metadata_removed(self, obj) -> bool:
+        return obj.location_stripped_at is not None
 
     @extend_schema_field(OpenApiTypes.URI)
     def get_original_url(self, obj):
@@ -882,6 +950,12 @@ class RefSyncResponseSerializer(StapelDataclassSerializer):
 
     class Meta:
         dataclass = RefSyncResponse
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not data.get("withheld"):
+            data.pop("withheld", None)
+        return data
 
 
 class FileUploadResponseSerializer(StapelDataclassSerializer):

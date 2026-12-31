@@ -726,7 +726,9 @@ class VideoAdmin(PrivateFieldsAdminMixin, ViewerAdminMixin, admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         """Automatically set uploaded_by to current user if not set."""
-        if not obj.uploaded_by_id:
+        from .video_place import is_copy
+
+        if not obj.uploaded_by_id and not is_copy(obj):
             obj.uploaded_by = request.user
         super().save_model(request, obj, form, change)
 

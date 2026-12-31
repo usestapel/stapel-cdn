@@ -44,8 +44,6 @@ import os
 import re
 import shutil
 
-from .stripping import TEMP_SUFFIX
-
 logger = logging.getLogger(__name__)
 
 #: This module's name in ``STAPEL_GDPR["DATA_OWNERS"]`` — the same string as
@@ -133,6 +131,7 @@ def disown(row, subject: str, counts: dict) -> None:
     from . import claims, marks
     from .collection import STAMPS, release
     from .ownership import lock_sibling_group
+    from . import video_place
 
     model = type(row)
     with transaction.atomic():
@@ -163,9 +162,10 @@ def disown(row, subject: str, counts: dict) -> None:
             private = fields_of_owner(model)
             for field, empty in private.items():
                 setattr(row, field, empty)
+            copy = video_place.mark_copy(row)
             forget_name(row)
             row.save(update_fields=[
-                "refs", "declared_claims", "uploaded_by", *NAME_FIELDS, *private, "updated_at",
+                "refs", "declared_claims", "uploaded_by", *NAME_FIELDS, *private, *copy, "updated_at",
             ])
             nameless = row
         else:
@@ -173,9 +173,11 @@ def disown(row, subject: str, counts: dict) -> None:
             if others:
                 # The spread left out retained claims in the account's own name,
                 # and rows an earlier erasure left for their holders.
+                alone = all(marks.is_marked(r) or video_place.is_copy(r) for r in others)
                 for other in others:
-                    claims.hold_for(other, holding)
-                    if marks.is_marked(other):
+                    claims.hold_for(other, holding, group)
+                    # The public copy of a video is all that is left of the upload.
+                    if marks.is_marked(other) or (alone and video_place.is_copy(other)):
                         marks.mark(other, subject)
             else:
                 logger.warning(
@@ -192,6 +194,7 @@ def disown(row, subject: str, counts: dict) -> None:
             row.save(update_fields=fields)
     if nameless is not None:
         make_nameless(nameless)
+        video_place.settle_later(nameless)
 
 
 #: What a name may keep of the one the client sent.
@@ -291,6 +294,7 @@ def _locked_nameless(model, pk):
 def _move_to_nameless(row) -> None:
     from django.utils import timezone
 
+    from .storage import is_there
     from .stripping import names_in_use
 
     storage, old, filename = row.original.storage, row.original.name, nameless_filename(row)
@@ -303,7 +307,7 @@ def _move_to_nameless(row) -> None:
     if row.old_name and row.old_name != old:
         _unlink_old_name(row)  # the original was replaced since
     try:
-        if storage.exists(old):
+        if is_there(storage, old):
             _copy(storage, old, new)
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
         raise _incomplete(row, "could not be renamed") from exc
@@ -315,27 +319,39 @@ def _move_to_nameless(row) -> None:
 def _drop_old_name(row) -> None:
     from django.utils import timezone
 
+    from .models import Video
+    from .ownership import siblings_of
+    from .video_place import remove_rowless_trees
+
     filename = nameless_filename(row)
     _unlink_old_name(row)
+    if isinstance(row, Video):  # it may be the old name of a move to the other tree
+        remove_rowless_trees(row.file_hash, [row, *siblings_of(row)], done=row.pk)
     type(row).objects.filter(pk=row.pk).update(
         original_filename=_shown_name(row), file_extension=os.path.splitext(filename)[1],
         old_name=None, updated_at=timezone.now(), **fields_of_owner(type(row)),
     )
 
 
-def _unlink_old_name(row) -> None:
+def _unlink_old_name(row, *, goes: bool = False) -> None:
     """Delete the file ``row.old_name`` unless it is somebody else's upload too.
-    The caller holds the group's lock."""
+    The caller holds the group's lock. Of a video that stays (``goes`` is False) the
+    file under its name is read back first."""
+    from .models import Video
+    from .storage import is_there
     from .stripping import names_in_use
+    from .video_place import require_whole
 
     storage, old = row.original.storage, row.old_name
     if not old or old.casefold() == (row.original.name or "").casefold():
         return
     try:
-        there = storage.exists(old)
+        there = is_there(storage, old)
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
         raise _incomplete(row, "may still have its old name") from exc
     if there and not names_in_use(storage, [old], besides=[row]):
+        if isinstance(row, Video) and not goes:
+            require_whole(row, storage.size(old))
         _unlink(row, storage, old)
 
 
@@ -351,7 +367,11 @@ def _nameless_after_commit(model, pk) -> None:
 
 def _copy(storage, old: str, new: str) -> None:
     """``old`` under the name ``new`` as well, replacing what an interrupted run
-    left there. Raises unless the whole file is there afterwards."""
+    left there. Raises unless the whole file is there afterwards. The directory and
+    the file have the permissions ``storage`` gives: a file that has others is copied,
+    since all links of one file share them."""
+    from .storage import store_beside
+
     try:
         source, target = storage.path(old), storage.path(new)
     except NotImplementedError:  # no local files: S3 and its like
@@ -365,28 +385,32 @@ def _copy(storage, old: str, new: str) -> None:
         if storage.size(new) != storage.size(old):
             raise OSError("the copy is incomplete") from None
         return
-    temporary = target + TEMP_SUFFIX
-    if os.path.lexists(temporary):
-        os.unlink(temporary)
     if os.path.exists(target) and os.path.samefile(source, target):
         return  # renaming one link over the other would leave both
-    try:
-        os.link(source, temporary)
-    except OSError:
+    temporary = store_beside(storage, new)
+    if os.stat(source).st_mode == os.stat(temporary).st_mode:
+        os.unlink(temporary)
+        try:
+            os.link(source, temporary)
+        except OSError:  # another volume, or one without links
+            temporary = store_beside(storage, new)
+    if not os.path.samefile(source, temporary):
         shutil.copyfile(source, temporary)
     os.replace(temporary, target)
 
 
 def _free_service_slot(group) -> bool:
     """Whether a row of the locked ``group`` can lose its owner: the database
-    allows one ownerless row per content. One that is being deleted is finished
-    here; False when that does not work out now."""
+    allows one ownerless row per content, of videos one public copy. One that is being
+    deleted is finished here; False when that does not work out now."""
     from django.db import transaction
 
     from .gdpr import MediaErasureIncomplete
+    from .models import Video
+    from .video_place import is_copy
 
     for row in group:
-        if row.uploaded_by_id is None:
+        if is_copy(row) if isinstance(row, Video) else row.uploaded_by_id is None:
             if not row.deleting_since or row.refs:
                 return False
             try:
@@ -465,9 +489,9 @@ def erase_entity(entity_type: str, entity_id: str) -> dict | None:
     from django.db.models import Q
     from django.utils import timezone
 
-    from . import claims, marks
+    from . import claims, marks, video_place
     from .collection import STAMPS, release
-    from .ownership import lock_sibling_group
+    from .ownership import lock_contents, lock_sibling_group
     from .stripping import StrayNames
 
     counts, strays = _zero_counts(), StrayNames()
@@ -476,6 +500,9 @@ def erase_entity(entity_type: str, entity_id: str) -> dict | None:
         (type(row), row.file_hash, getattr(row, "type", None))
         for row in rows_of_entity(entity_type, entity_id)
     )
+    if in_callers_transaction():  # it keeps every lock until its end
+        for model in media_models():
+            lock_contents(model, [file_hash for m, file_hash, _type in contents if m is model])
     for content in contents:
         with transaction.atomic():
             group = lock_sibling_group(*content)
@@ -502,6 +529,7 @@ def erase_entity(entity_type: str, entity_id: str) -> dict | None:
                         release(row, by_owner=False)
                         fields += STAMPS
                 row.save(update_fields=fields)
+                video_place.settle_later(row)
                 if not goes and not row.refs:
                     marks.release_marked(row)  # its uploader was erased: goes now
             counts["refs_removed"] += len(gone)
@@ -767,10 +795,12 @@ def finish_deletion(row, strays=None) -> dict:
     """
     import copy
 
+    from .models import Video
     from .ownership import shared_binary_exists, siblings_of
     from .renditions import RenditionRemovalFailed, derived_dirs, remove_derived
     from .storage_identity import only_record_of_files
     from .stripping import names_around, same_file
+    from .video_place import remove_rowless_trees
 
     last = not shared_binary_exists(row)
     # Rows over the same bytes share the directory, not always the file:
@@ -779,7 +809,7 @@ def finish_deletion(row, strays=None) -> dict:
     others = names_around(row, derived_dirs(row) if last else [], strays)
     storage, name = row.original.storage, row.original.name
     own_file = bool(name) and not any(same_file(storage, name, other) for other in others)
-    if last or own_file or only_record_of_files(row, siblings_of(row)):
+    if last or own_file or row.old_name or only_record_of_files(row, siblings_of(row)):
         require_served_storage(row)
     copy.copy(row).delete()  # a copy: the instance loses its pk
     renditions = 0
@@ -787,12 +817,16 @@ def finish_deletion(row, strays=None) -> dict:
         if last:
             # Every derived file goes with the original: thumbnails, preview
             # branches, clean copies, the poster (stapel_cdn.renditions).
-            renditions = remove_derived(row, keep={*others, name} if own_file else others)
-        _unlink_old_name(row)  # a renaming that was not finished
+            keep = {*others, *([name] if own_file else ()), *filter(None, [row.old_name])}
+            renditions = remove_derived(row, keep=keep)
+        _unlink_old_name(row, goes=True)  # a renaming that was not finished
         if own_file:
             _unlink(row, storage, name)
             if last:
                 remove_derived(row, keep=others)  # its directory
+        if not last and isinstance(row, Video):
+            # The rows that stay may all be in the other tree.
+            renditions += remove_rowless_trees(row.file_hash, list(siblings_of(row)), goes=True)
     except RenditionRemovalFailed as exc:
         raise _incomplete(row, "still has derived files on disk") from exc
     return {
@@ -800,6 +834,48 @@ def finish_deletion(row, strays=None) -> dict:
         "renditions_removed": renditions,
         "blobs_unlinked": int(last and own_file),
     }
+
+
+def drop_folded(row) -> None:
+    """Delete a row another one stands for (``actions._carry_media``) and, after the
+    commit, the files of it that no row names."""
+    import copy
+
+    from django.db import transaction
+
+    folded = copy.copy(row)
+    row.delete()
+
+    def run():
+        from .models import Video
+        from .ownership import lock_sibling_group
+        from .storage import is_there
+        from .storage_identity import before_deletion
+        from .stripping import names_in_use
+        from .video_place import remove_rowless_trees, require_proven_whole
+
+        try:
+            with transaction.atomic():
+                rows = lock_sibling_group(
+                    type(folded), folded.file_hash, getattr(folded, "type", None)
+                )
+                before_deletion(folded)
+                require_served_storage(folded)
+                storage = folded.original.storage
+                for name in filter(None, (folded.old_name, folded.original.name)):
+                    if is_there(storage, name) and not names_in_use(storage, [name]):
+                        if isinstance(folded, Video):
+                            require_proven_whole(rows, storage.size(name))
+                        _unlink(folded, storage, name)
+                if isinstance(folded, Video):
+                    remove_rowless_trees(folded.file_hash, rows)
+        except Exception:  # noqa: BLE001 - must not stop the other callbacks
+            logger.exception(
+                "cdn: files of a merged %s are left; cdn_audit_orphans lists them",
+                type(folded).__name__,
+            )
+
+    transaction.on_commit(run)
 
 
 def require_served_storage(row) -> None:
@@ -834,9 +910,11 @@ def _destroy_after_commit(model, pk, recheck, counts) -> None:
 
 def _unlink(row, storage, name: str) -> None:
     """Delete one stored original and look that it is gone."""
+    from .storage import is_there
+
     try:
         storage.delete(name)
-        survived = storage.exists(name)
+        survived = is_there(storage, name)
     except Exception as exc:
         raise _incomplete(row, "still holds its bytes on disk") from exc
     if survived:

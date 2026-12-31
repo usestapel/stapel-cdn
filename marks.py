@@ -365,9 +365,12 @@ def undeleted(subject: str) -> int:
 
 def release_marked(row) -> None:
     """Schedule the deletion of ``row`` if an erased account uploaded it. Call
+    (or it is the public copy of a video, ``video_place.is_copy``)
     in the transaction that removed its last reference: the file goes after
     the commit, so a release that is rolled back loses nothing."""
-    if subjects_of(row):
+    from .video_place import is_copy
+
+    if subjects_of(row) or is_copy(row):
         model, pk = type(row), row.pk
         transaction.on_commit(lambda: delete_if_unreferenced(model, pk))
 
@@ -383,10 +386,11 @@ def delete_if_unreferenced(model, pk) -> bool:
 
     from .erasure import _destroy, _zero_counts
     from .gdpr import StorageNotVerified
+    from .video_place import is_copy
 
     try:
         row = model.objects.filter(pk=pk).first()
-        return row is not None and is_marked(row) and _destroy(row, _zero_counts(), recheck=Q(refs=[]))
+        return row is not None and (is_marked(row) or is_copy(row)) and _destroy(row, _zero_counts(), recheck=Q(refs=[]))
     except StorageNotVerified:
         return False  # reported; collect_released finishes it where the files are
     except Exception:

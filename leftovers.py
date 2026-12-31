@@ -101,8 +101,8 @@ def trees() -> dict:
     found: dict = {}
     for name in types:
         found[name] = found[f"{protected_prefix()}{name}"] = (Image, name)
-    found["video"] = (Video, None)
     for prefix in {"", private_prefix()}:
+        found[f"{prefix}video"] = (Video, None)
         found[f"{prefix}file"] = (File, None)
         found[f"{prefix}audio"] = (Audio, None)
     return found
@@ -205,11 +205,22 @@ def _foreign(known: set) -> int:
 
 
 def _has_row(model, type_, digest: str, tree: str) -> bool:
+    from django.db.models import Q
+
     from .erasure import media_models
+    from .models import Video
+    from .protected import private_prefix
 
     rows = model.objects.filter(file_hash=digest)
     if type_ is not None:
         rows = rows.filter(type=type_)
+    if model is Video and (private := private_prefix()):
+        # Rows over the same bytes may be in the other tree. ``old_name`` is
+        # where a move that has not ended comes from or goes to.
+        here = Q(original__startswith=private) if tree.startswith(private) else (
+            ~Q(original__startswith=private)
+        )
+        rows = rows.filter(here | Q(old_name__startswith=f"{tree}/"))
     return rows.exists() or any(
         m.objects.filter(original__istartswith=f"{tree}/{digest}/").exists() for m in media_models()
     )

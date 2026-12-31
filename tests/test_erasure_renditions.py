@@ -197,7 +197,7 @@ class TestVideoPosterGoesWithTheOriginal:
             original=SimpleUploadedFile("clip.mp4", b"mp4!", content_type="video/mp4"),
         )
         VideoProcessingService._write_poster(video, _png())
-        poster = media_root / renditions.video_dir(video.file_hash) / renditions.POSTER_FILENAME
+        poster = media_root / "private" / "video" / video.file_hash / renditions.POSTER_FILENAME
         assert poster.exists()
         assert {
             os.path.relpath(poster, media_root)
@@ -205,5 +205,4 @@ class TestVideoPosterGoesWithTheOriginal:
 
         erase("file", f"video/{video.file_hash}")
 
-        assert not poster.exists()
-        assert not (media_root / renditions.video_dir(video.file_hash)).exists()
+        assert not poster.exists() and not poster.parent.exists()

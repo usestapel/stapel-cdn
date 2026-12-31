@@ -194,21 +194,68 @@ def adopt_left_behind(row):
     return model.objects.filter(pk=row.pk).first()  # its file may have another name now
 
 
+def lock_all(qs) -> list:
+    """The rows of ``qs``, locked in primary-key order. Postgres answers with those
+    there were when it began to wait for a lock. When another one was committed
+    meanwhile, the locks are given back and taken again: its key may be the lowest."""
+    from django.db import connections, transaction
+
+    qs = qs.order_by("pk")
+    if not connections[qs.db].features.has_select_for_update:
+        return list(qs)
+    while True:
+        with transaction.atomic(using=qs.db):
+            rows = list(qs.select_for_update())
+            if not qs.exclude(pk__in=[row.pk for row in rows]).exists():
+                return rows
+            transaction.set_rollback(True, using=qs.db)  # to the savepoint
+
+
+def lock_contents(model, hashes) -> None:
+    """Take every content of ``hashes`` that has rows, for a transaction that goes on
+    with them one by one: in the order of their rows, as ``cdn.refs_sync`` does."""
+    lock_all(model.objects.filter(file_hash__in=hashes))
+
+
 def lock_sibling_group(model, file_hash: str, type: str | None = None) -> list:
-    """Row-lock every row serving one content-addressed blob (Postgres).
+    """Take one content for this transaction; the rows over it, in primary-key order.
 
     Rows of one ``(model, type, file_hash)`` group share a single path on
     disk and the storage overwrites in place, so "does another row still hold
     these bytes?" is only a stable answer while nobody can add or remove a
     sibling. The sweep's unlink and every upload that writes the group's blob
-    take this lock first, in primary-key order so two takers cannot deadlock.
-    Must run inside ``transaction.atomic()``; a no-op on SQLite, which
-    serialises writers anyway.
+    take this first. Must run inside ``transaction.atomic()``; plain reading on
+    SQLite, which serialises writers anyway.
+
+    Without a row there is nothing to lock. The content is then held by its place
+    for an ownerless row, of a video for its public copy, which the database gives out
+    once (``cdn_*_hash_service_unique``, ``cdn_video_public_copy_unique``): a row is put there and taken away, and until
+    this transaction ends whoever else does that waits. Not while there are rows:
+    who holds those may need the place (``video_place.ensure_copy``).
     """
-    qs = model.objects.filter(file_hash=file_hash)
-    if type is not None:
-        qs = qs.filter(type=type)
-    return list(qs.select_for_update().order_by("pk"))
+    from django.db import IntegrityError, connections, transaction
+    from django.utils import timezone
+
+    which = {"file_hash": file_hash} if type is None else {"file_hash": file_hash, "type": type}
+    qs = model.objects.filter(**which)
+    group = lock_all(qs)
+    if not connections[qs.db].features.has_select_for_update:
+        return group
+    if model._meta.model_name == "video":
+        which["public_copy_since"] = timezone.now()
+    while not group:
+        try:
+            with transaction.atomic(using=qs.db):
+                # Neither sends a signal: no other code is to see this row.
+                place = model.objects.using(qs.db).bulk_create([model(**which, original_size=0)])[0]
+                qs.filter(pk=place.pk)._raw_delete(qs.db)
+                if not qs.exists():
+                    return []
+                transaction.set_rollback(True, using=qs.db)  # somebody was first: their rows, not the place
+        except IntegrityError:
+            pass  # another row has the place meanwhile
+        group = lock_all(qs)
+    return group
 
 
 def create_media(model, **fields):
@@ -226,13 +273,18 @@ def create_media(model, **fields):
 
     from .claims import spread
     from .erasure import finish_deletion
+    from .video_place import is_copy
 
+    owner = getattr(fields.get("uploaded_by"), "pk", None)  # None: the service pool
     try:
         with transaction.atomic():
             group = lock_sibling_group(model, fields["file_hash"], fields.get("type"))
-            owner = getattr(fields.get("uploaded_by"), "pk", None)  # None: the service pool
             for row in group:
-                if row.deleting_since and not row.refs and row.uploaded_by_id == owner:
+                if row.uploaded_by_id != owner or is_copy(row):
+                    continue
+                if row.deleting_since is None:  # as the database says it, before a file is written
+                    raise IntegrityError("the owner has a row over these bytes")
+                if not row.refs:
                     finish_deletion(row)
             created = model.objects.create(**fields)
             spread([*group, created])
@@ -242,6 +294,8 @@ def create_media(model, **fields):
         # unique (hash, type, owner) constraint. Same answer as the dedup
         # path -- hand back the row that exists.
         lookup = {k: fields[k] for k in ("file_hash", "type", "uploaded_by") if k in fields}
+        if owner is None and model._meta.model_name == "video":
+            lookup["public_copy_since"] = None
         existing = model.objects.filter(**lookup).first()
         if existing is None or existing.deleting_since:
             raise

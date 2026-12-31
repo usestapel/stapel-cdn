@@ -16,6 +16,7 @@ reusing its file.
 """
 from __future__ import annotations
 
+import unicodedata
 import logging
 import os
 import time
@@ -94,6 +95,10 @@ def unmark_group(model, file_hash: str, type: str | None = None) -> None:
     ).update(location_stripped_at=None)
 
 
+def _spelled(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def same_file(storage, one: str, other: str) -> bool:
     """Whether two stored names are one file. On a case-insensitive volume
     ``IMG.JPG`` and ``IMG.jpg`` are, so names are not compared as strings
@@ -102,6 +107,8 @@ def same_file(storage, one: str, other: str) -> bool:
     file that could go."""
     if one == other:
         return True
+    if _spelled(one) != _spelled(other):
+        return False  # two links of one file are two files to delete
     try:
         return os.path.samefile(storage.path(one), storage.path(other))
     except FileNotFoundError:

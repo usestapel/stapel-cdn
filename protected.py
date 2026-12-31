@@ -29,6 +29,7 @@ who is handed one.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
@@ -131,7 +132,23 @@ def signed_url(rel_path: str) -> str:
 
     Relative to the host, or on ``SIGNED_URL_BASE`` when that is set. Only a
     protected or private path resolves (:func:`resolve_token`)."""
-    token = signing.dumps({"p": rel_path}, salt=SIGNING_SALT, compress=True)
+    return _signed({"p": rel_path})
+
+
+def nameless_url(row, url: str) -> str:
+    """``url``, the link to the original of ``row``; for a signed one a link that
+    names the row, so that neither the token nor the download has the file name."""
+    from .erasure import nameless_filename
+
+    name = str(row.original.name or "").replace("\\", "/")
+    if stored_url(name, "") == "":
+        return url
+    shown = f"{os.path.dirname(name)}/{nameless_filename(row)}"
+    return _signed({"p": shown, "r": [row._meta.model_name, row.pk]})
+
+
+def _signed(payload: dict) -> str:
+    token = signing.dumps(payload, salt=SIGNING_SALT, compress=True)
     try:
         return signed_url_base() + reverse("cdn-signed-media", args=[token])
     except NoReverseMatch:  # pragma: no cover - app urls not mounted
@@ -163,9 +180,11 @@ def ttl_seconds(rel: str) -> int:
 
 def accel_path(path: str) -> str | None:
     """Where the web server finds the file at ``path`` when it sends the bytes
-    itself (``SIGNED_MEDIA_ACCEL_PREFIX``); None when the application does."""
+    itself (``SIGNED_MEDIA_ACCEL_PREFIX``); None when the application does, as for a
+    file outside MEDIA_ROOT."""
     prefix = str(cdn_settings.SIGNED_MEDIA_ACCEL_PREFIX or "").strip().strip("/")
-    return f"/{prefix}/{quote(_rel_to_media_root(path))}" if prefix else None
+    rel = _rel_to_media_root(path)
+    return f"/{prefix}/{quote(rel)}" if prefix and not rel.startswith("../") else None
 
 
 def served_content_type(path: str) -> str:
@@ -218,27 +237,67 @@ def download_name(path: str) -> str | None:
 def resolve_token(token: str) -> StoredFile | None:
     """The stored file a valid, unexpired token names, or ``None``.
 
-    The path comes only from the signed payload and must stay inside the
-    protected or the private tree under MEDIA_ROOT.
+    The path comes only from the signed payload, or from the row it names, and must
+    stay inside the protected or the private tree under MEDIA_ROOT.
     """
-    from .serving import stored_file
+    from django.core.files.storage import default_storage
 
+    from .serving import stored_file
+    from .storage_identity import has_paths
+
+    shown_as = None
     try:
-        rel = str((signing.loads(token, salt=SIGNING_SALT) or {}).get("p") or "")
+        payload = signing.loads(token, salt=SIGNING_SALT) or {}
+        rel = str(payload.get("p") or "")
         signing.loads(token, salt=SIGNING_SALT, max_age=ttl_seconds(rel))
     except (signing.BadSignature, ValueError, TypeError):
         return None
+    if payload.get("r"):  # nameless_url
+        shown_as = os.path.basename(rel)
+        rel = _name_of_row(os.path.dirname(rel), *payload["r"])
     if is_protected_name(rel):
         tree = protected_prefix()
     elif is_private_name(rel):
         tree = private_prefix()
     else:
         return None
-    root = os.path.realpath(os.path.join(settings.MEDIA_ROOT, tree))
-    path = os.path.realpath(os.path.join(settings.MEDIA_ROOT, rel))
+    if rel.startswith(f"{private_prefix()}video/") and tree == private_prefix():
+        rel, tree = _present_name(rel, tree)
+    location = settings.MEDIA_ROOT
+    if tree == "video/" and has_paths(default_storage):  # published since, see _present_name
+        location = default_storage.path("")
+    root = os.path.realpath(os.path.join(location, tree))
+    path = os.path.realpath(os.path.join(location, rel))
     if not path.startswith(root + os.sep):
         return None
-    return stored_file(rel, path)
+    stored = stored_file(rel, path)
+    return replace(stored, shown_as=shown_as) if stored and shown_as else stored
+
+
+def _name_of_row(directory: str, model: str, pk) -> str:
+    """The stored name of the original of a row, in ``directory``: where it was when
+    the link was signed. A video that has moved since is found by :func:`_present_name`."""
+    from django.apps import apps
+
+    row = apps.get_model("cdn", model).objects.filter(pk=pk, deleting_since__isnull=True).first()
+    return f"{directory}/{os.path.basename(row.original.name)}" if row and row.original else ""
+
+
+def _present_name(rel: str, tree: str) -> tuple[str, str]:
+    """``(name, tree)`` of a private video's file now: a link signed before the
+    video was published names a file that has moved."""
+    from .models import Video
+
+    public = rel.removeprefix(tree)
+    parts = public.split("/")
+    if (
+        len(parts) == 3 and not os.path.exists(os.path.join(settings.MEDIA_ROOT, rel))
+        and Video.objects.filter(
+            original__startswith=f"video/{parts[1]}/", deleting_since__isnull=True
+        ).exists()
+    ):
+        return public, "video/"
+    return rel, tree
 
 
 def protect_original(image) -> bool:
@@ -273,6 +332,7 @@ __all__ = [
     "PRIVATE_URLS_SIGNED",
     "is_private_name",
     "lifetime",
+    "nameless_url",
     "private_prefix",
     "private_urls_mode",
     "stored_url",

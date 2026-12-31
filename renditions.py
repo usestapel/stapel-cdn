@@ -75,6 +75,7 @@ def derived_dirs(row) -> list[str]:
     """
     from .models import Audio, File, Image, Video, _private_prefix
     from .protected import protected_rel_dir
+    from .storage import path_is_there
 
     if isinstance(row, Image):
         return [image_public_dir(row), protected_rel_dir(row)]
@@ -84,7 +85,11 @@ def derived_dirs(row) -> list[str]:
         public = video_dir(row.file_hash)
         private = f"{_private_prefix()}{public}"
         named = [public, poster_dir(row)]
-        if os.path.lexists(absolute(private)):
+        try:
+            there = path_is_there(absolute(private))
+        except OSError:
+            there = True  # nobody can say: remove_derived reports it
+        if there:
             named.append(private)
         return list(dict.fromkeys(named))
     if isinstance(row, File):
@@ -160,11 +165,17 @@ def remove_derived(row, keep=()) -> int:
     rendition left behind after an erasure is the same personal data the
     original was.
     """
+    from .storage import path_is_there
+
     removed = 0
     failures: list[str] = []
     for rel in derived_dirs(row):
         path = absolute(rel)
-        if not os.path.lexists(path):
+        try:
+            if not path_is_there(path):
+                continue
+        except OSError:  # not an absence
+            failures.append(path)
             continue
         if keep:
             removed += _remove_all_but(path, keep, failures)

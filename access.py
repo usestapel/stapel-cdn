@@ -161,7 +161,7 @@ def may_receive_urls(obj, viewer: Viewer) -> bool:
 
     Asked of this row: holding another row over the same bytes is no answer.
     The caller resolves a ref to the viewer's own row first
-    (``services._batch_resolve_media`` with ``prefer``).
+    (``services.resolve_for_describe``).
     """
     if not is_restricted(obj):
         return True
@@ -232,7 +232,7 @@ def owners_by_ref(refs: Iterable[str]) -> dict[str, set]:
 
 
 #: Snapshot keys that carry a URL to the object's bytes.
-_SNAPSHOT_URL_KEYS = ("poster_url",)
+_SNAPSHOT_URL_KEYS = ("poster_url", "urls_expire_at")
 
 
 def withhold(snapshot: dict, obj) -> dict:
@@ -241,8 +241,8 @@ def withhold(snapshot: dict, obj) -> dict:
     For a private object that is every URL it has (its original is its only
     stored file). For a protected image only the original entry and clean
     copies go — the marked renditions are public by design (module doc).
-    The metadata stays, ``meta_reason`` says why the URLs are absent and
-    ``meta_status`` is never ``ok`` without them.
+    The metadata stays, but for the small picture of a private video. ``meta_reason``
+    says why the URLs are absent and ``meta_status`` is never ``ok`` without them.
     """
     out = dict(snapshot)
     if visibility(obj) == VISIBILITY_PROTECTED:
@@ -259,6 +259,8 @@ def withhold(snapshot: dict, obj) -> dict:
         for key in _SNAPSHOT_URL_KEYS:
             if key in out:
                 out[key] = None
+        if obj._meta.model_name == "video":
+            out["preview_b64"] = None
     return refused(out)
 
 
@@ -270,11 +272,11 @@ def refused(snapshot: dict) -> dict:
     return out
 
 
-def snapshot_for(obj, viewer: Viewer) -> dict:
+def snapshot_for(obj, viewer: Viewer, *, nameless: bool = False) -> dict:
     """The render-metadata snapshot of ``obj`` as ``viewer`` may see it."""
     from .metadata import build_render_metadata
 
-    snapshot = build_render_metadata(obj)
+    snapshot = build_render_metadata(obj, nameless=nameless)
     if may_receive_urls(obj, viewer):
         return snapshot
     return withhold(snapshot, obj)

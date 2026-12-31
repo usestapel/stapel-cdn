@@ -95,10 +95,22 @@ def image_upload_path(instance, filename):
 
 
 def video_upload_path(instance, filename):
-    """Generate upload path for videos: video/<hash>/<filename>"""
-    return bounds.fit_stored_name(
-        f"video/{instance.file_hash}/", filename, Video, "original"
-    )
+    """``<private>/video/<hash>/<filename>`` for a new video, ``video/<hash>/`` where
+    ``VIDEO_BEFORE_CLAIM`` says so. A variant, and an original that replaces
+    another, go where the row is (``video_place``)."""
+    from . import video_place
+
+    if instance.pk is None and video_place.governed(instance):
+        folder = video_place.tree_dir(instance.file_hash, video_place.before_claim())
+    elif instance._original_replaced and video_place.is_movable(instance):
+        # Not cleaned: video_place.settle does that before it is public.
+        folder = video_place.tree_dir(instance.file_hash, video_place.PRIVATE)
+    elif getattr(instance.original, "_committed", True):
+        folder = renditions.poster_dir(instance)
+    else:
+        row = Video.objects.filter(pk=instance.pk).first()
+        folder = renditions.poster_dir(row or instance)
+    return bounds.fit_stored_name(f"{folder}/", filename, Video, "original")
 
 
 def file_upload_path(instance, filename):
@@ -679,6 +691,16 @@ for _size in DEFAULT_VARIANT_SIZES:
 del _size
 
 
+class OriginalVideo(models.fields.files.FieldFile):
+    """The original of a video: notes that another one was stored, also by
+    ``row.original.save(...)``, for :meth:`Video.save`."""
+
+    def save(self, name, content, save=True):
+        if not self.instance._state.adding:
+            self.instance._original_replaced = True
+        super().save(name, content, save)
+
+
 class Video(models.Model):
     """Model for storing videos with multiple resolution variants."""
 
@@ -921,6 +943,39 @@ class Video(models.Model):
         help_text="Stored name of a person who is gone, still to be deleted; null = none",
     )
 
+    # When the stored original was made without its metadata (``video_clean``);
+    # null = stored as it came, or stored before 0.38.0.
+    location_stripped_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When the stored original was written without metadata; null = it was not",
+    )
+    # ``{ref key: "public" | "private" | "held"}``: what each claim means for the
+    # place of the files (``video_place``). Null on a row stored before 0.38.0,
+    # or by a process of an earlier release: that one stays where it is.
+    claim_visibility = models.JSONField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="What each claim means for the place of the files; null = they stay where they are",
+    )
+    private_claimed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When a claim first kept this video private; null = none did",
+    )
+    # The row public claims without proof are shown from (``video_place.is_copy``).
+    # Only this library sets it, and only such a row is renamed, moved without an
+    # uploader or deleted with its last claim. Null on every row a host made.
+    public_copy_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="When cdn made this row the public copy of the video; null = it is somebody's file",
+    )
+
     class Meta:
         db_table = "cdn_video"
         verbose_name = "Video"
@@ -938,6 +993,8 @@ class Video(models.Model):
         ]
         # Per-owner uniqueness, for the reason spelled out on Image.Meta:
         # owner-scoped dedup means two principals may hold the same bytes.
+        # Rows without an uploader are not limited, only the copies cdn makes: each
+        # user row that is deleted leaves one (SET_NULL), beside any other.
         constraints = [
             models.UniqueConstraint(
                 fields=["file_hash", "uploaded_by"],
@@ -946,8 +1003,8 @@ class Video(models.Model):
             ),
             models.UniqueConstraint(
                 fields=["file_hash"],
-                name="cdn_video_hash_service_unique",
-                condition=models.Q(uploaded_by__isnull=True),
+                name="cdn_video_public_copy_unique",
+                condition=models.Q(public_copy_since__isnull=False),
             ),
         ]
 
@@ -994,6 +1051,10 @@ class Video(models.Model):
         """Override save to automatically extract metadata from uploaded file."""
         import os
 
+        if not self.pk and self.original and not self.original._committed:
+            if self.claim_visibility is None:
+                self.claim_visibility = {}  # the claims decide about it (video_place)
+
         # Only process if this is a new object and we have an original file
         if not self.pk and self.original:
             # Calculate file hash
@@ -1018,9 +1079,45 @@ class Video(models.Model):
             if not self.original_size:
                 self.original_size = self.original.size
 
-            # TODO: Extract video dimensions and duration with ffmpeg
-
+        replaced = self._note_replaced_original(kwargs.get("update_fields"))
+        if replaced and kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = {*kwargs["update_fields"], "location_stripped_at"}
         super().save(*args, **kwargs)
+        self._original_replaced = False
+        if replaced:
+            from .video_place import settle_later
+
+            settle_later(self)  # cleaned, and back where the claims want it
+            transaction.on_commit(self._follow_the_file)
+
+    def _follow_the_file(self) -> None:
+        """Know where the file is by now: another ``save()`` of this instance must not
+        write the name it had before the move."""
+        if type(self).objects.filter(pk=self.pk).exists():
+            self.refresh_from_db(fields=["original", "old_name", "original_size", "location_stripped_at"])
+
+    #: Set from the moment another original is stored until the row is saved.
+    _original_replaced = False
+
+    def _note_replaced_original(self, update_fields) -> bool:
+        """Whether this save gives a stored row another original. The mark of the file
+        that goes, ``location_stripped_at``, does not hold for it."""
+        if self._state.adding or not self.original:
+            return False
+        if update_fields is not None and "original" not in update_fields:
+            return False
+        if self.original._committed and not self._original_replaced:
+            if self.location_stripped_at is None:
+                return False
+            stored = type(self).objects.filter(pk=self.pk).values_list("original", flat=True).first()
+            if stored in (None, self.original.name):
+                return False
+        self._original_replaced, self.location_stripped_at = True, None
+        return True
+
+
+# Not a field class of its own: migrations need not know.
+Video._meta.get_field("original").attr_class = OriginalVideo
 
 
 class File(models.Model):

@@ -14,6 +14,7 @@ from typing import List
 
 from .decoders import guarded_pyvips as pyvips  # every libvips call passes the after-fork guard
 
+from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
 from stapel_core.signals import media_processed
@@ -24,6 +25,7 @@ from .metadata import build_render_metadata as build_render_metadata  # re-expor
 from . import forksafety, renditions
 from .metadata import encode_preview, preview_budget
 from .protected import clean_rel_path
+from .storage import cdn_storage
 from .storage_identity import before_deriving, clean_dir
 
 logger = logging.getLogger(__name__)
@@ -626,6 +628,7 @@ class VideoProcessingService:
         file and again for the inline preview.
         """
         from .metadata import REASON_DECODER_MISSING, encode_preview
+        from .ownership import lock_sibling_group
 
         # Asked at call time, so "this deployment has no decoder" is evaluated
         # the same way ``decoders``/``encode_preview`` evaluate it; raises
@@ -656,16 +659,19 @@ class VideoProcessingService:
 
             return REASON_ENCODE_FAILED
 
-        before_deriving(renditions.poster_dir(video_model))
-        output_dir = renditions.absolute(renditions.poster_dir(video_model))
-        os.makedirs(output_dir, exist_ok=True)
         poster = ImageProcessingService._resize(
             frame, int(cdn_settings.POSTER_MAX_WIDTH), axis="w"
-        )
-        poster.webpsave(
-            os.path.join(output_dir, renditions.POSTER_FILENAME),
-            Q=ImageProcessingService.WEBP_QUALITY,
-        )
+        ).webpsave_buffer(Q=ImageProcessingService.WEBP_QUALITY)
+        with transaction.atomic():
+            # A claim may have moved the video since this pass read it.
+            rows = lock_sibling_group(type(video_model), video_model.file_hash)
+            row = next((r for r in rows if r.pk == video_model.pk), video_model)
+            before_deriving(renditions.poster_dir(row))
+            # By the storage: it gives the directory and the file their permissions.
+            cdn_storage.save(
+                f"{renditions.poster_dir(row)}/{renditions.POSTER_FILENAME}", ContentFile(poster)
+            )
+            type(video_model).objects.filter(pk=video_model.pk).update(has_poster=True)
         video_model.has_poster = True
 
         micro_tier = min(int(size) for size in cdn_settings.THUMBNAIL_SIZES)
@@ -832,19 +838,34 @@ def describe_refs(refs, viewer=None) -> dict:
     from .access import NOBODY, snapshot_for, viewer_key
 
     viewer = NOBODY if viewer is None else viewer
-    resolved, missing = resolve_for_describe(refs, prefer=viewer_key(viewer))
+    resolved, missing = resolve_for_describe(refs, viewer=viewer_key(viewer))
     return {
-        "items": {ref: snapshot_for(obj, viewer) for ref, obj in resolved.items()},
+        "items": {
+            ref: snapshot_for(obj, viewer, nameless=nameless)
+            for ref, (obj, nameless) in resolved.items()
+        },
         "missing": missing,
     }
 
 
-def resolve_for_describe(refs, *, prefer=None) -> tuple[dict, list]:
-    """``({ref: row}, [refs without one])`` for one describe batch."""
+def resolve_for_describe(refs, owner_of=None, *, viewer=None, vouched=False) -> tuple[dict, list]:
+    """``({ref: (row, nameless)}, [refs without one])`` for one describe batch.
+
+    ``owner_of(ref)``: the account whose upload is meant; where it names nobody, or
+    somebody without one, the upload of ``viewer`` answers. ``nameless``: the signed links
+    must not carry the file name of the row.
+    """
+    from .claims import principal_key
+
     deduped = list(dict.fromkeys(refs or []))
     if len(deduped) > DESCRIBE_MANY_LIMIT:
         raise DescribeBatchTooLarge(len(deduped), DESCRIBE_MANY_LIMIT)
-    resolved = _batch_resolve_media(deduped, prefer=prefer)
+    resolved = {}
+    for ref, rows in _rows_by_ref(deduped).items():
+        rows = [row for row in rows if _usable(row)]
+        if rows:
+            owner = principal_key(owner_of(ref)) if owner_of else None
+            resolved[ref] = _pick(rows, owner, principal_key(viewer), vouched)
     return resolved, [ref for ref in deduped if ref not in resolved]
 
 
@@ -855,7 +876,7 @@ def _usable(row) -> bool:
     return row.deleting_since is None
 
 
-def _batch_resolve_media(ref_strings, for_update=False, prefer=None):
+def _batch_resolve_media(ref_strings, for_update=False):
     """
     Batch-resolve ref strings to Image/Video/File/Audio instances.
 
@@ -865,21 +886,43 @@ def _batch_resolve_media(ref_strings, for_update=False, prefer=None):
       - file/<hash>                                  → File
       - audio/<hash>                                 → Audio
 
-    A ref names bytes, and every uploader of them has a row. ``prefer`` (an
-    account id, or several in order) picks that account's own; without one, or
-    where it has none, the oldest answers.
+    A ref names bytes, and every uploader of them has a row: :func:`_pick` says which
+    one answers for nobody in particular.
     """
-    from .claims import owned_by, principal_key
-
-    wanted = prefer if isinstance(prefer, (list, tuple)) else (prefer,)
-    owners = [key for key in map(principal_key, wanted) if key is not None]
     result = {}
     for ref, rows in _rows_by_ref(ref_strings, for_update=for_update).items():
         rows = [row for row in rows if _usable(row)]
         if rows:
-            own = (row for owner in owners for row in rows if owned_by(row, owner))
-            result[ref] = next(own, rows[0])
+            result[ref] = _pick(rows, None, None, False)[0]
     return result
+
+
+def _pick(rows, owner, viewer, vouched: bool) -> tuple:
+    """``(row, nameless)`` out of ``rows``, oldest first
+    (:func:`resolve_for_describe`).
+
+    The upload of ``owner`` answers, as if nobody else had uploaded the bytes. Without one
+    that of ``viewer`` does, or the oldest, which is ``nameless`` when an owner is named
+    (never uploaded it, or was just erased) or several people have a row. A video can be
+    public in one row and private in another: a caller that does not answer for its readers
+    (``vouched``) is given a public one, one without an uploader before a person's. The
+    clean public copy goes before an oldest file that has its metadata still.
+    """
+    from .claims import owned_by
+    from .models import Video
+    from .video_place import PUBLIC, is_copy, place_of
+
+    keys = [key for key in (owner, viewer) if key is not None]
+    own = next((row for key in keys for row in rows if owned_by(row, key)), None)
+    several = len({r.uploaded_by_id for r in rows} - {None}) > 1
+    first = own or rows[0]
+    if not vouched and isinstance(first, Video) and (own is None or place_of(own) != PUBLIC):
+        public = [r for r in rows if place_of(r) == PUBLIC and (own is None or r.uploaded_by_id is None)]
+        first = next(iter(sorted(public, key=lambda r: r.uploaded_by_id is not None)), first)
+    if own is None and isinstance(first, Video) and first.location_stripped_at is None:
+        clean = (r for r in rows if is_copy(r) and r.location_stripped_at and place_of(r) == PUBLIC)
+        first = next(clean, first)
+    return first, own is None and (several or owner is not None)
 
 
 def _rows_by_ref(ref_strings, *, for_update=False) -> dict:
@@ -887,6 +930,7 @@ def _rows_by_ref(ref_strings, *, for_update=False) -> dict:
     Rows whose deletion has started are among them (:func:`_usable`)."""
     from django.db.models import Q
     from .models import Audio, File, Image, Video
+    from .ownership import lock_all
 
     image_prefixes = image_ref_prefixes()
     plain = {"video": Video, "file": File, "audio": Audio}
@@ -913,7 +957,7 @@ def _rows_by_ref(ref_strings, *, for_update=False) -> dict:
             q = Q(file_hash__in=list(wanted))
         qs = model.objects.filter(q).order_by("created_at", "pk")
         if for_update:
-            qs = qs.select_for_update()
+            qs = sorted(lock_all(qs), key=lambda row: (row.created_at, row.pk))
         for row in qs:
             key = (row.type, row.file_hash) if model is Image else row.file_hash
             if key in wanted:
@@ -928,6 +972,7 @@ def apply_ref_sync(
     old_hashes: List[str],
     new_hashes: List[str],
     owner_id=None,
+    private=None,
 ) -> dict:
     """
     Update refs JSONField on Image/Video/File objects.
@@ -944,8 +989,13 @@ def apply_ref_sync(
     somebody who uploaded nothing of it, holds every row over the bytes while it
     lasts and gives no right to delete any. To declare an owner for claims that
     are there already, send them again with no ``old_hashes``.
+
+    ``private``: whether the entity keeps its videos private (True) or public
+    (False); None leaves it to the service (``PRIVATE_CLAIM_SERVICES``,
+    ``stapel_cdn.video_place``). A ref that stays private although this claim is
+    public is in ``withheld``, which is there only when it is not empty.
     """
-    from . import claims
+    from . import claims, video_place
 
     ref_key = f"{service}/{entity_type}/{entity_id}"
     owner = claims.principal_key(owner_id)
@@ -958,6 +1008,8 @@ def apply_ref_sync(
     added = 0
     removed = 0
     errors: List[str] = []
+    withheld: List[str] = []
+    moving: List[str] = []  # at the commit; one that fails is not shown
 
     with transaction.atomic():
         # Whole groups: a part of one would deadlock with ``erasure._destroy``.
@@ -983,6 +1035,16 @@ def apply_ref_sync(
                 errors.append(ref_str)
                 continue
             added += claims.put(groups[ref_str], ref_key, owner)
+            if ref_str.startswith("video/"):
+                if not video_place.decide(groups[ref_str], ref_key, private):
+                    withheld.append(ref_str)
+                elif video_place.is_moving(groups[ref_str], ref_key):
+                    moving.append(ref_str)
+
+    if not transaction.get_connection().in_atomic_block:
+        withheld += moving
+    # What was cleaned and put in its place at the commit is shown by now.
+    withheld = [r for r in withheld if not video_place.is_shown(r.partition("/")[2], ref_key)]
 
     if errors:
         logger.warning(
@@ -993,7 +1055,8 @@ def apply_ref_sync(
             errors,
         )
 
-    return {"added": added, "removed": removed, "errors": errors}
+    result = {"added": added, "removed": removed, "errors": errors}
+    return {**result, "withheld": sorted(withheld)} if withheld else result
 
 
 def media_ref(row) -> str:

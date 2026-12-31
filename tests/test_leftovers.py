@@ -98,7 +98,13 @@ def test_a_row_that_appears_before_the_delete_keeps_the_files(left, media_root, 
     assert asked and os.path.exists(media_root / "private" / "file" / LEFT / "cv.pdf")
 
 
-def test_an_interrupted_deletion_is_finished_or_undone(left, media_root):  # noqa: F811
+@pytest.fixture
+def public_videos(settings):
+    """The rows of ``left`` that prove the public tree is the right one."""
+    settings.STAPEL_CDN = {**settings.STAPEL_CDN, "VIDEO_BEFORE_CLAIM": "public"}
+
+
+def test_an_interrupted_deletion_is_finished_or_undone(public_videos, left, media_root):  # noqa: F811
     aside = f".{LEFT}.rowless"
     os.rename(media_root / "avatar" / LEFT, media_root / "avatar" / aside)
     os.rename(media_root / "video" / LEFT, media_root / "video" / aside)

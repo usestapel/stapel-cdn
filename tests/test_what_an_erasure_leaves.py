@@ -300,7 +300,9 @@ class TestTheHolderGoesOnShowingIt:
 
         (before, old), (after, new) = erased(prefix, name, b"the content")
         original = ("original", None)
-        assert {**new, "variants": 0} == {**old, "variants": 0}
+        # Signed at two moments; the video, which nothing can clean here, stays private.
+        same = {"variants": 0, "urls_expire_at": 0}
+        assert {**new, **same} == {**old, **same}
         assert list(before) == list(after) == [original]
         assert _get(after[original]) == (200, b"the content")
         assert _get(before[original])[0] == 404

@@ -51,6 +51,13 @@ REFS_SYNC_SCHEMA = {
                 "an owner, or with one who did not upload the file, only holds it."
             ),
         },
+        "private": {
+            "type": ["boolean", "null"],
+            "description": (
+                "Whether the entity keeps its videos private. Without it the "
+                "service decides (STAPEL_CDN['PRIVATE_CLAIM_SERVICES'])."
+            ),
+        },
     },
     "required": ["service", "entity_type", "entity_id"],
 }
@@ -95,7 +102,8 @@ _READER_PROPERTIES = {
         "type": ["string", "integer", "null"],
         "description": (
             "Account whose upload is meant (a message's author): its own row "
-            "answers when several people uploaded the same bytes. Grants nothing."
+            "answers when several people uploaded the same bytes, before the "
+            "viewer's. If it has none, as if it were not named. Grants nothing."
         ),
     },
     "consumer": {
@@ -133,6 +141,14 @@ DESCRIBE_MANY_SCHEMA = {
             "description": "Media references in <type>/<id> form.",
         },
         **_READER_PROPERTIES,
+        "owners": {
+            "type": "object",
+            "additionalProperties": {"type": ["string", "integer", "null"]},
+            "description": (
+                "owner_id per ref, for a page of several authors: {ref: account id}. "
+                "A ref in it goes by it and not by owner_id; null names nobody."
+            ),
+        },
     },
     "required": ["refs"],
 }
@@ -217,12 +233,17 @@ def describe(payload: dict) -> dict:
     * ``allow_private_urls: true``, by which the consuming service states that
       it has checked its own readers.
 
-    Otherwise the snapshot comes without them and with
-    ``meta_reason: "not_authorized"``, and a call that named neither is logged
+    Otherwise the snapshot comes without them, that of a video without ``preview_b64`` too,
+    with ``meta_reason: "not_authorized"``, and a call that named neither is logged
     once at WARNING with the consumer and the kinds. With
     ``PRIVATE_URL_AUDIENCE = "any"`` every call gets the URLs of a private
-    object, also one that names neither, and nothing is logged. ``owner_id``
-    picks the row when several people uploaded the same bytes.
+    object, also one that names neither, and nothing is logged.
+
+    ``owner_id`` picks the row when several people uploaded the same bytes: the answer
+    is the one there would be if nobody else had. When that account has no row (any more),
+    the answer is that of a call without ``owner_id``: the row of ``viewer_id``, else the
+    oldest; of a video whose oldest file has its metadata still, the clean public copy. The oldest row's signed links carry ``media-<id>.<ext>`` for the file name
+    where an owner is named or several people uploaded the bytes.
 
     ``{"clean": true}`` is for machine readers (moderation, vision models):
     watermarked variants gain a signed ``clean_url`` and a protected original
@@ -250,16 +271,19 @@ def _describe(name: str, refs, payload: dict, *, clean: bool = False) -> tuple[d
     consent = payload.get("allow_private_urls") is True
     viewer_id = payload.get("viewer_id")
     named = viewer_id not in (None, "")
-    resolved, missing = resolve_for_describe(refs, prefer=(viewer_id, payload.get("owner_id")))
+    owners, owner_id = payload.get("owners") or {}, payload.get("owner_id")
+    resolved, missing = resolve_for_describe(
+        refs, lambda ref: owners.get(ref, owner_id), viewer=viewer_id, vouched=consent,
+    )
     viewer = access.NOBODY
-    if named and not consent and any(map(access.is_restricted, resolved.values())):
+    if named and not consent and any(access.is_restricted(obj) for obj, _ in resolved.values()):
         viewer = access.viewer_named(viewer_id)
     items, withheld = {}, set()
-    for ref, obj in resolved.items():
+    for ref, (obj, nameless) in resolved.items():
         if consent:
-            items[ref] = build_render_metadata(obj, clean=clean)
+            items[ref] = build_render_metadata(obj, clean=clean, nameless=nameless)
             continue
-        snapshot = build_render_metadata(obj)
+        snapshot = build_render_metadata(obj, nameless=nameless)
         kind = ref.split("/")[0]
         if access.visibility(obj) == access.VISIBILITY_PRIVATE:
             if not access.may_receive_urls(obj, viewer):
@@ -330,7 +354,8 @@ def describe_many(payload: dict) -> dict:
     preview, so the batch size is the response size.
 
     ``viewer_id``, ``allow_private_urls``, ``owner_id`` and ``consumer`` as in
-    :func:`describe`, for the whole page; one WARNING per call at most.
+    :func:`describe`, for the whole page; one WARNING per call at most. ``owners``
+    (``{ref: account id}``) says ``owner_id`` for single refs.
 
     Resolution, deduplication and the ceiling are shared with the
     ``POST /cdn/api/v1/describe/`` endpoint a browser calls
@@ -358,7 +383,7 @@ def ownership(payload: dict) -> dict:
       holds a row for the ref (``null`` when the payload names nobody). This
       is the field a consumer checks before accepting a ref from a sender;
     * ``shared`` — a public object of the service-owned pool (no uploader),
-      which anybody may reference;
+      which anybody may reference; never because of the public copy of a video;
     * ``visibility`` — ``public``, ``private`` (stored under
       ``PRIVATE_MEDIA_PREFIX``) or ``protected`` (a watermarked original);
       ``null`` for an unknown ref.
@@ -371,6 +396,7 @@ def ownership(payload: dict) -> dict:
     from .claims import owned_by, principal_key
     from .marks import marked_among
     from .services import _rows_by_ref, _usable
+    from .video_place import is_copy
 
     refs = [str(r) for r in dict.fromkeys(payload.get("refs") or [])]
     if len(refs) > OWNERSHIP_LIMIT:
@@ -384,7 +410,12 @@ def ownership(payload: dict) -> dict:
         if (usable := [row for row in rows if _usable(row)])
     }
     # Ownerless too, and nobody's to share: what an erased account left behind.
-    pool = [row for rows in groups.values() for row in rows if row.uploaded_by_id is None]
+    # Nor is the public copy of a video: it shows somebody's upload.
+    pool = [
+        row for rows in groups.values() for row in rows
+        if row.uploaded_by_id is None and not is_copy(row)
+    ]
+    genuine = {(type(row), row.pk) for row in pool}
     left_behind = marked_among(pool)
     items = []
     for ref in refs:
@@ -397,7 +428,7 @@ def ownership(payload: dict) -> dict:
             })
             continue
         own = next((row for row in rows if owned_by(row, principal)), None)
-        obj = own or rows[0]
+        obj = own or next((row for row in rows if not is_copy(row)), rows[0])
         owner = obj.uploaded_by_id
         items.append({
             "ref": ref,
@@ -405,7 +436,7 @@ def ownership(payload: dict) -> dict:
             "owner_id": None if owner is None else str(owner),
             "owned": None if principal is None else own is not None,
             "shared": any(
-                row.uploaded_by_id is None and (type(row), row.pk) not in left_behind
+                (type(row), row.pk) in genuine - left_behind
                 and visibility(row) == VISIBILITY_PUBLIC
                 for row in rows
             ),
@@ -598,7 +629,9 @@ def refs_sync(payload: dict) -> dict:
 
     comm equivalent of the ``RefSyncView`` HTTP endpoint; delegates to
     ``services.apply_ref_sync``, which says what ``owner_id`` does. Returns
-    ``{"added": int, "removed": int, "errors": [ref, ...]}``.
+    ``{"added": int, "removed": int, "errors": [ref, ...]}``, and
+    ``"withheld": [ref, ...]`` for videos a public claim shows nowhere after this
+    call (``video_place.ensure_copy``).
     """
     from .services import apply_ref_sync
 
@@ -609,4 +642,5 @@ def refs_sync(payload: dict) -> dict:
         old_hashes=list(payload.get("old_hashes") or []),
         new_hashes=list(payload.get("new_hashes") or []),
         owner_id=payload.get("owner_id"),
+        private=payload.get("private"),
     )

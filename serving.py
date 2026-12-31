@@ -39,6 +39,8 @@ class StoredFile:
     size: int
     #: What tells one content under ``name`` from the next.
     version: str
+    #: The name it is given to the reader under, where that is not its own.
+    shown_as: str | None = None
 
     @property
     def etag(self) -> str:
@@ -85,7 +87,7 @@ def _blocks(stored: StoredFile, first: int, length: int):
     else:
         from . import storage
 
-        source = storage.cdn_storage.open(stored.name, "rb")
+        source = storage.video_storage.open(stored.name, "rb")
     with source:
         remote = getattr(source, "obj", None)
         if remote is not None:
@@ -154,7 +156,7 @@ def respond(request, stored: StoredFile, *, content_type: str, download: str | N
             django_request.META["HTTP_ACCEPT_ENCODING"] = "identity"
     if response.status_code != 416:
         response["Content-Disposition"] = content_disposition_header(
-            download is not None, download or os.path.basename(stored.name)
+            download is not None, stored.shown_as or download or os.path.basename(stored.name)
         )
     if not handed_over:
         response["Accept-Ranges"] = "bytes"
@@ -171,14 +173,16 @@ def stored_file(name: str, path: str) -> StoredFile | None:
     from . import storage
     from .storage_identity import has_paths
 
-    if has_paths(storage.cdn_storage):
+    # A video that was published since its link was signed is in the default storage.
+    held_in = storage.video_storage.holder(name)
+    if has_paths(held_in):
         if not os.path.isfile(path):
             return None
         facts = os.stat(path)
         return StoredFile(name, path, True, facts.st_size, str(facts.st_mtime_ns))
-    if not storage.cdn_storage.exists(name):
+    if not held_in.exists(name):
         return None
     return StoredFile(
-        name, path, False, storage.cdn_storage.size(name),
-        storage.cdn_storage.get_modified_time(name).isoformat(),
+        name, path, False, held_in.size(name),
+        held_in.get_modified_time(name).isoformat(),
     )

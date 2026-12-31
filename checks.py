@@ -138,10 +138,12 @@ E006_MEDIA_ROOT_UNUSABLE = "stapel_cdn.storage.E006"
 W026_STORAGE_NOT_VERIFIED = "stapel_cdn.storage.W026"
 W027_MEDIA_ROOT_NOT_A_DIRECTORY = "stapel_cdn.storage.W027"
 E028_COLLECTION_SETTINGS_INVALID = "stapel_cdn.collection.E028"
+E029_VIDEO_PUBLISH_UNPROVEN = "stapel_cdn.media.E029"
 W029_S3_NOT_CONNECTED = "stapel_cdn.storage.W029"
 W030_SIGNED_URL_BASE_INVALID = "stapel_cdn.private.W030"
 I031_SIGNED_URL_BASE_UNSET = "stapel_cdn.private.I031"
 W032_SIGNED_LIFETIME_INVALID = "stapel_cdn.private.W032"
+W033_VIDEO_NOT_CLEANED = "stapel_cdn.media.W033"
 
 
 @checks.register("stapel_cdn")
@@ -1192,6 +1194,46 @@ def check_private_media_urls(app_configs=None, **kwargs):
             )
         )
     return found
+
+
+@checks.register("stapel_cdn")
+def check_video_publish_unproven(app_configs=None, **kwargs):
+    """E029 — ``VIDEO_PUBLISH_UNPROVEN`` is neither ``"copy"`` nor ``"withhold"``."""
+    from .conf import cdn_settings
+    from .video_place import publish_unproven_is_valid
+
+    if publish_unproven_is_valid():
+        return []
+    return [
+        checks.Error(
+            f"STAPEL_CDN['VIDEO_PUBLISH_UNPROVEN'] is {cdn_settings.VIDEO_PUBLISH_UNPROVEN!r}; "
+            'it is read as "withhold".',
+            hint='Set it to "copy" or "withhold".', id=E029_VIDEO_PUBLISH_UNPROVEN,
+        )
+    ]
+
+
+@checks.register("stapel_cdn")
+def check_video_cleaning(app_configs=None, **kwargs):
+    """W033 — videos are accepted and this process has no ffmpeg to write them
+    without their metadata, whatever ``ENABLED_SUBMODULES`` says."""
+    from . import video_clean
+    from .conf import cdn_settings
+
+    if not cdn_settings.ALLOWED_VIDEO_EXTENSIONS or video_clean.available():
+        return []
+    strict = cdn_settings.VIDEO_REQUIRE_CLEAN is True
+    return [
+        checks.Warning(
+            "Videos are accepted and ffmpeg or ffprobe is not on PATH. "
+            + ("Every video upload answers 503 (VIDEO_REQUIRE_CLEAN)." if strict else
+               "They are stored as they come, with their metadata, and the answer says "
+               '"metadata_removed": false.'),
+            hint="Install ffmpeg in the image of the web process and of the worker, or set "
+                 'STAPEL_CDN["ALLOWED_VIDEO_EXTENSIONS"] to an empty list.',
+            id=W033_VIDEO_NOT_CLEANED,
+        )
+    ]
 
 
 @checks.register("stapel_cdn")

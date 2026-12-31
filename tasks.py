@@ -393,6 +393,7 @@ def retry_unprocessed():
     video has no duration is that ffmpeg was not installed *yet*, and the
     retry is what makes installing it enough.
     """
+    from . import video_place
     from .models import Audio, Image, Video
     from django.utils import timezone
 
@@ -426,6 +427,8 @@ def retry_unprocessed():
         logger.info("Retrying unprocessed audio %s (%s)", audio.id, audio.file_hash[:8])
         process_audio_async.delay(audio.id)
         retried += 1
+
+    retried += video_place.settle_waiting()
 
     if retried:
         logger.info(f"Retried {retried} unprocessed media objects")

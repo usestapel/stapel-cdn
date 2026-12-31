@@ -13,7 +13,8 @@ finishes it (``collection.collect_released``, or the repeated request).
 so each of them carries the marker beside the public tree (:class:`Tree`): one id,
 and the name of the tree it was written for. An object is confirmed against the
 trees its files are in: the original, the renditions and the clean copies. A tree
-no row has a file in is :data:`EMPTY` and blocks nothing.
+no row has a file in is :data:`EMPTY`: no deletion waits for it, but a video is
+not moved into it before it is marked.
 
 The marker needs no operator. Until there is one, the first process that finds
 at least half of a sample of the stored files writes it: at an upload, a
@@ -207,7 +208,8 @@ def mark_mounted_trees() -> dict:
     """:func:`states` by tree, for an operator who states that all trees are mounted
     in this process (``cdn_probe_storage --all-trees-mounted``). A tree under
     MEDIA_ROOT that is :data:`EMPTY` by its rows and holds files all the same is
-    marked: no row says that it is in use where a rendering was interrupted.
+    marked: no row says that it is in use where a rendering was interrupted. So is one
+    without files that the claims may move a video to.
 
     Nothing else marks a tree for its files: a directory that is only this
     process's own may hold some too. Not marked while another tree is not the
@@ -222,11 +224,13 @@ def mark_mounted_trees() -> dict:
             raise NotMounted(f"{tree.label}: 0 of {looked_for} sampled files are here ({value})")
     if not _may_pin() or any(found[tree] not in GOOD for tree in found if tree.key == MEDIA):
         return found
+    waiting = _video_trees() if _videos_to_move() else []
     for tree in found:
-        if tree.key != MEDIA or found[tree] != EMPTY:
+        awaited = tree in waiting
+        if found[tree] != EMPTY or (tree.key != MEDIA and not awaited):
             continue
         try:
-            if _has_files(tree):
+            if awaited or _has_files(tree):
                 found[tree] = _pin(tree)
         except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
             logger.warning("cdn: the %s storage could not be marked: %s", tree.label, type(exc).__name__)
@@ -284,6 +288,12 @@ def adopt(storage, *, serving_volume: bool = False) -> None:
             if found[tree] != (marker, tree.label):
                 _write(tree, marker)
     logger.info("cdn: the %s storage was adopted as the one files are served from", key)
+
+
+def _videos_to_move() -> bool:
+    from .models import Video
+
+    return Video.objects.filter(claim_visibility__isnull=False).exists()
 
 
 def _identity(key: str):
@@ -547,19 +557,45 @@ def unverified(row) -> str:
     they can. Ask before anything is deleted.
 
     A tree the row has files in must be verified, or hold one of them while no
-    marker was written. :data:`EMPTY` passes only where the row has none.
+    marker was written. :data:`EMPTY` passes only where the row has none. Between two
+    directories (a video that is moved) both trees must be verified.
     """
-    expected = _expected(row)
-    for tree in (*expected, *_possible(row, expected)):
+    expected, moved = _expected(row), _moved_between(row)
+    for tree in dict.fromkeys((*expected, *_possible(row, expected), *moved)):
         found = tree_state(tree)
-        if found == VERIFIED or (found == EMPTY and tree not in expected):
+        if found == VERIFIED or (found == EMPTY and tree not in expected and tree not in moved):
             continue
+        if tree in moved:
+            return f"{tree.label} storage: {found}"
         try:
             if found in (UNPINNED, EMPTY) and tree in expected and expected[tree]():
                 continue
         except Exception:  # noqa: BLE001 - whatever a storage backend raises
             found = UNREADABLE
         return f"{tree.label} storage: {found}"
+    return ""
+
+
+def _moved_between(row) -> set:
+    """The trees of both files of a video whose move is not finished."""
+    import os
+
+    from .models import Video
+
+    name, old = row.original.name or "", row.old_name or ""
+    if not isinstance(row, Video) or not old or not name or os.path.dirname(old) == os.path.dirname(name):
+        return set()
+    return {tree_of(row.original.storage, path) for path in (old, name)}
+
+
+def unproven(places) -> str:
+    """The first tree of ``places``, pairs of a storage and a name in it, that is not
+    :data:`VERIFIED` here, with its state; ``""`` when all are. Stricter than
+    :func:`unverified`: that no row has a file there proves nothing about this process."""
+    for tree in dict.fromkeys(tree_of(storage, name) for storage, name in places):
+        found = tree_state(tree)
+        if found != VERIFIED:
+            return f"{tree.label} storage: {found}"
     return ""
 
 
@@ -583,20 +619,55 @@ def before_deletion(row) -> None:
             tree_state(tree)
 
 
-def before_deriving(*directories: str) -> None:
-    """Mark the trees of these directories (relative to MEDIA_ROOT) before files
-    are written there. The row records them only afterwards, so an interruption
+def before_deriving(*directories: str, storage=None) -> None:
+    """Mark the trees of these directories (of ``storage``, else relative to MEDIA_ROOT)
+    before files are written there. The row records them only afterwards, so an interruption
     would leave files in a tree that nothing says is in use. Never raises."""
     from .storage import cdn_storage
 
     if not _may_pin():
         return
     try:
-        for tree in {tree_of(cdn_storage, rel) for rel in directories}:
+        for tree in {tree_of(storage or cdn_storage, rel) for rel in directories}:
             if not _recorded(tree) and tree_state(tree) == EMPTY:
                 _pin(tree)
     except Exception as exc:  # noqa: BLE001 - whatever a storage backend raises
         logger.warning("cdn: a storage tree could not be marked: %s", type(exc).__name__)
+
+
+def _video_trees() -> list[Tree]:
+    """The trees the claims move videos between, and the one of their posters."""
+    from .storage import cdn_storage, video_storage
+    from .video_place import PRIVATE, PUBLIC, tree_dir
+
+    public, private = tree_dir("x", PUBLIC), tree_dir("x", PRIVATE)
+    return list(dict.fromkeys([
+        tree_of(cdn_storage, public), tree_of(cdn_storage, private), tree_of(video_storage, public),
+    ]))
+
+
+def mark_video_trees() -> None:
+    """Mark, after a video was uploaded over HTTP, the trees it may be moved to later: the
+    process that takes the uploads says which storage is the served one. Never raises."""
+    from django.db import transaction
+
+    def mark() -> None:
+        try:
+            wanted = _video_trees()
+            key = ("videos", *((tree.label, str(getattr(tree.storage, "location", ""))) for tree in wanted))
+            now = time.monotonic()
+            if key in _settled or now - _tried.get(key, -TRY_AGAIN_AFTER) < TRY_AGAIN_AFTER:
+                return
+            _tried[key] = now
+            for tree in wanted:
+                if not _recorded(tree) and tree_state(tree) == EMPTY:
+                    _pin(tree)
+            if all(map(_recorded, wanted)):
+                _settled.add(key)
+        except Exception as exc:  # noqa: BLE001 - an upload does not fail over this
+            logger.warning("cdn: a storage tree could not be marked: %s", type(exc).__name__)
+
+    transaction.on_commit(mark, robust=True)
 
 
 def _is_dir(path: str) -> bool:
@@ -622,7 +693,29 @@ def report_held(row, why: str) -> None:
     )
 
 
+def report_not_moved(row, why: str) -> None:
+    """One ERROR per video whose move is held, as :func:`report_held`."""
+    key, now = ("move", row.pk), time.monotonic()
+    last = _reported.get(key)
+    if last is not None and now - last < REPORT_AGAIN_AFTER:
+        return
+    if len(_reported) > 10_000:
+        _reported.clear()
+    _reported[key] = now
+    state = why.rpartition(": ")[2]
+    remedy = {EMPTY: _FIRST, **REMEDY}.get(state, "look at the file under its stored name.")
+    logger.error(
+        "cdn: the move of video %s is held (%s). Its file stays where it is and nothing was "
+        "deleted. What to do: %s See manage.py cdn_probe_storage; retry_unprocessed finishes "
+        "the move in a process that sees every storage of the videos, for seven days after the "
+        "claim; then a new claim is needed.",
+        row.pk, why, remedy,
+    )
+
+
 #: What to do about a bad state.
+_FIRST = ("no process has marked this storage yet: upload a video over HTTP, or run "
+          "cdn_probe_storage --all-trees-mounted where all of them are mounted.")
 _MOUNT = "give it the volume of the process that stores uploads."
 REMEDY = {
     MISMATCH: _MOUNT,
@@ -706,9 +799,11 @@ __all__ = [
     "before_deletion",
     "before_deriving",
     "mark_mounted_trees",
+    "mark_video_trees",
     "nothing_stored",
     "only_record_of_files",
     "report_held",
+    "report_not_moved",
     "report_states",
     "sampled",
     "state",
@@ -717,5 +812,6 @@ __all__ = [
     "tree_of",
     "tree_state",
     "trees",
+    "unproven",
     "unverified",
 ]

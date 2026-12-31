@@ -88,11 +88,12 @@ def spread(group: list) -> None:
     for row in group:
         missing = {k: said for k, said in held.items() if k not in (row.refs or [])}
         if missing and row.deleting_since is None and not is_marked(row):
-            _record(row, missing)
+            _record(row, missing, group)
 
 
-def _record(row, claims: dict) -> None:
+def _record(row, claims: dict, like=()) -> None:
     """Add ``{key: what it declared}`` to one locked row, and stop its clock."""
+    from . import video_place
     from .collection import STAMPS, hold
 
     before = (list(row.refs or []), row.declared_claims or None)
@@ -107,13 +108,16 @@ def _record(row, claims: dict) -> None:
         return
     row.refs, row.declared_claims = refs, flags or None
     hold(row)
-    row.save(update_fields=["refs", "declared_claims", *STAMPS, "updated_at"])
+    row.save(update_fields=[
+        "refs", "declared_claims", *STAMPS, *video_place.record(row, claims, like), "updated_at",
+    ])
+    video_place.settle_later(row)
 
 
-def hold_for(row, keys) -> None:
+def hold_for(row, keys, like=()) -> None:
     """Hold one locked row for ``keys``, claims of a row that goes. They were not
     made in the name of this row's uploader."""
-    _record(row, {k: False for k in keys if k not in (row.refs or [])})
+    _record(row, {k: False for k in keys if k not in (row.refs or [])}, like)
 
 
 def put(group: list, key: str, owner: str | None) -> bool:
@@ -156,6 +160,7 @@ def drop(row, keys, *, released_by: str | None = None, moved: bool = False) -> N
     proof counts, unless somebody who is there releases it. ``moved``: the claim lives on, on another
     row, so nobody released anything.
     """
+    from . import video_place
     from .collection import STAMPS, release
     from .marks import release_marked
 
@@ -163,7 +168,7 @@ def drop(row, keys, *, released_by: str | None = None, moved: bool = False) -> N
     by_owner = [flags.pop(key, None) is True for key in keys]
     row.refs = [ref for ref in row.refs or [] if ref not in keys]
     row.declared_claims = flags or None
-    fields = ["refs", "declared_claims", "updated_at"]
+    fields = ["refs", "declared_claims", *video_place.record(row, ()), "updated_at"]
     if not row.refs:
         release(row, by_owner=(
             bool(by_owner) and all(by_owner) and not moved
@@ -174,6 +179,7 @@ def drop(row, keys, *, released_by: str | None = None, moved: bool = False) -> N
         ))
         fields += STAMPS
     row.save(update_fields=fields)
+    video_place.settle_later(row)
     if not row.refs:
         release_marked(row)
 
