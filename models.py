@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from . import bounds, decoders, forksafety, renditions
 from .conf import DEFAULT_VARIANT_SIZES, cdn_settings
-from .storage import cdn_storage
+from .storage import cdn_storage, video_storage
 from .stripping import mark_for, stored_filename, stored_mime
 
 logger = logging.getLogger(__name__)
@@ -705,6 +705,7 @@ class Video(models.Model):
         # overflowed the column. `bounds.fit_stored_name` stops that being a
         # 500; this stops it being a truncated name.
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=500,
         help_text="Original uploaded video",
     )
@@ -717,6 +718,7 @@ class Video(models.Model):
     # Note: Video processing will be implemented later with ffmpeg
     variant_16 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -724,6 +726,7 @@ class Video(models.Model):
     )
     variant_32 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -731,6 +734,7 @@ class Video(models.Model):
     )
     variant_64 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -738,6 +742,7 @@ class Video(models.Model):
     )
     variant_160 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -745,6 +750,7 @@ class Video(models.Model):
     )
     variant_240 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -752,6 +758,7 @@ class Video(models.Model):
     )
     variant_480 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -759,6 +766,7 @@ class Video(models.Model):
     )
     variant_720 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -766,6 +774,7 @@ class Video(models.Model):
     )
     variant_1080 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -773,6 +782,7 @@ class Video(models.Model):
     )
     variant_1440 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -780,6 +790,7 @@ class Video(models.Model):
     )
     variant_2160 = models.FileField(
         upload_to=video_upload_path,
+        storage=video_storage,
         max_length=100,
         blank=True,
         null=True,
@@ -949,10 +960,8 @@ class Video(models.Model):
     @property
     def poster_path(self):
         """Filesystem path of the derived poster frame (may not exist yet)."""
-        from .metadata import derived_dir
-
         return os.path.join(
-            derived_dir("video", self.file_hash), self.POSTER_FILENAME
+            renditions.absolute(renditions.poster_dir(self)), self.POSTER_FILENAME
         )
 
     @property
@@ -962,13 +971,15 @@ class Video(models.Model):
         Deliberately not a bare derived string: every URL in this package
         that was computed from ``<hash>`` alone shipped well-formed in a 201
         and 404'd until a worker caught up. ``has_poster`` is the fact; this
-        property refuses to name a file that fact says does not exist.
+        property refuses to name a file that fact says does not exist. Signed
+        when the video is in the private tree (``protected.stored_url``).
         """
-        from .metadata import derived_url
+        from .protected import stored_url
 
         if not self.has_poster:
             return None
-        return derived_url("video", self.file_hash, self.POSTER_FILENAME)
+        name = f"{renditions.poster_dir(self)}/{self.POSTER_FILENAME}"
+        return stored_url(name, f"{settings.MEDIA_URL}{name}")
 
     @staticmethod
     def calculate_file_hash(file):

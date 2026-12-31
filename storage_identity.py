@@ -38,6 +38,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
+from .storage import VideoStorage, holder
+
 logger = logging.getLogger(__name__)
 
 #: In the root of every tree. No media path starts with a dot, and the content
@@ -155,6 +157,7 @@ def trees() -> list[Tree]:
 
 def tree_of(storage, name: str) -> Tree:
     """The tree the stored ``name`` lives in."""
+    storage = holder(storage, name)
     key = key_of(storage)
     return Tree(key, next(p for p in _prefixes(key) if name.startswith(p)), storage)
 
@@ -347,15 +350,28 @@ def _write(tree: Tree, marker: str) -> None:
         raise OSError("the marker was not stored")
 
 
+def _outside_private(rows):
+    """``rows`` whose original is not in the private or protected tree: those
+    are in the storage under ``MEDIA_ROOT`` whatever the default storage is."""
+    from .protected import private_prefix, protected_prefix
+
+    for prefix in filter(None, (private_prefix(), protected_prefix())):
+        rows = rows.exclude(original__startswith=prefix)
+    return rows
+
+
 def _rows_in(tree: Tree):
     """Per model, the rows whose original is in ``tree``."""
     from .erasure import media_models
 
     nested = [p for p in _prefixes(tree.key) if p != tree.prefix and p.startswith(tree.prefix)]
     for model in media_models():
-        if key_of(model._meta.get_field("original").storage) != tree.key:
+        storage = model._meta.get_field("original").storage
+        if key_of(holder(storage, tree.prefix)) != tree.key:
             continue
         rows = model.objects.exclude(original="").filter(original__startswith=tree.prefix)
+        if tree.key != MEDIA and isinstance(storage, VideoStorage):
+            rows = _outside_private(rows)
         for prefix in nested:
             rows = rows.exclude(original__startswith=prefix)
         yield rows
@@ -391,7 +407,9 @@ def _rendered_in(tree: Tree):
     yield elsewhere, image_public_dir
     videos = Video._meta.get_field("original").storage
     if key_of(videos) != MEDIA and has_paths(videos):
-        yield Video.objects.filter(has_poster=True), lambda row: video_dir(row.file_hash)
+        yield _outside_private(Video.objects.filter(has_poster=True)), lambda row: video_dir(
+            row.file_hash
+        )
 
 
 def clean_dir(image) -> str:
@@ -476,7 +494,7 @@ def _expected(row) -> dict:
     """The trees ``row`` has files in as far as it records: its original, its
     renditions, its clean copies. With what finds one of them there."""
     from .models import Image, Video
-    from .renditions import absolute, image_public_dir, video_dir
+    from .renditions import absolute, image_public_dir, poster_dir
     from .storage import cdn_storage
 
     storage, name = row.original.storage, row.original.name
@@ -489,8 +507,8 @@ def _expected(row) -> dict:
             directories.append(image_public_dir(row))
         if any(entry.get("watermarked") for entry in row.variants_meta or []):
             directories.append(clean_dir(row))
-    elif isinstance(row, Video) and row.has_poster and has_paths(storage):
-        directories.append(video_dir(row.file_hash))
+    elif isinstance(row, Video) and row.has_poster and has_paths(holder(storage, name)):
+        directories.append(poster_dir(row))
     for rel in directories:
         expected.setdefault(tree_of(cdn_storage, rel), lambda rel=rel: _is_dir(absolute(rel)))
     return expected
@@ -503,7 +521,7 @@ def _possible(row, expected) -> list[Tree]:
     from .renditions import derived_dirs
     from .storage import cdn_storage
 
-    if not row.original.name or not has_paths(row.original.storage):
+    if not row.original.name or not has_paths(holder(row.original.storage, row.original.name)):
         return []  # without paths no rendition was ever rendered
     found = {tree_of(cdn_storage, rel) for rel in derived_dirs(row)} - set(expected)
     return [

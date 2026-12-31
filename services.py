@@ -656,8 +656,8 @@ class VideoProcessingService:
 
             return REASON_ENCODE_FAILED
 
-        before_deriving(renditions.video_dir(video_model.file_hash))
-        output_dir = renditions.absolute(renditions.video_dir(video_model.file_hash))
+        before_deriving(renditions.poster_dir(video_model))
+        output_dir = renditions.absolute(renditions.poster_dir(video_model))
         os.makedirs(output_dir, exist_ok=True)
         poster = ImageProcessingService._resize(
             frame, int(cdn_settings.POSTER_MAX_WIDTH), axis="w"

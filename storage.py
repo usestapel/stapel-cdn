@@ -4,7 +4,8 @@ Custom storage backend for CDN files that doesn't add hash suffixes.
 import os
 
 from django.core.exceptions import SuspiciousFileOperation
-from django.core.files.storage import FileSystemStorage
+from django.core.files.storage import FileSystemStorage, Storage, default_storage
+from django.utils.deconstruct import deconstructible
 
 
 class OverwriteStorage(FileSystemStorage):
@@ -76,3 +77,78 @@ class OverwriteStorage(FileSystemStorage):
 
 # Create a single instance of the custom storage
 cdn_storage = OverwriteStorage()
+
+
+def holder(storage, name):
+    """The storage that holds ``name`` for a field on ``storage``."""
+    return storage.holder(name) if isinstance(storage, VideoStorage) else storage
+
+
+@deconstructible(path="stapel_cdn.storage.VideoStorage")
+class VideoStorage(Storage):
+    """The storage of a video's files: Django's default one, as it always was,
+    except for a name in the private or protected tree. That is in
+    :data:`cdn_storage` like every other private object, whatever the host's
+    default storage is, so its URL is a signed link.
+    """
+
+    @staticmethod
+    def holder(name):
+        from .protected import is_private_name, is_protected_name
+
+        rel = str(name or "").replace("\\", "/")
+        return cdn_storage if is_private_name(rel) or is_protected_name(rel) else default_storage
+
+    def __getattr__(self, attribute):
+        # What Storage does not declare (``location``, ``bucket``).
+        if attribute.startswith("__"):
+            raise AttributeError(attribute)
+        return getattr(default_storage, attribute)
+
+    def open(self, name, mode="rb"):
+        return self.holder(name).open(name, mode)
+
+    def save(self, name, content, max_length=None):
+        return self.holder(name or content.name).save(name, content, max_length=max_length)
+
+    def get_valid_name(self, name):
+        return default_storage.get_valid_name(name)
+
+    def get_alternative_name(self, file_root, file_ext):
+        return default_storage.get_alternative_name(file_root, file_ext)
+
+    def get_available_name(self, name, max_length=None):
+        return self.holder(name).get_available_name(name, max_length=max_length)
+
+    def generate_filename(self, filename):
+        return self.holder(filename).generate_filename(filename)
+
+    def path(self, name):
+        return self.holder(name).path(name)
+
+    def delete(self, name):
+        return self.holder(name).delete(name)
+
+    def exists(self, name):
+        return self.holder(name).exists(name)
+
+    def listdir(self, path):
+        return self.holder(path).listdir(path)
+
+    def size(self, name):
+        return self.holder(name).size(name)
+
+    def url(self, name):
+        return self.holder(name).url(name)
+
+    def get_accessed_time(self, name):
+        return self.holder(name).get_accessed_time(name)
+
+    def get_created_time(self, name):
+        return self.holder(name).get_created_time(name)
+
+    def get_modified_time(self, name):
+        return self.holder(name).get_modified_time(name)
+
+
+video_storage = VideoStorage()

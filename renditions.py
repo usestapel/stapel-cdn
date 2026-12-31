@@ -9,7 +9,7 @@ about what exists:
   ``<type>/<hash>/<tier>{w,h}.webp``;
 * the clean (unwatermarked) copy of a marked preview, under
   ``<protected>/<type>/<hash>/clean/`` (:mod:`stapel_cdn.protected`);
-* a video's poster frame ``video/<hash>/poster.webp``.
+* a video's poster frame ``poster.webp``, in :func:`poster_dir`.
 
 All of them live on the local filesystem under ``MEDIA_ROOT``: the derivation
 pipelines write with libvips/ffmpeg to local paths, and the library ships no
@@ -48,8 +48,17 @@ def image_public_dir(image) -> str:
 
 
 def video_dir(file_hash: str) -> str:
-    """``video/<hash>`` relative to MEDIA_ROOT — where a video's poster goes."""
+    """``video/<hash>`` relative to MEDIA_ROOT — a public video's directory."""
     return f"video/{file_hash}"
+
+
+def poster_dir(video) -> str:
+    """Where a video's poster is: beside the original in the private tree,
+    else :func:`video_dir`."""
+    from .protected import is_private_name
+
+    name = str(video.original.name or "")
+    return os.path.dirname(name) if is_private_name(name) else video_dir(video.file_hash)
 
 
 def absolute(rel_path: str) -> str:
@@ -70,7 +79,14 @@ def derived_dirs(row) -> list[str]:
     if isinstance(row, Image):
         return [image_public_dir(row), protected_rel_dir(row)]
     if isinstance(row, Video):
-        return [video_dir(row.file_hash)]
+        # Rows over the same bytes may be in both trees; the last one takes
+        # both. A public row names the private one only when it is there.
+        public = video_dir(row.file_hash)
+        private = f"{_private_prefix()}{public}"
+        named = [public, poster_dir(row)]
+        if os.path.lexists(absolute(private)):
+            named.append(private)
+        return list(dict.fromkeys(named))
     if isinstance(row, File):
         return [f"{_private_prefix()}file/{row.file_hash}"]
     if isinstance(row, Audio):
@@ -104,7 +120,7 @@ def possible_renditions(row) -> list[str]:
             + [clean_rel_path(row, name) for name in previews]
         )
     if isinstance(row, Video):
-        return [f"{video_dir(row.file_hash)}/{POSTER_FILENAME}"]
+        return [f"{poster_dir(row)}/{POSTER_FILENAME}"]
     return []
 
 
@@ -179,6 +195,7 @@ __all__ = [
     "derived_dirs",
     "image_public_dir",
     "possible_renditions",
+    "poster_dir",
     "preview_name",
     "remove_derived",
     "thumbnail_name",

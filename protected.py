@@ -168,12 +168,14 @@ def served_content_type(path: str) -> str:
     (``models.audio_upload_path``), so a ``.webm`` there is ``audio/webm``
     where the extension alone says ``video/webm``.
     """
-    from .metadata import audio_mime, guess_mime
+    from .metadata import audio_mime, guess_mime, video_mime
 
     rel = _rel_to_media_root(path)
     prefix = private_prefix()
     if prefix and rel.startswith(f"{prefix}audio/"):
         return audio_mime(path)
+    if prefix and rel.startswith(f"{prefix}video/"):
+        return video_mime(path)
     return guess_mime(path)
 
 

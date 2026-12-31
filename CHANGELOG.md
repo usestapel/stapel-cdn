@@ -2,8 +2,30 @@
 
 ## [Unreleased]
 
+**cdn can serve videos from the private area.** Uploads are stored where they were, and the
+links of the videos a host has are the same. Migration `0019_private_video_storage` changes
+the state only: no SQL runs and no file moves.
+
+### Upgrade
+
+1. Install and migrate; replace every process. Order does not matter, and 0.37.0 runs on the
+   migrated database.
+2. A proxy or a CDN in front of the signed route has to pass `Range` and `If-Range` on and
+   leave a `206` as it is; it must not cache the route (`Cache-Control: private, no-store`).
+   In nginx: no `proxy_cache` and no `proxy_set_header Range ""` for it. Where the header is
+   dropped, the file comes whole with `200`, as it did.
+3. Keep the deny on `/media/private/` and `/media/protected/` (MODULE.md, *Private and
+   protected media*), and check it with `manage.py cdn_probe_private_media`.
+4. Optional: `SIGNED_URL_BASE` where the site and the API have different origins;
+   `SIGNED_MEDIA_ACCEL_PREFIX` where nginx should send the files.
+5. Going back to 0.37.0 needs no step.
+
 ### Added
 
+- A video whose files lie under `PRIVATE_MEDIA_PREFIX` is read like every private object: the
+  links of the original, of the poster beside it and of the variants are signed and go only
+  to those `PRIVATE_URL_AUDIENCE` admits. Its other files stay with it: a poster is written
+  beside the original, and a deletion takes both trees. Nothing is stored there by this release.
 - The signed route (`media/signed/<token>/`) answers a single `Range` with `206`, for every
   kind of file: a player can start and seek without fetching the whole file. A range outside
   the file is `416`; suffix ranges, `If-Range` and `HEAD` are answered too. The answer

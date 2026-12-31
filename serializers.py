@@ -466,11 +466,13 @@ class VideoSerializer(serializers.ModelSerializer):
     def get_original_url(self, obj):
         if not obj.original:
             return None
+        return self._url(obj, lambda: obj.original.url)
+
+    def _url(self, obj, url_of):
+        """``url_of()`` when the viewer may have the bytes of ``obj``."""
         from .access import may_receive_urls, viewer_from_context
 
-        if not may_receive_urls(obj, viewer_from_context(self.context)):
-            return None
-        return obj.original.url
+        return url_of() if may_receive_urls(obj, viewer_from_context(self.context)) else None
 
     @extend_schema_field(RenderMetaField)
     def get_render_meta(self, obj):
@@ -480,35 +482,35 @@ class VideoSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(NULLABLE_URI)
     def get_poster_url(self, obj):
-        return obj.poster_url
+        return self._url(obj, lambda: obj.poster_url)
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_16p_url(self, obj):
-        return obj.variant_16.url if obj.variant_16 else None
+        return self._url(obj, lambda: obj.variant_16.url) if obj.variant_16 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_32p_url(self, obj):
-        return obj.variant_32.url if obj.variant_32 else None
+        return self._url(obj, lambda: obj.variant_32.url) if obj.variant_32 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_240p_url(self, obj):
-        return obj.variant_240.url if obj.variant_240 else None
+        return self._url(obj, lambda: obj.variant_240.url) if obj.variant_240 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_480p_url(self, obj):
-        return obj.variant_480.url if obj.variant_480 else None
+        return self._url(obj, lambda: obj.variant_480.url) if obj.variant_480 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_720p_url(self, obj):
-        return obj.variant_720.url if obj.variant_720 else None
+        return self._url(obj, lambda: obj.variant_720.url) if obj.variant_720 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_1080p_url(self, obj):
-        return obj.variant_1080.url if obj.variant_1080 else None
+        return self._url(obj, lambda: obj.variant_1080.url) if obj.variant_1080 else None
 
     @extend_schema_field(NULLABLE_URI)
     def get_variant_2160p_url(self, obj):
-        return obj.variant_2160.url if obj.variant_2160 else None
+        return self._url(obj, lambda: obj.variant_2160.url) if obj.variant_2160 else None
 
 
 class AudioSerializer(serializers.ModelSerializer):

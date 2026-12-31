@@ -960,6 +960,12 @@ so there is no presigned-URL form to cover; one would pass the same value as
 always signed; private names unless `PRIVATE_MEDIA_URLS = "public"`
 (`checks.W016` warns, and also warns when `PRIVATE_MEDIA_PREFIX` is empty).
 
+**Videos.** An upload is stored under `video/<hash>/`, public. A video whose original lies under
+`<PRIVATE_MEDIA_PREFIX>video/<hash>/` is private like a document: original, poster (beside the
+original) and variants have signed links. Where a video is, its original's stored name says.
+`storage.VideoStorage` keeps a public video in Django's default storage and a private one in
+`cdn_storage`.
+
 **What the deployment must do.** The web server that serves `MEDIA_ROOT` at
 `MEDIA_URL` must deny both prefixes — the library cannot see that
 configuration. The reference block (what the stapel-tools scaffold
