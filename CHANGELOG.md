@@ -15,7 +15,8 @@ the state only: no SQL runs and no file moves.
    In nginx: no `proxy_cache` and no `proxy_set_header Range ""` for it. Where the header is
    dropped, the file comes whole with `200`, as it did.
 3. Keep the deny on `/media/private/` and `/media/protected/` (MODULE.md, *Private and
-   protected media*), and check it with `manage.py cdn_probe_private_media`.
+   protected media*), with `location ~*` where the file system ignores case, and check it
+   with `manage.py cdn_probe_private_media`.
 4. Optional: `SIGNED_URL_BASE` where the site and the API have different origins;
    `SIGNED_MEDIA_ACCEL_PREFIX` where nginx should send the files.
 5. Going back to 0.37.0 needs no step.
@@ -36,16 +37,22 @@ the state only: no SQL runs and no file moves.
   origin than the API. The check `private.W030` names an unusable value; `private.I031` (Info)
   hints at the setting when `CORS_*` names another origin.
 - `SIGNED_MEDIA_ACCEL_PREFIX`: nginx sends the bytes of the signed route
-  (`X-Accel-Redirect`), so no worker is held for them. Off by default; the location is in
-  MODULE.md.
+  (`X-Accel-Redirect`), so no worker is held for them. Off by default; the location, with
+  the headers it has to set itself, is in MODULE.md.
 
 ### Changed
 
 - A signed link to a recording lives 3600 seconds instead of 900
   (`SIGNED_AUDIO_TTL_SECONDS`): a browser does not load a long recording whole, and the link
   has to outlive a pause. Whoever holds the link can open it for that hour, also after the
-  message was deleted. A host that has set `SIGNED_MEDIA_TTL_SECONDS` keeps its value for
-  recordings.
+  message was deleted. A host that has set `SIGNED_MEDIA_TTL_SECONDS`, to whatever value,
+  keeps it for recordings.
+- The admin links the stored files of a private or protected object (the original and the
+  variants of a video) for those `PRIVATE_URL_AUDIENCE` admits; for other staff each of these
+  fields says "private (link withheld)". The page saves as before, and whoever has the change
+  permission can replace the file. Public files are linked for everyone who opens the page.
+- An empty `SIGNED_*_TTL_SECONDS` counts as unset. The check `private.W032` names one that is
+  not a whole number of seconds above zero.
 - Byte sizes are declared `format: int64` in every schema: `original_size` of `Image`,
   `Video`, `Audio` and `FileModel`, and `bytes` of `render_meta` and of the describe
   answer. A client generated from the schema gets a 64-bit number where it had a 32-bit

@@ -26,6 +26,8 @@ in, a host project adds them explicitly. (The legacy ``IMAGE_TYPES`` key —
 those were never anything but ``str(value).capitalize()``, so the plain
 string form carries the same information with one less shape to support.)
 """
+import os
+
 from stapel_core.conf import AppSettings
 
 #: Single source of truth for ``Image.type`` — shared with
@@ -282,7 +284,7 @@ DEFAULTS = {
     # the message it was in is deleted.
     "SIGNED_VIDEO_TTL_SECONDS": 3600,
     # The same for a recording. None: 3600, or SIGNED_MEDIA_TTL_SECONDS where
-    # the host has set that to a value of its own.
+    # the host has set that, to whatever value.
     "SIGNED_AUDIO_TTL_SECONDS": None,
     # Scheme and host put before every signed link, for a site on another
     # origin than this API ("https://api.example.com"). Empty: the link is
@@ -498,7 +500,7 @@ DEFAULTS = {
     "PRIVATE_MEDIA_PREFIX": "private",
     # The URL this library hands out for an object under PRIVATE_MEDIA_PREFIX
     # (serializers, describe snapshots, admin). "signed": a short-lived signed
-    # link served by the app (media/signed/<token>/, SIGNED_MEDIA_TTL_SECONDS),
+    # link served by the app (media/signed/<token>/, SIGNED_*_TTL_SECONDS),
     # so the operator can deny the prefix on the public media route. "public":
     # MEDIA_URL + path, readable by anyone who learns it — only for a
     # deployment that means its private objects to be world-readable
@@ -523,8 +525,27 @@ cdn_settings = AppSettings(
     env_raw=("MAX_OBJECTS_PER_OWNER", "MAX_BYTES_PER_OWNER", "COLLECT_RELEASED"),
 )
 
+
+
+def host_has_set(key: str) -> bool:
+    """Whether the host gave ``key`` a value, the default's own value included:
+    in ``STAPEL_CDN``, as a flat Django setting or in the environment. ``None``
+    and a blank string are no value (an env template leaves ``KEY=`` behind)."""
+    from django.conf import settings
+
+    overrides = getattr(settings, cdn_settings.namespace, None) or {}
+    if key in overrides:
+        value = overrides[key]
+    elif hasattr(settings, key):
+        value = getattr(settings, key)
+    else:
+        value = next(filter(None, map(os.environ.get, cdn_settings.env_var_names(key))), None)
+    return value is not None and bool(str(value).strip())
+
+
 __all__ = [
     "cdn_settings",
+    "host_has_set",
     "DEFAULTS",
     "DEFAULT_ASSET_TYPES",
     "DEFAULT_UPLOAD_TYPE",

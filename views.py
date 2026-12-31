@@ -1774,8 +1774,11 @@ class SignedMediaView(APIView):
     The token (``stapel_cdn.protected.signed_url``) is minted only for
     internal readers — ``cdn.describe`` with ``{"clean": true}`` is a comm
     Function — and names one path inside the protected tree. Anyone holding
-    it may fetch until it expires (``SIGNED_MEDIA_TTL_SECONDS``): that is what
-    lets a vision provider fetch the clean copy by URL. Expired, forged and
+    it may fetch until it expires: that is what lets a vision provider fetch
+    the clean copy by URL. The lifetime follows the kind of the file:
+    ``SIGNED_VIDEO_TTL_SECONDS`` for a private video and its poster,
+    ``SIGNED_AUDIO_TTL_SECONDS`` for a recording, ``SIGNED_MEDIA_TTL_SECONDS``
+    for everything else. Expired, forged and
     unknown tokens all answer the same 404.
 
     A generic file (a document, an archive) is served with

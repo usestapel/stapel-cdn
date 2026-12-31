@@ -206,8 +206,9 @@ def describe(payload: dict) -> dict:
     A consumer may keep the facts that do not expire (geometry, size,
     duration, preview, ``meta_*``) with the ref it stores, but never a URL:
     a URL to a private or protected object is a signed link that expires
-    after ``SIGNED_MEDIA_TTL_SECONDS``, so URLs are resolved again on every
-    read.
+    (``SIGNED_MEDIA_TTL_SECONDS``, for a video or a recording
+    ``SIGNED_VIDEO_TTL_SECONDS`` or ``SIGNED_AUDIO_TTL_SECONDS``), so URLs are
+    resolved again on every read.
 
     A private object comes with its URLs only when the call names
 
@@ -226,8 +227,8 @@ def describe(payload: dict) -> dict:
     ``{"clean": true}`` is for machine readers (moderation, vision models):
     watermarked variants gain a signed ``clean_url`` and a protected original
     is returned as a signed URL. It needs ``allow_private_urls``. Without it —
-    and always over HTTP — only the marked renditions are exposed. Signed URLs expire
-    (``SIGNED_MEDIA_TTL_SECONDS``), so never denormalize a clean snapshot.
+    and always over HTTP — only the marked renditions are exposed. These URLs expire
+    after ``SIGNED_MEDIA_TTL_SECONDS``, so never denormalize a clean snapshot.
 
     Raises ``LookupError`` for an unknown ref (surfaced to the caller as a
     ``FunctionCallError``) — a missing asset is the caller's placeholder

@@ -36,7 +36,7 @@ from django.conf import settings
 from django.core import signing
 from django.urls import NoReverseMatch, reverse
 
-from .conf import DEFAULTS, cdn_settings
+from .conf import DEFAULTS, cdn_settings, host_has_set
 
 if TYPE_CHECKING:
     from .serving import StoredFile
@@ -138,19 +138,27 @@ def signed_url(rel_path: str) -> str:
         return ""
 
 
+def lifetime(key: str) -> int:
+    """The ``SIGNED_*_TTL_SECONDS`` setting ``key`` as a number; its default
+    where the host set none. ``ValueError`` for a value that is not a number:
+    no link opens under one (``checks.W032`` names it)."""
+    if host_has_set(key):
+        return int(getattr(cdn_settings, key))
+    if key == "SIGNED_AUDIO_TTL_SECONDS":
+        general = "SIGNED_MEDIA_TTL_SECONDS"
+        return lifetime(general) if host_has_set(general) else AUDIO_TTL_SECONDS
+    return DEFAULTS[key]
+
+
 def ttl_seconds(rel: str) -> int:
     """How long a signed link to ``rel`` opens. What is played has a lifetime
     of its own: a player asks for parts of the file for as long as it plays."""
     prefix = private_prefix()
-    general = int(cdn_settings.SIGNED_MEDIA_TTL_SECONDS)
     if prefix and rel.startswith(f"{prefix}video/"):
-        return int(cdn_settings.SIGNED_VIDEO_TTL_SECONDS)
+        return lifetime("SIGNED_VIDEO_TTL_SECONDS")
     if prefix and rel.startswith(f"{prefix}audio/"):
-        if cdn_settings.SIGNED_AUDIO_TTL_SECONDS is not None:
-            return int(cdn_settings.SIGNED_AUDIO_TTL_SECONDS)
-        if general == DEFAULTS["SIGNED_MEDIA_TTL_SECONDS"]:
-            return AUDIO_TTL_SECONDS
-    return general
+        return lifetime("SIGNED_AUDIO_TTL_SECONDS")
+    return lifetime("SIGNED_MEDIA_TTL_SECONDS")
 
 
 def accel_path(path: str) -> str | None:
@@ -264,6 +272,7 @@ __all__ = [
     "PRIVATE_URLS_PUBLIC",
     "PRIVATE_URLS_SIGNED",
     "is_private_name",
+    "lifetime",
     "private_prefix",
     "private_urls_mode",
     "stored_url",

@@ -6,11 +6,19 @@ import pytest
 from django.core.checks import run_checks
 from rest_framework.test import APIClient
 
-from stapel_cdn.protected import signed_url
+from stapel_cdn.conf import cdn_settings
+from stapel_cdn.protected import signed_url, ttl_seconds
 from stapel_cdn.tests.test_signed_range import DATA, NAMES, body, media_root, put  # noqa: F401
 
 pytestmark = pytest.mark.django_db
 VIDEO, POSTER, AUDIO, FILE, IMAGE = NAMES
+
+
+@pytest.fixture(autouse=True)
+def settings_read_afresh():
+    """The environment is not watched: forget what a test put there."""
+    yield
+    cdn_settings.reload()
 
 
 def opens(url, after):
@@ -41,6 +49,62 @@ def test_a_general_lifetime_of_the_host_still_covers_recordings(media_root, sett
     settings.STAPEL_CDN = {"SIGNED_MEDIA_TTL_SECONDS": 60}
     url = put(media_root, AUDIO)
     assert opens(url, 50) and not opens(url, 70)
+
+
+@pytest.mark.parametrize("where", ["STAPEL_CDN", "flat", "environment"])
+@pytest.mark.parametrize("value", [900, 600])
+def test_a_general_lifetime_the_host_set_is_kept_whatever_it_is(settings, monkeypatch, where, value):
+    settings.STAPEL_CDN = {"SIGNED_MEDIA_TTL_SECONDS": value} if where == "STAPEL_CDN" else {}
+    if where == "flat":
+        settings.SIGNED_MEDIA_TTL_SECONDS = value
+    if where == "environment":
+        monkeypatch.setenv("SIGNED_MEDIA_TTL_SECONDS", str(value))
+        cdn_settings.reload()
+    assert ttl_seconds(AUDIO) == value
+    assert ttl_seconds(FILE) == value
+    assert ttl_seconds(VIDEO) == 3600
+
+
+LIFETIMES = {"SIGNED_MEDIA_TTL_SECONDS": (FILE, 900), "SIGNED_VIDEO_TTL_SECONDS": (VIDEO, 3600),
+             "SIGNED_AUDIO_TTL_SECONDS": (AUDIO, 3600)}
+
+
+def lifetime_warnings():
+    return [m for m in run_checks() if m.id == "stapel_cdn.private.W032"]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize("where", ["STAPEL_CDN", "environment"])
+def test_an_empty_lifetime_is_no_lifetime(settings, monkeypatch, where, blank):
+    settings.STAPEL_CDN = dict.fromkeys(LIFETIMES, blank) if where == "STAPEL_CDN" else {}
+    if where == "environment":
+        for key in LIFETIMES:
+            monkeypatch.setenv(key, blank)
+        cdn_settings.reload()
+    assert {key: ttl_seconds(name) for key, (name, _) in LIFETIMES.items()} == {
+        key: default for key, (_, default) in LIFETIMES.items()
+    }
+    assert lifetime_warnings() == []
+
+
+@pytest.mark.parametrize("value", ["an hour", "1h", "0", "-5", "3600.5"])
+@pytest.mark.parametrize("where", ["STAPEL_CDN", "environment"])
+@pytest.mark.parametrize("key", LIFETIMES)
+def test_a_wrong_lifetime_is_named_by_a_check(media_root, settings, monkeypatch, key, where, value):  # noqa: F811
+    settings.STAPEL_CDN = {key: value} if where == "STAPEL_CDN" else {}
+    if where == "environment":
+        monkeypatch.setenv(key, value)
+        cdn_settings.reload()
+    found = lifetime_warnings()
+    assert len(found) == 1
+    assert key in found[0].msg and value in found[0].msg and "seconds" in found[0].msg
+    assert not opens(put(media_root, LIFETIMES[key][0]), 1)
+
+
+def test_usable_lifetimes_are_not_reported(settings):
+    assert lifetime_warnings() == []
+    settings.STAPEL_CDN = {"SIGNED_MEDIA_TTL_SECONDS": "900", "SIGNED_AUDIO_TTL_SECONDS": 60}
+    assert lifetime_warnings() == []
 
 
 def test_a_link_is_relative_without_a_base_and_absolute_with_one(settings):

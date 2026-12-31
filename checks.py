@@ -94,7 +94,8 @@ of at ``manage.py check`` / boot-smoke time.
   ``check --database``.
   ``W029`` — ``STAPEL_CDN`` itself names S3, which the library does not support.
 * **signed links** (``W030``, ``I031``) — ``SIGNED_URL_BASE`` is not an address,
-  or is not set while a site on another origin calls this API.
+  or is not set while a site on another origin calls this API. ``W032`` — a
+  ``SIGNED_*_TTL_SECONDS`` is not a whole number of seconds above zero.
 * **watermark** (``W015``) — a ``STAPEL_CDN["WATERMARKS"]`` entry whose PNG
   cannot be read, or whose POSITION is unknown, or a
   ``WATERMARK_DEFAULT_SITE`` with no entry. The pipeline logs and leaves the
@@ -140,6 +141,7 @@ E028_COLLECTION_SETTINGS_INVALID = "stapel_cdn.collection.E028"
 W029_S3_NOT_CONNECTED = "stapel_cdn.storage.W029"
 W030_SIGNED_URL_BASE_INVALID = "stapel_cdn.private.W030"
 I031_SIGNED_URL_BASE_UNSET = "stapel_cdn.private.I031"
+W032_SIGNED_LIFETIME_INVALID = "stapel_cdn.private.W032"
 
 
 @checks.register("stapel_cdn")
@@ -1227,6 +1229,37 @@ def check_signed_url_base(app_configs=None, **kwargs):
             id=I031_SIGNED_URL_BASE_UNSET,
         )
     ]
+
+
+@checks.register("stapel_cdn")
+def check_signed_lifetimes(app_configs=None, **kwargs):
+    """W032 — a lifetime of signed links is no number of seconds above zero:
+    no link of that kind opens."""
+    from .conf import cdn_settings, host_has_set
+    from .protected import lifetime
+
+    found = []
+    for key, kind in (
+        ("SIGNED_MEDIA_TTL_SECONDS", "documents, archives and protected images"),
+        ("SIGNED_VIDEO_TTL_SECONDS", "private videos"),
+        ("SIGNED_AUDIO_TTL_SECONDS", "recordings"),
+    ):
+        if not host_has_set(key):
+            continue
+        try:
+            usable = lifetime(key) > 0
+        except (TypeError, ValueError, OverflowError):
+            usable = False
+        if not usable:
+            found.append(
+                checks.Warning(
+                    f"{key} is {getattr(cdn_settings, key)!r}, which is not a whole number of "
+                    f"seconds above zero. Signed links to {kind} do not open.",
+                    hint=f"Write the seconds as a number ({key}=3600), or leave it out for the default.",
+                    id=W032_SIGNED_LIFETIME_INVALID,
+                )
+            )
+    return found
 
 
 @checks.register("stapel_cdn")

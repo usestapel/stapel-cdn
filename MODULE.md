@@ -336,8 +336,8 @@ permission classes as "everyone passes", so a blank publishes the endpoint.
 
 **Keep the facts, resolve the URLs.** Geometry, size, duration, the preview and
 `meta_*` do not expire and may be stored with the ref. A URL to a private or
-protected object is a signed link that expires (`SIGNED_MEDIA_TTL_SECONDS`), so
-it is resolved again on every read.
+protected object is a signed link that expires (*Lifetimes* below), so it is
+resolved again on every read.
 
 ### Media kinds — an open registry, not an enum
 
@@ -428,7 +428,7 @@ See `CONFIG.MD` for the complete registry (source/required/default per key). Hig
 | `PROTECTED_MEDIA_PREFIX` | `"protected"` | Stored-but-not-public image bytes: a watermarked image's original and clean copies. The operator denies it on the public media route. |
 | `SIGNED_MEDIA_TTL_SECONDS` | `900` | Lifetime of a signed link to a document, an archive or a protected image. |
 | `SIGNED_VIDEO_TTL_SECONDS` | `3600` | Lifetime of a signed link to a video in the private tree and to its poster. |
-| `SIGNED_AUDIO_TTL_SECONDS` | `None` | Lifetime of a signed link to a recording. `None`: 3600, or `SIGNED_MEDIA_TTL_SECONDS` where the host has set that. |
+| `SIGNED_AUDIO_TTL_SECONDS` | `None` | Lifetime of a signed link to a recording. `None`: 3600, or `SIGNED_MEDIA_TTL_SECONDS` where the host has set that, to whatever value. An empty value of any of the three is unset; `checks.W032` names an unusable one. |
 | `SIGNED_URL_BASE` | `""` | Scheme and host put before every signed link, for a site on another origin than the API. `checks.W030`: unusable value, ignored; `checks.I031`: unset although `CORS_*` names another origin. |
 | `SIGNED_MEDIA_ACCEL_PREFIX` | `""` | An nginx `internal` location over `MEDIA_ROOT`: the signed route checks the link, nginx sends the bytes. |
 | `PRIVATE_URL_AUDIENCE` | `"owner"` | Who an HTTP path of this library hands a URL to a private or protected object: `"owner"` (the principal holding the ref, or a service caller), `"owner_and_staff"`, `"any"` (up to 0.30.0; `checks.W017`). Holds for the `viewer_id` of the comm Functions too; with `"any"` they answer every call with the URLs of a private object. See **Who gets a signed link**. |
@@ -592,6 +592,7 @@ have no effect; schedule `retry_unprocessed` and `sweep_unclaimed` from cron.
 | `checks.E006` / `checks.W027` / `checks.W026` (`stapel_cdn.storage.*`) | `MEDIA_ROOT` is empty (E006, Error). It does not exist or is not a directory in this process (W027, Warning; an Error in the next minor version). This process does not see the served storage (W026, Warning, and an ERROR in the log): asked when `consume_cdn_events`, `consume_actions` or `serve_functions` starts and by `check --database default`; a celery worker logs it on `worker_ready`. The process keeps running. |
 | `checks.W029` (`stapel_cdn.storage.W029`) | Warns when a key or value of `STAPEL_CDN` names S3: the library has no S3 storage and writes to `MEDIA_ROOT`. Silent about Django's `STORAGES` and an installed boto3. |
 | `checks.W030` (`stapel_cdn.private.W030`) | Warns when `SIGNED_URL_BASE` is not an absolute http(s) address; it is ignored and signed links are relative. |
+| `checks.W032` (`stapel_cdn.private.W032`) | Warns when a `SIGNED_*_TTL_SECONDS` is not a whole number of seconds above zero; signed links of that kind do not open. |
 | `checks.I031` (`stapel_cdn.private.I031`) | Info: `CORS_*` names a site on another origin and `SIGNED_URL_BASE` is not set. Nothing to do where every client resolves the links against the API's address. |
 | `services.sweep_unclaimed()` / `manage.py cdn_sweep_unclaimed [--dry-run [--as-of +49h] [--json]]` | The unclaimed-media reaper: deletes bytes + rows for media with `refs == []` whose `unreferenced_since` is older than `UNCLAIMED_TTL_HOURS`. Upload starts unclaimed (stamp set); `cdn.refs_sync` claiming it clears the stamp; detaching the last ref restamps it when that was the uploader's own or the file an import, so the TTL counts from *becoming* unreferenced; after any other release no clock runs and the file stays. Deletion is `erasure._destroy` — the same shared-blob-safe, fail-closed machinery erasure and the GDPR purge run — and it decides under a row lock on the sibling group (`ownership.lock_sibling_group`), which every upload create takes too (`ownership.create_media`), so an upload of the same bytes cannot land between the sweep's "nobody else holds it" and the unlink. |
 | `Image.variants_status` / `variants_ready_at` | Read-only on `ImageSerializer`: `"pending"` until `generate_previews` succeeds, `"ready"` after. A consumer must gate on this before rendering a `variant_*_url`. `variants_status` is derived from `is_processed` (one fact, one owner); `variants_ready_at` is the stamped moment, null while pending. |
@@ -975,7 +976,9 @@ generates; adjust the `/media/` part to your `MEDIA_URL`):
 
 ```nginx
 # Before the general /media/ location: regex locations win over prefixes.
-location ~ ^/media/(protected|private)/ {
+# ~* and not ~: a file system that ignores case (macOS, Windows, some network
+# mounts) also has the file under /media/PRIVATE/.
+location ~* ^/media/(protected|private)/ {
     return 404;
 }
 location /media/ {
@@ -1007,7 +1010,7 @@ a caller asks it:
 | `POST /describe/` (`services.describe_refs` with the request's viewer) | owner, service caller (`X-API-KEY`) |
 | upload responses, `GET/POST file/exists/` — `original_url`, `render_meta` (serializers, via `context["request"]`) | owner (these answer the uploader's own rows); a host rendering a serializer with no `request`/`cdn_viewer` in its context gets none (with `"any"` it gets them) |
 | `GET images/<type>/random/` (staff) | owner, service — staff only with `owner_and_staff` |
-| admin original link | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)" |
+| admin: every link to a stored file (`original`, the variants of a video) | owner, or staff with `owner_and_staff`; otherwise "private (link withheld)", and the file can still be replaced by those with the change permission |
 | `cdn.describe` / `cdn.describe_many` (comm) | the account named by `viewer_id` when it is the owner (the setting below applies); a caller that passes `allow_private_urls: true`, by which it takes the decision for its own readers; with `"any"` every call gets the URLs of a private object, also one that names neither, and no WARNING is logged |
 | `images/<type>/<hash>/original/` | streams bytes (no URL) to the owner or a service |
 
@@ -1063,12 +1066,21 @@ With `SIGNED_MEDIA_ACCEL_PREFIX = "/_cdn_files/"`:
 location /_cdn_files/ {
     internal;
     alias /media/;          # MEDIA_ROOT as nginx sees it
+    # nginx does not pass these on from the application:
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Robots-Tag noindex always;
+    # An .svg or .html opened in place runs no scripts:
+    add_header Content-Security-Policy sandbox always;
 }
 ```
 
 The deny above stays: `internal` closes this location to clients, not `/media/`. nginx keeps
 `Content-Type`, `Content-Disposition` and `Cache-Control` of the application's answer and drops
-the others; add CORS headers and `X-Robots-Tag` in this location where they are needed. The
+the others, `X-Content-Type-Options: nosniff` among them: set in this location what you need, CORS
+headers included. Leave `Content-Disposition` to the application (no `add_header` and no
+`proxy_hide_header` for it): everything in the private `file/` tree, `.svg` and `.html` included, is
+a download by that header, and what lies elsewhere opens in place. A range outside the file is
+`416` with `Content-Range` here too, but with the body of nginx's own error page. The
 process answers with an empty body, so do not set it where a client reaches it without nginx.
 
 **What remains with the consumer.** A signed link expires. A service that

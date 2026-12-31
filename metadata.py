@@ -556,8 +556,9 @@ def build_render_metadata(obj, clean: bool = False) -> dict:
 
     The geometry, size, duration, preview and ``meta_*`` do not expire and a
     consumer may keep them with the ref. URLs do: a private or protected
-    object's are signed (``SIGNED_MEDIA_TTL_SECONDS``), so a consumer
-    resolves them on every read, after deciding the reader may see them.
+    object's are signed and expire, each kind after its own time
+    (``SIGNED_MEDIA_TTL_SECONDS``, ``SIGNED_VIDEO_TTL_SECONDS``,
+    ``SIGNED_AUDIO_TTL_SECONDS``), so a consumer resolves them on every read, after deciding the reader may see them.
     """
     from .models import Audio, File, Image, Video
 
