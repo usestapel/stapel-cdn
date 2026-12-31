@@ -8,6 +8,9 @@ import os
 
 from django.conf import settings
 from django.contrib import admin, messages
+from django.contrib.admin.utils import label_for_field
+from django.contrib.admin.widgets import AdminFileWidget
+from django.db import models
 from django.utils.html import format_html
 
 from .forms import ImageAdminForm
@@ -29,10 +32,95 @@ def _rendered(response):
     return response
 
 
+def _may_link(obj) -> bool:
+    """Whether the staff member being answered may get ``obj``'s URLs."""
+    from .access import may_receive_urls, viewer_from_request
+
+    return may_receive_urls(obj, viewer_from_request(_admin_request.get()))
+
+
+#: Shown where a link would be, for a viewer who may not have it.
+WITHHELD = "private (link withheld)"
+
+
+class StoredFileWidget(AdminFileWidget):
+    """The admin's file input. It links the current file only for a viewer who
+    may have its URL; the others can still upload a replacement."""
+
+    def render(self, name, value, attrs=None, renderer=None):
+        # Decided before Django asks the file for its URL.
+        instance = getattr(value, "instance", None) if value else None
+        if instance is None or _may_link(instance):
+            return super().render(name, value, attrs, renderer)
+        return format_html(
+            '<p class="file-upload">{}</p>{}', WITHHELD, super().render(name, None, attrs, renderer)
+        )
+
+
 class ViewerAdminMixin:
-    """Keeps the rendering request in :data:`_admin_request` for the length
-    of the changelist and change-form views, rendering included (reset
-    afterwards)."""
+    """Shows a stored file's link only to those ``stapel_cdn.access`` admits.
+
+    Keeps the rendering request in :data:`_admin_request` for the length of
+    the changelist and change-form views, rendering included (reset
+    afterwards). On the change page of an object whose URLs the viewer may not
+    have, every file field says so in place of its link: an editable one
+    through :class:`StoredFileWidget`, a read-only one through
+    :meth:`_without_links`.
+    """
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if isinstance(db_field, models.FileField):
+            kwargs.setdefault("widget", StoredFileWidget)
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        return self._without_links(request, obj, fields, fields)
+
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = super().get_fieldsets(request, obj)
+        # Everything is read-only for a viewer without the change permission.
+        readonly = (
+            super().get_readonly_fields(request, obj)
+            if self.has_change_permission(request, obj) else None
+        )
+        return [
+            (name, {**options, "fields": self._without_links(request, obj, options["fields"], readonly)})
+            for name, options in fieldsets
+        ]
+
+    def _without_links(self, request, obj, fields, readonly):
+        """``fields`` with each read-only file field (``readonly`` None: every
+        file field) replaced by a display without a link, where the viewer may
+        not have ``obj``'s URLs."""
+        from .access import may_receive_urls, viewer_from_request
+
+        if obj is None or may_receive_urls(obj, viewer_from_request(request)):
+            return fields
+        files = {
+            f.name for f in self.opts.get_fields()
+            if isinstance(f, models.FileField) and (readonly is None or f.name in readonly)
+        }
+
+        def shown(entry):
+            if isinstance(entry, (list, tuple)):
+                return [shown(e) for e in entry]
+            return self._withheld_display(entry) if entry in files else entry
+
+        return [shown(entry) for entry in fields]
+
+    def _withheld_display(self, name):
+        """The read-only display of the file field ``name`` without its link.
+        One object per field: Django compares the entries of the two lists."""
+        displays = self.__dict__.setdefault("_withheld_displays", {})
+        if name not in displays:
+            def display(obj):
+                return WITHHELD if getattr(obj, name) else self.get_empty_value_display()
+
+            display.__name__ = name
+            display.short_description = label_for_field(name, self.model, self)
+            displays[name] = display
+        return displays[name]
 
     def changelist_view(self, request, extra_context=None):
         token = _admin_request.set(request)
@@ -56,13 +144,11 @@ def original_link_html(obj):
     ``stapel_cdn.access`` admits — its owner, or staff when
     ``PRIVATE_URL_AUDIENCE`` is ``"owner_and_staff"``.
     """
-    from .access import may_receive_urls, viewer_from_request
-
     if not obj.original:
         return "-"
     size_str = f" ({format_file_size(obj.original_size)})"
-    if not may_receive_urls(obj, viewer_from_request(_admin_request.get())):
-        return format_html("private (link withheld){}", size_str)
+    if not _may_link(obj):
+        return format_html("{}{}", WITHHELD, size_str)
     url = obj.original.url
     return format_html('<a href="{}" target="_blank">{}</a>{}', url, url, size_str)
 
