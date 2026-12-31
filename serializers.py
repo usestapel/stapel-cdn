@@ -22,6 +22,7 @@ from .dto import (
 from .errors import ERR_400_FILE_TYPE_NOT_ALLOWED
 from .metadata import DESCRIBE_MANY_LIMIT
 from .models import VARIANTS_STATUSES, Audio, File, Image, Video
+from .schema_fields import ByteSizeField
 
 #: ``Image.prefix``: ``<type>/<sha256 hex>``.
 IMAGE_PREFIX_PATTERN = r"^[^/]+/[0-9a-f]{64}$"
@@ -126,7 +127,7 @@ def render_meta_schema() -> dict:
             },
             "mime": {"type": "string"},
             "ext": {"type": "string", "description": "Lowercase, dot-prefixed."},
-            "bytes": {"type": "integer"},
+            "bytes": {"type": "integer", "format": "int64"},
             "width": {"type": "integer", "nullable": True},
             "height": {"type": "integer", "nullable": True},
             "aspect": {
@@ -298,6 +299,8 @@ class ImageSerializer(serializers.ModelSerializer):
         source="uploaded_by.username", read_only=True
     )
 
+    original_size = ByteSizeField(read_only=True, help_text="File size in bytes")
+
     class Meta:
         model = Image
         fields = [
@@ -415,6 +418,8 @@ class VideoSerializer(serializers.ModelSerializer):
     uploaded_by_username = serializers.CharField(
         source="uploaded_by.username", read_only=True
     )
+
+    original_size = ByteSizeField(read_only=True, help_text="File size in bytes")
 
     class Meta:
         model = Video
@@ -539,6 +544,8 @@ class AudioSerializer(serializers.ModelSerializer):
         child=serializers.CharField(), required=False,
         help_text="List of references: service/entity_type/entity_id",
     )
+
+    original_size = ByteSizeField(read_only=True, help_text="File size in bytes")
 
     class Meta:
         model = Audio
@@ -810,6 +817,8 @@ class FileModelSerializer(serializers.ModelSerializer):
     render_meta = serializers.SerializerMethodField(
         help_text="cdn.describe snapshot for this file (see RenderMeta)."
     )
+
+    original_size = ByteSizeField(read_only=True, help_text="File size in bytes")
 
     class Meta:
         model = File

@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Byte sizes are declared `format: int64` in every schema: `original_size` of `Image`,
+  `Video`, `Audio` and `FileModel`, and `bytes` of `render_meta` and of the describe
+  answer. A client generated from the schema gets a 64-bit number where it had a 32-bit
+  one; what is sent over the wire is the same.
+
 ## [0.37.0] - 2026-12-31
 
 **A file is deleted only on its own uploader's account, and a private file's URL goes

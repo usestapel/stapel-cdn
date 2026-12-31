@@ -1834,7 +1834,8 @@
           "original_size": {
             "type": "integer",
             "readOnly": true,
-            "description": "File size in bytes"
+            "description": "File size in bytes",
+            "format": "int64"
           },
           "duration": {
             "type": "number",
@@ -1874,7 +1875,8 @@
                 "description": "Lowercase, dot-prefixed."
               },
               "bytes": {
-                "type": "integer"
+                "type": "integer",
+                "format": "int64"
               },
               "width": {
                 "type": "integer",
@@ -2065,7 +2067,8 @@
                   "description": "Lowercase, dot-prefixed."
                 },
                 "bytes": {
-                  "type": "integer"
+                  "type": "integer",
+                  "format": "int64"
                 },
                 "width": {
                   "type": "integer",
@@ -2242,7 +2245,8 @@
           "original_size": {
             "type": "integer",
             "readOnly": true,
-            "description": "File size in bytes"
+            "description": "File size in bytes",
+            "format": "int64"
           },
           "prefix": {
             "type": "string",
@@ -2276,7 +2280,8 @@
                 "description": "Lowercase, dot-prefixed."
               },
               "bytes": {
-                "type": "integer"
+                "type": "integer",
+                "format": "int64"
               },
               "width": {
                 "type": "integer",
@@ -2463,7 +2468,8 @@
           "original_size": {
             "type": "integer",
             "readOnly": true,
-            "description": "File size in bytes"
+            "description": "File size in bytes",
+            "format": "int64"
           },
           "original_url": {
             "type": "string",
@@ -2625,7 +2631,8 @@
                 "description": "Lowercase, dot-prefixed."
               },
               "bytes": {
-                "type": "integer"
+                "type": "integer",
+                "format": "int64"
               },
               "width": {
                 "type": "integer",
@@ -2967,7 +2974,8 @@
           "original_size": {
             "type": "integer",
             "readOnly": true,
-            "description": "File size in bytes"
+            "description": "File size in bytes",
+            "format": "int64"
           },
           "duration": {
             "type": "number",
@@ -3050,7 +3058,8 @@
                 "description": "Lowercase, dot-prefixed."
               },
               "bytes": {
-                "type": "integer"
+                "type": "integer",
+                "format": "int64"
               },
               "width": {
                 "type": "integer",
